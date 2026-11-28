@@ -64,9 +64,9 @@ func reconcileTimes(t *testing.T, reconcile func() (ctrl.Result, error), times i
 // in the storage and in status.previousBackupNames, and the backup, unfinished again, gets its finalizer back. The
 // same taskID again does nothing.
 func TestTaskIDRerunsACompletedBackupUnderANewName(t *testing.T) {
-	sc := newFakeSidecars()
-	sc.any = true
-	withSidecars(t, sc)
+	ch := newFakeClickHouse()
+	ch.any = true
+	withSidecars(t, ch)
 	created := time.Date(2026, time.November, 12, 1, 0, 0, 0, time.UTC)
 	chb := newBackupCR("b1")
 	chb.CreationTimestamp = meta.NewTime(created)
@@ -101,31 +101,31 @@ func TestTaskIDRerunsACompletedBackupUnderANewName(t *testing.T) {
 	require.Equal(t, []string{
 		"chi-demo-main-0-0: create_remote --rbac " + first, "chi-demo-main-1-0: create_remote --rbac " + first,
 		"chi-demo-main-0-0: create_remote --rbac " + second, "chi-demo-main-1-0: create_remote --rbac " + second,
-	}, commandsHolding(sc, "create_remote"))
-	require.Empty(t, commandsHolding(sc, "delete"), "the backup made first stays in the storage")
+	}, commandsHolding(ch, "create_remote"))
+	require.Empty(t, commandsHolding(ch, "delete"), "the backup made first stays in the storage")
 	rerunEvents := eventMessages(t, c, reasonTaskIDRerun)
 	require.Len(t, rerunEvents, 1)
 	require.Contains(t, rerunEvents[0], "spec.taskID t1 reruns the completed backup "+first)
 
 	// The same taskID again does nothing
-	made := sc.commands()
+	made := ch.commands()
 	reconcileTimes(t, reconcile, 3)
-	require.Equal(t, made, sc.commands())
+	require.Equal(t, made, ch.commands())
 	require.Len(t, eventMessages(t, c, reasonTaskIDRerun), 1)
 }
 
 // A completed backup named by spec.backupName is not rerun under that name: the taskID is told ignored.
 func TestTaskIDDoesNotRerunACompletedBackupUnderItsExplicitName(t *testing.T) {
-	sc := newFakeSidecars()
-	sc.any = true
-	withSidecars(t, sc)
+	ch := newFakeClickHouse()
+	ch.any = true
+	withSidecars(t, ch)
 	chb := newBackupCR("b1")
 	chb.Spec.BackupName = "manual"
 	c := newClient(t, nil, chb)
 	controller := NewBackupController(c, c, newScheme(t), newFakeCR(readyInstallation(t)))
 	reconcile := func() (ctrl.Result, error) { return controller.Reconcile(context.Background(), request("b1")) }
 	reconcileUntil(t, reconcile, func() bool { return getBackup(t, c, "b1").Status.Phase == api.OperationPhaseCompleted })
-	made := sc.commands()
+	made := ch.commands()
 
 	setTaskID(t, c, &api.ClickHouseBackup{}, "b1", "t1")
 	reconcileTimes(t, reconcile, 2)
@@ -133,7 +133,7 @@ func TestTaskIDDoesNotRerunACompletedBackupUnderItsExplicitName(t *testing.T) {
 	require.Equal(t, api.OperationPhaseCompleted, got.Status.Phase)
 	require.Equal(t, []string{"t1"}, got.Status.TaskIDsCompleted)
 	require.Empty(t, got.Status.TaskIDsStarted)
-	require.Equal(t, made, sc.commands())
+	require.Equal(t, made, ch.commands())
 	ignored := eventMessagesOfType(t, c, reasonTaskIDIgnored, core.EventTypeWarning)
 	require.Len(t, ignored, 1)
 	require.Contains(t, ignored[0], "set another spec.backupName")
@@ -152,11 +152,11 @@ func TestTaskIDDoesNotRerunACompletedBackupUnderItsExplicitName(t *testing.T) {
 // A new spec.taskID of a backup that failed on one of its clusters makes the backup again under its name on that
 // cluster alone, replacing the broken copy of it the failed run left there.
 func TestTaskIDRerunsAFailedBackupUnderItsNameOnTheFailedClusters(t *testing.T) {
-	sc := newFakeSidecars()
-	sc.any = true
-	sc.leave = true
-	sc.fail["chi-demo-cold-0-0|create_remote"] = "upload failed"
-	withSidecars(t, sc)
+	ch := newFakeClickHouse()
+	ch.any = true
+	ch.leave = true
+	ch.fail["chi-demo-cold-0-0|create_remote"] = "upload failed"
+	withSidecars(t, ch)
 	chb := newBackupCR("b1")
 	chb.Spec.BackupName = "manual"
 	chi := twoClusters(t, api.StatusCompleted)
@@ -167,12 +167,12 @@ func TestTaskIDRerunsAFailedBackupUnderItsNameOnTheFailedClusters(t *testing.T) 
 	reconcileUntil(t, reconcile, func() bool { return getBackup(t, c, "b1").Status.Phase.IsTerminal() })
 	got := getBackup(t, c, "b1")
 	require.Equal(t, api.OperationPhaseFailed, got.Status.Phase)
-	sc.mu.Lock()
+	ch.mu.Lock()
 	require.Equal(t, []backupRow{{Name: "manual", Location: "remote", Desc: "broken (can't stat metadata.json)"}},
-		sc.hosts["chi-demo-cold-0-0"].remote, "the failed upload left a broken remote copy")
-	delete(sc.fail, "chi-demo-cold-0-0|create_remote")
-	sc.mu.Unlock()
-	before := len(sc.commands())
+		ch.hosts["chi-demo-cold-0-0"].remote, "the failed upload left a broken remote copy")
+	delete(ch.fail, "chi-demo-cold-0-0|create_remote")
+	ch.mu.Unlock()
+	before := len(ch.commands())
 
 	setTaskID(t, c, &api.ClickHouseBackup{}, "b1", "t1")
 	reconcileUntil(t, reconcile, func() bool { return getBackup(t, c, "b1").Status.Phase == api.OperationPhaseCompleted })
@@ -182,7 +182,7 @@ func TestTaskIDRerunsAFailedBackupUnderItsNameOnTheFailedClusters(t *testing.T) 
 	require.Equal(t, []string{
 		"chi-demo-cold-0-0: delete remote manual",
 		"chi-demo-cold-0-0: create_remote --rbac manual",
-	}, sc.commands()[before:], "only the failed cluster reruns, replacing what it left")
+	}, ch.commands()[before:], "only the failed cluster reruns, replacing what it left")
 	require.Len(t, got.Status.PreviousRuns, 1)
 	require.Equal(t, "cold", got.Status.PreviousRuns[0].Cluster)
 	require.Equal(t, []api.BackupRunHost{{Host: "chi-demo-cold-0-0", Backup: "manual"}}, got.Status.PreviousRuns[0].Hosts)
@@ -198,13 +198,13 @@ func TestTaskIDRerunsAFailedBackupUnderItsNameOnTheFailedClusters(t *testing.T) 
 // A spec.taskID given while the backup runs reruns nothing, then or once the backup finished: it is told ignored and
 // recorded done at once. The taskID the backup was created with is the one of its run.
 func TestTaskIDIsIgnoredWhileTheBackupRuns(t *testing.T) {
-	sc := newFakeSidecars()
-	sc.any = true
-	withSidecars(t, sc)
+	ch := newFakeClickHouse()
+	ch.any = true
+	withSidecars(t, ch)
 	chb := newBackupCR("b1")
 	chb.Spec.BackupName = "manual"
 	chb.Spec.TaskID = taskID("t1")
-	c, _, reconcile := runningBackup(t, sc, chb, readyInstallation(t))
+	c, _, reconcile := runningBackup(t, ch, chb, readyInstallation(t))
 	got := getBackup(t, c, "b1")
 	require.Equal(t, "t1", got.Status.TaskID)
 	require.Equal(t, []string{"t1"}, got.Status.TaskIDsStarted)
@@ -219,35 +219,35 @@ func TestTaskIDIsIgnoredWhileTheBackupRuns(t *testing.T) {
 	require.Equal(t, "t1", got.Status.TaskID)
 	require.Equal(t, []string{"t2"}, got.Status.TaskIDsCompleted)
 
-	finishHanging(sc)
+	finishHanging(ch)
 	reconcileUntil(t, reconcile, func() bool { return getBackup(t, c, "b1").Status.Phase == api.OperationPhaseCompleted })
 	reconcileTimes(t, reconcile, 2)
 	got = getBackup(t, c, "b1")
 	require.Equal(t, []string{"t1", "t2"}, got.Status.TaskIDsCompleted)
-	require.Len(t, commandsHolding(sc, "create_remote"), 2, "nothing reruns once the backup finished")
+	require.Len(t, commandsHolding(ch, "create_remote"), 2, "nothing reruns once the backup finished")
 	require.Empty(t, eventMessages(t, c, reasonTaskIDRerun))
 }
 
 // A new spec.taskID of a failed restore runs it again on its cluster: status.previousRuns keeps the downloads the
 // failed run made, which the rerun resumes. A completed restore is not rerun.
 func TestTaskIDRerunsAFailedRestoreKeepingItsDownloads(t *testing.T) {
-	sc := newFakeSidecars()
-	sc.any = true
-	sc.leave = true
-	withSidecars(t, sc)
+	ch := newFakeClickHouse()
+	ch.any = true
+	ch.leave = true
+	withSidecars(t, ch)
 	for _, host := range []string{"chi-demo-main-0-0", "chi-demo-main-0-1"} {
-		sc.hosts[host] = &fakeHost{remote: []backupRow{{Name: "nightly-20260101-000000", DataSize: 1, MetadataSize: 1}}}
+		ch.hosts[host] = &fakeHost{remote: []backupRow{{Name: "nightly-20260101-000000", DataSize: 1, MetadataSize: 1}}}
 	}
-	sc.fail["chi-demo-main-0-1|download"] = "download failed"
+	ch.fail["chi-demo-main-0-1|download"] = "download failed"
 	c := newClient(t, nil, newRestoreCR("r1"))
 	controller := NewRestoreController(c, c, newScheme(t), newFakeCR(installation(t, api.StatusCompleted, backupCluster("main", 1, true))))
 	reconcile := func() (ctrl.Result, error) { return controller.Reconcile(context.Background(), request("r1")) }
 	reconcileUntil(t, reconcile, func() bool { return getRestore(t, c, "r1").Status.Phase.IsTerminal() })
 	require.Equal(t, api.OperationPhaseFailed, getRestore(t, c, "r1").Status.Phase)
 	download := "download --hardlink-exists-files nightly-20260101-000000"
-	sc.mu.Lock()
-	delete(sc.fail, "chi-demo-main-0-1|download")
-	sc.mu.Unlock()
+	ch.mu.Lock()
+	delete(ch.fail, "chi-demo-main-0-1|download")
+	ch.mu.Unlock()
 
 	setTaskID(t, c, &api.ClickHouseRestore{}, "r1", "t1")
 	_, err := reconcile()
@@ -269,13 +269,13 @@ func TestTaskIDRerunsAFailedRestoreKeepingItsDownloads(t *testing.T) {
 	require.Len(t, got.Status.PreviousRuns, 1, "the history of the downloads stays")
 	require.Equal(t, []string{"t1"}, got.Status.TaskIDsCompleted)
 	require.Len(t, eventMessages(t, c, reasonTaskIDRerun), 1)
-	require.Len(t, commandsHolding(sc, "chi-demo-main-0-1: "+download), 2, "the download runs again, resuming")
+	require.Len(t, commandsHolding(ch, "chi-demo-main-0-1: "+download), 2, "the download runs again, resuming")
 
 	// A completed restore is not rerun
-	made := sc.commands()
+	made := ch.commands()
 	setTaskID(t, c, &api.ClickHouseRestore{}, "r1", "t2")
 	reconcileTimes(t, reconcile, 2)
-	require.Equal(t, made, sc.commands())
+	require.Equal(t, made, ch.commands())
 	require.Equal(t, api.OperationPhaseCompleted, getRestore(t, c, "r1").Status.Phase)
 	ignored := eventMessagesOfType(t, c, reasonTaskIDIgnored, core.EventTypeWarning)
 	require.Len(t, ignored, 1)
@@ -285,13 +285,13 @@ func TestTaskIDRerunsAFailedRestoreKeepingItsDownloads(t *testing.T) {
 // The local copy of the backup the run of a restore before spec.taskID reran it downloaded is no copy the restore from
 // another installation refuses: its download resumes. A copy no run downloaded is refused all the same.
 func TestTaskIDRerunRestoreResumesTheDownloadsOfItsEarlierRuns(t *testing.T) {
-	sc := newFakeSidecars("h0", "h1")
-	sc.hosts["h0"].local = []backupRow{{Name: "b1", Location: "local", Desc: "broken (can't stat metadata.json)"}}
-	sc.hosts["h1"].local = []backupRow{{Name: "b1", Location: "local"}}
+	ch := newFakeClickHouse("h0", "h1")
+	ch.hosts["h0"].local = []backupRow{{Name: "b1", Location: "local", Desc: "broken (can't stat metadata.json)"}}
+	ch.hosts["h1"].local = []backupRow{{Name: "b1", Location: "local"}}
 	spec := restoreSpec("h0", "h1")
 	spec.PreviousActions = []api.BackupRunAction{{Step: stepDownload, Host: "h0", Command: "download --hardlink-exists-files --env=S3_PATH=other b1",
 		TimeFrom: "2026-11-12 00:00:01", Status: "error"}}
-	o := testOrchestrator(t, sc, spec)
+	o := testOrchestrator(t, ch, spec)
 	o.backupNames = map[string]string{"h0": "b1", "h1": "b1"}
 	require.NoError(t, o.refuseLocalCopy(context.Background(), "h0"), "an earlier run of this restore downloaded the copy")
 	require.ErrorContains(t, o.refuseLocalCopy(context.Background(), "h1"), "preflight failed: h1 holds a local copy of b1")
@@ -300,18 +300,18 @@ func TestTaskIDRerunRestoreResumesTheDownloadsOfItsEarlierRuns(t *testing.T) {
 // A rerun backup replaces the copies of its backup an earlier run of it left, local and remote; a copy no earlier run
 // left refuses it as ever, before anything is deleted.
 func TestOrchestratorRerunReplacesOnlyWhatEarlierRunsLeft(t *testing.T) {
-	sc := newFakeSidecars("h0", "h1")
-	sc.hosts["h0"].remote = []backupRow{{Name: "b1", Location: "remote", Desc: "broken (can't stat metadata.json)"}}
-	sc.hosts["h0"].local = []backupRow{{Name: "b1", Location: "local"}}
+	ch := newFakeClickHouse("h0", "h1")
+	ch.hosts["h0"].remote = []backupRow{{Name: "b1", Location: "remote", Desc: "broken (can't stat metadata.json)"}}
+	ch.hosts["h0"].local = []backupRow{{Name: "b1", Location: "local"}}
 	spec := backupSpec("b1", "h0", "h1")
 	spec.PreviousActions = []api.BackupRunAction{{Step: stepCreate, Host: "h0", Command: "create_remote --rbac b1", TimeFrom: "2026-11-12 00:00:01"}}
-	outcome, _, events := runOf(t, sc, spec, nil)
+	outcome, _, events := runOf(t, ch, spec, nil)
 	require.False(t, outcome.failed, outcome.message)
 	require.Equal(t, []string{"h0: delete local b1", "h0: delete remote b1", "h0: create_remote --rbac b1", "h1: create_remote --rbac b1"},
-		sc.commands())
+		ch.commands())
 	require.Contains(t, reasonsOf(events), "OrchestratorRerunReplaced")
 
-	foreign := newFakeSidecars("h0", "h1")
+	foreign := newFakeClickHouse("h0", "h1")
 	foreign.hosts["h1"].remote = []backupRow{{Name: "b1", Location: "remote"}}
 	outcome, _, _ = runOf(t, foreign, spec, nil)
 	require.True(t, outcome.failed)
@@ -322,9 +322,9 @@ func TestOrchestratorRerunReplacesOnlyWhatEarlierRunsLeft(t *testing.T) {
 // A new spec.taskID of an aborted schedule resets it: it is validated again at once, its abort, which holds still,
 // told anew; once its spec is fixed it is active. It runs nothing by itself.
 func TestTaskIDResetsAnAbortedSchedule(t *testing.T) {
-	sc := newFakeSidecars()
-	sc.any = true
-	withSidecars(t, sc)
+	ch := newFakeClickHouse()
+	ch.any = true
+	withSidecars(t, ch)
 	chbs := newScheduleCR("nightly")
 	chbs.Spec.ReplicaSelection = "Bogus"
 	chbs.CreationTimestamp = meta.NewTime(time.Date(2026, time.November, 12, 2, 0, 0, 0, time.UTC))
@@ -355,7 +355,7 @@ func TestTaskIDResetsAnAbortedSchedule(t *testing.T) {
 	require.Equal(t, api.SchedulePhaseActive, got.Status.Phase)
 	require.Len(t, eventMessages(t, c, reasonTaskIDReset), 2)
 	require.Equal(t, []string{"t2", "t1"}, got.Status.TaskIDsCompleted)
-	require.Empty(t, sc.commands(), "the reset runs nothing")
+	require.Empty(t, ch.commands(), "the reset runs nothing")
 
 	// A taskID of an active schedule is recorded, and resets nothing
 	setTaskID(t, c, &api.ClickHouseBackupSchedule{}, "nightly", "t3")

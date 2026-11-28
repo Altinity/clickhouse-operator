@@ -127,9 +127,9 @@ func TestRestoreHoldsTheSchedulesOfItsClusters(t *testing.T) {
 // A backup of a cluster runs while a restore of the access entities of another cluster waits to start, and one of
 // the restored cluster waits for it, telling the cluster.
 func TestBackupOfAnotherClusterRunsDuringAnAccessRestore(t *testing.T) {
-	sc := newFakeSidecars()
-	sc.any = true
-	withSidecars(t, sc)
+	ch := newFakeClickHouse()
+	ch.any = true
+	withSidecars(t, ch)
 	chi := twoClusters(t, api.StatusCompleted)
 	restore := validatedRestore("r1", "hot", true, "hot")
 	require.True(t, model.RestoresRBAC(restore), "a recovery restore of one cluster restores access entities")
@@ -159,13 +159,13 @@ func TestBackupOfAnotherClusterRunsDuringAnAccessRestore(t *testing.T) {
 // The recovery restores of different clusters of an installation, which restore access entities, run at the same
 // time, while a restore of a cluster one of them restores waits for it.
 func TestRestoresOfDifferentClustersRunTogether(t *testing.T) {
-	sc := newFakeSidecars()
-	sc.any = true
-	withSidecars(t, sc)
+	ch := newFakeClickHouse()
+	ch.any = true
+	withSidecars(t, ch)
 	chi := twoClusters(t, api.StatusCompleted)
 	for _, host := range []string{"chi-demo-hot-0-0", "chi-demo-hot-0-1", "chi-demo-hot-1-0", "chi-demo-hot-1-1",
 		"chi-demo-cold-0-0", "chi-demo-cold-0-1"} {
-		sc.hosts[host] = &fakeHost{remote: []backupRow{{Name: "nightly-20260101-000000", DataSize: 1, MetadataSize: 1}}, hang: "download"}
+		ch.hosts[host] = &fakeHost{remote: []backupRow{{Name: "nightly-20260101-000000", DataSize: 1, MetadataSize: 1}}, hang: "download"}
 	}
 	paths := func(cluster string) *core.Secret {
 		return storageSettings(t, chi, cluster, map[string]string{"REMOTE_STORAGE": "s3", "S3_BUCKET": "backups",
@@ -180,7 +180,7 @@ func TestRestoresOfDifferentClustersRunTogether(t *testing.T) {
 	}
 	downloading := func(cluster string) func() bool {
 		return func() bool {
-			return slices.ContainsFunc(commandsHolding(sc, "download"), func(command string) bool {
+			return slices.ContainsFunc(commandsHolding(ch, "download"), func(command string) bool {
 				return strings.HasPrefix(command, "chi-demo-"+cluster+"-")
 			})
 		}
@@ -200,7 +200,7 @@ func TestRestoresOfDifferentClustersRunTogether(t *testing.T) {
 	require.Equal(t, api.BackupReasonOperationInProgress, waiting.Reason)
 	require.Equal(t, operationInProgressMessage(testCHI, "hot"), waiting.Message)
 
-	finishHanging(sc)
+	finishHanging(ch)
 	for _, name := range []string{"r-hot", "r-cold", "r-hot-again"} {
 		reconcileUntil(t, reconcile(name), func() bool { return getRestore(t, c, name).Status.Phase.IsTerminal() })
 		require.Equal(t, api.OperationPhaseCompleted, getRestore(t, c, name).Status.Phase)

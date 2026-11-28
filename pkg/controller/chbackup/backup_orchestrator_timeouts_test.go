@@ -34,9 +34,9 @@ import (
 )
 
 // testOrchestrator returns an orchestrator of the spec on the fake sidecars, polling every millisecond.
-func testOrchestrator(t *testing.T, sc *fakeSidecars, spec *model.RunSpec) *orchestrator {
+func testOrchestrator(t *testing.T, ch *fakeClickHouse, spec *model.RunSpec) *orchestrator {
 	t.Helper()
-	return &orchestrator{spec: spec, ch: sc, mu: &sync.Mutex{}, status: &api.BackupRunStatus{Operation: spec.Operation},
+	return &orchestrator{spec: spec, ch: ch, mu: &sync.Mutex{}, status: &api.BackupRunStatus{Operation: spec.Operation},
 		event: func(string, string, string) {}, log: log.V(1).M(t.Name()), clock: clock.RealClock{}, poll: time.Millisecond,
 		startedAt: time.Date(2026, time.November, 12, 0, 0, 0, 0, time.UTC)}
 }
@@ -49,13 +49,13 @@ func withTimeouts(spec *model.RunSpec, timeouts api.BackupTimeouts) *model.RunSp
 
 // The timeouts of the run are the orchestrator's, the built-in defaults standing for those it leaves unset.
 func TestOrchestratorTimeoutsDefault(t *testing.T) {
-	o := testOrchestrator(t, newFakeSidecars(), backupSpec("b1"))
+	o := testOrchestrator(t, newFakeClickHouse(), backupSpec("b1"))
 	require.Equal(t, 12*time.Hour, o.actionTimeout())
 	require.Equal(t, 10*time.Minute, o.unreachableTimeout())
 	require.Equal(t, 4*time.Hour, o.httpReceiveTimeout())
 	require.Equal(t, 5, o.errorResponsesMax())
 
-	o = testOrchestrator(t, newFakeSidecars(), withTimeouts(backupSpec("b1"), api.BackupTimeouts{
+	o = testOrchestrator(t, newFakeClickHouse(), withTimeouts(backupSpec("b1"), api.BackupTimeouts{
 		ActionTimeout: dur(1 * time.Minute), UnreachableTimeout: dur(30 * time.Second),
 		ErrorResponsesMax: ptr.To(int32(2)), HTTPReceiveTimeout: dur(15 * time.Minute),
 	}))
@@ -67,36 +67,36 @@ func TestOrchestratorTimeoutsDefault(t *testing.T) {
 
 // Every insert carries the HTTP receive timeout of the run, the built-in default without one.
 func TestOrchestratorPushesWithTheHTTPReceiveTimeout(t *testing.T) {
-	sc := newFakeSidecars("h0")
-	outcome, _, _ := runOf(t, sc, backupSpec("b1", "h0"), nil)
+	ch := newFakeClickHouse("h0")
+	outcome, _, _ := runOf(t, ch, backupSpec("b1", "h0"), nil)
 	require.False(t, outcome.failed, outcome.message)
-	require.Equal(t, []time.Duration{4 * time.Hour}, sc.receiveTimeouts)
+	require.Equal(t, []time.Duration{4 * time.Hour}, ch.receiveTimeouts)
 
-	sc = newFakeSidecars("h0")
-	outcome, _, _ = runOf(t, sc, withTimeouts(backupSpec("b1", "h0"), api.BackupTimeouts{HTTPReceiveTimeout: dur(10 * time.Minute)}), nil)
+	ch = newFakeClickHouse("h0")
+	outcome, _, _ = runOf(t, ch, withTimeouts(backupSpec("b1", "h0"), api.BackupTimeouts{HTTPReceiveTimeout: dur(10 * time.Minute)}), nil)
 	require.False(t, outcome.failed, outcome.message)
-	require.Equal(t, []time.Duration{10 * time.Minute}, sc.receiveTimeouts)
+	require.Equal(t, []time.Duration{10 * time.Minute}, ch.receiveTimeouts)
 }
 
 // pushed inserts a command into the rows of the host as a sidecar that ran it, and returns its action.
-func pushed(t *testing.T, sc *fakeSidecars, host, command string) *api.BackupRunAction {
+func pushed(t *testing.T, ch *fakeClickHouse, host, command string) *api.BackupRunAction {
 	t.Helper()
-	timeFrom, err := sc.Now(context.Background(), host)
+	timeFrom, err := ch.Now(context.Background(), host)
 	require.NoError(t, err)
-	require.NoError(t, sc.Push(context.Background(), host, command, time.Hour))
+	require.NoError(t, ch.Push(context.Background(), host, command, time.Hour))
 	return &api.BackupRunAction{Step: stepData, Host: host, Command: command, TimeFrom: timeFrom}
 }
 
 // A poll that fails is no poll without a row: errors are retried until the unreachable timeout, however many, and
 // do not take the command as lost.
 func TestOrchestratorWaitRetriesErrorsApartFromEmptyResponses(t *testing.T) {
-	sc := newFakeSidecars("h0")
-	o := testOrchestrator(t, sc, withTimeouts(restoreSpec("h0"), api.BackupTimeouts{
+	ch := newFakeClickHouse("h0")
+	o := testOrchestrator(t, ch, withTimeouts(restoreSpec("h0"), api.BackupTimeouts{
 		ErrorResponsesMax: ptr.To(int32(1)), UnreachableTimeout: dur(1 * time.Hour),
 	}))
-	action := pushed(t, sc, "h0", "restore --data=1 b1")
-	sc.hosts["h0"].actionErrors = 10
-	sc.hosts["h0"].actionError = errors.New("dial tcp 10.0.0.1:8123: connect: connection refused")
+	action := pushed(t, ch, "h0", "restore --data=1 b1")
+	ch.hosts["h0"].actionErrors = 10
+	ch.hosts["h0"].actionError = errors.New("dial tcp 10.0.0.1:8123: connect: connection refused")
 	failures := o.wait(context.Background(), []*api.BackupRunAction{action}, nil)
 	require.Empty(t, failures, "ten errors in a row with errorResponsesMax 1")
 	require.Equal(t, actionSuccess, action.Status)
@@ -105,16 +105,16 @@ func TestOrchestratorWaitRetriesErrorsApartFromEmptyResponses(t *testing.T) {
 // Polls without a row count against errorResponsesMax: within it the command is waited for, past it the command is
 // lost, which a restore does not resume.
 func TestOrchestratorWaitCountsEmptyResponses(t *testing.T) {
-	sc := newFakeSidecars("h0")
-	o := testOrchestrator(t, sc, withTimeouts(restoreSpec("h0"), api.BackupTimeouts{ErrorResponsesMax: ptr.To(int32(3))}))
-	action := pushed(t, sc, "h0", "restore --data=1 b1")
-	sc.hosts["h0"].emptyReads = 3
+	ch := newFakeClickHouse("h0")
+	o := testOrchestrator(t, ch, withTimeouts(restoreSpec("h0"), api.BackupTimeouts{ErrorResponsesMax: ptr.To(int32(3))}))
+	action := pushed(t, ch, "h0", "restore --data=1 b1")
+	ch.hosts["h0"].emptyReads = 3
 	require.Empty(t, o.wait(context.Background(), []*api.BackupRunAction{action}, nil))
 
-	sc = newFakeSidecars("h0")
-	o = testOrchestrator(t, sc, withTimeouts(restoreSpec("h0"), api.BackupTimeouts{ErrorResponsesMax: ptr.To(int32(3))}))
-	action = pushed(t, sc, "h0", "restore --data=1 b1")
-	sc.hosts["h0"].emptyReads = 4
+	ch = newFakeClickHouse("h0")
+	o = testOrchestrator(t, ch, withTimeouts(restoreSpec("h0"), api.BackupTimeouts{ErrorResponsesMax: ptr.To(int32(3))}))
+	action = pushed(t, ch, "h0", "restore --data=1 b1")
+	ch.hosts["h0"].emptyReads = 4
 	failures := o.wait(context.Background(), []*api.BackupRunAction{action}, nil)
 	require.ErrorContains(t, failures["h0"], "the sidecar restarted during restore --data=1 b1, which it does not resume")
 }
@@ -122,12 +122,12 @@ func TestOrchestratorWaitCountsEmptyResponses(t *testing.T) {
 // A host whose polls fail for longer than the unreachable timeout fails, with what ClickHouse told: its error code
 // and the HTTP status code the URL engine got from the sidecar.
 func TestOrchestratorWaitFailsAnUnreachableHost(t *testing.T) {
-	sc := newFakeSidecars("h0")
-	o := testOrchestrator(t, sc, withTimeouts(restoreSpec("h0"), api.BackupTimeouts{UnreachableTimeout: dur(1 * time.Second)}))
+	ch := newFakeClickHouse("h0")
+	o := testOrchestrator(t, ch, withTimeouts(restoreSpec("h0"), api.BackupTimeouts{UnreachableTimeout: dur(1 * time.Second)}))
 	o.poll = 50 * time.Millisecond
-	action := pushed(t, sc, "h0", "restore --data=1 b1")
-	sc.hosts["h0"].actionErrors = 1000
-	sc.hosts["h0"].actionError = fmt.Errorf("query: %w", &chdriver.Error{Code: 86,
+	action := pushed(t, ch, "h0", "restore --data=1 b1")
+	ch.hosts["h0"].actionErrors = 1000
+	ch.hosts["h0"].actionError = fmt.Errorf("query: %w", &chdriver.Error{Code: 86,
 		Message: "Received error from remote server http://127.0.0.1:7171/backup/actions. HTTP status code: 502 Bad Gateway"})
 	failures := o.wait(context.Background(), []*api.BackupRunAction{action}, nil)
 	require.ErrorContains(t, failures["h0"], "cannot read its row in system.backup_actions for 1s: ClickHouse error code 86, "+
@@ -138,44 +138,44 @@ func TestOrchestratorWaitFailsAnUnreachableHost(t *testing.T) {
 // the row of the delete, looked for as long as errorResponsesMax polls, and fails only without one.
 func TestOrchestratorSettlesADeleteWhoseInsertFailed(t *testing.T) {
 	timeout := errors.New("doRequest: transport failed to send a request to ClickHouse: context deadline exceeded")
-	sc := newFakeSidecars("h0")
-	sc.hosts["h0"].remote = []backupRow{{Name: "b1"}}
-	sc.pushErr["delete remote"] = timeout
-	sc.hosts["h0"].emptyReads = 4
-	o := testOrchestrator(t, sc, withTimeouts(backupSpec("b1", "h0"), api.BackupTimeouts{ErrorResponsesMax: ptr.To(int32(5))}))
+	ch := newFakeClickHouse("h0")
+	ch.hosts["h0"].remote = []backupRow{{Name: "b1"}}
+	ch.pushErr["delete remote"] = timeout
+	ch.hosts["h0"].emptyReads = 4
+	o := testOrchestrator(t, ch, withTimeouts(backupSpec("b1", "h0"), api.BackupTimeouts{ErrorResponsesMax: ptr.To(int32(5))}))
 	require.NoError(t, o.deleteBackup(context.Background(), stepCleanup, "h0", "remote", "b1"),
 		"the row tells the delete succeeded after four polls without one")
-	require.Empty(t, sc.hosts["h0"].remote)
+	require.Empty(t, ch.hosts["h0"].remote)
 
-	sc = newFakeSidecars("h0")
-	sc.hosts["h0"].remote = []backupRow{{Name: "b1"}}
-	sc.pushErr["delete remote"] = timeout
-	sc.fail["|delete remote"] = "remote storage unavailable"
-	o = testOrchestrator(t, sc, backupSpec("b1", "h0"))
+	ch = newFakeClickHouse("h0")
+	ch.hosts["h0"].remote = []backupRow{{Name: "b1"}}
+	ch.pushErr["delete remote"] = timeout
+	ch.fail["|delete remote"] = "remote storage unavailable"
+	o = testOrchestrator(t, ch, backupSpec("b1", "h0"))
 	err := o.deleteBackup(context.Background(), stepCleanup, "h0", "remote", "b1")
 	require.ErrorContains(t, err, "delete remote b1 ended with status 'error': remote storage unavailable",
 		"settled by the status of its row")
 
-	sc = newFakeSidecars("h0")
-	sc.pushErr["delete remote"] = timeout
-	sc.hosts["h0"].emptyReads = 3
-	o = testOrchestrator(t, sc, withTimeouts(backupSpec("b1", "h0"), api.BackupTimeouts{ErrorResponsesMax: ptr.To(int32(3))}))
+	ch = newFakeClickHouse("h0")
+	ch.pushErr["delete remote"] = timeout
+	ch.hosts["h0"].emptyReads = 3
+	o = testOrchestrator(t, ch, withTimeouts(backupSpec("b1", "h0"), api.BackupTimeouts{ErrorResponsesMax: ptr.To(int32(3))}))
 	err = o.deleteBackup(context.Background(), stepCleanup, "h0", "remote", "b1")
 	require.ErrorContains(t, err, "h0: delete remote b1 failed: "+timeout.Error(), "no row within errorResponsesMax polls")
 
 	// Reads of the row that fail are no reads without it: retried until the unreachable timeout
-	sc = newFakeSidecars("h0")
-	sc.pushErr["delete local"] = timeout
-	sc.hosts["h0"].actionErrors = 10
-	sc.hosts["h0"].actionError = errors.New("connection refused")
-	o = testOrchestrator(t, sc, withTimeouts(backupSpec("b1", "h0"), api.BackupTimeouts{ErrorResponsesMax: ptr.To(int32(1))}))
+	ch = newFakeClickHouse("h0")
+	ch.pushErr["delete local"] = timeout
+	ch.hosts["h0"].actionErrors = 10
+	ch.hosts["h0"].actionError = errors.New("connection refused")
+	o = testOrchestrator(t, ch, withTimeouts(backupSpec("b1", "h0"), api.BackupTimeouts{ErrorResponsesMax: ptr.To(int32(1))}))
 	require.NoError(t, o.deleteBackup(context.Background(), stepCleanup, "h0", "local", "b1"))
 
 	// An asynchronous command whose insert failed is looked for as before, existenceAttempts times
-	sc = newFakeSidecars("h0")
-	sc.pushErr["create_remote"] = timeout
-	sc.hosts["h0"].emptyReads = 4
-	o = testOrchestrator(t, sc, backupSpec("b1", "h0"))
+	ch = newFakeClickHouse("h0")
+	ch.pushErr["create_remote"] = timeout
+	ch.hosts["h0"].emptyReads = 4
+	o = testOrchestrator(t, ch, backupSpec("b1", "h0"))
 	_, err = o.submit(context.Background(), stepCreate, "h0", "create_remote --rbac b1", true)
 	require.ErrorContains(t, err, "h0: create_remote --rbac b1 failed: "+timeout.Error())
 }

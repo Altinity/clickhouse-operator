@@ -27,9 +27,9 @@ import (
 )
 
 // newTestRegistry returns a registry whose runs drive the fake sidecars.
-func newTestRegistry(sc *fakeSidecars) *runRegistry {
+func newTestRegistry(ch *fakeClickHouse) *runRegistry {
 	registry := newRunRegistry()
-	registry.newClickHouse = func(*model.RunSpec) (clickHouse, error) { return sc, nil }
+	registry.newClickHouse = func(*model.RunSpec) (clickHouse, error) { return ch, nil }
 	registry.clock = clock.RealClock{}
 	registry.poll = time.Millisecond
 	return registry
@@ -37,8 +37,8 @@ func newTestRegistry(sc *fakeSidecars) *runRegistry {
 
 // A run starts only in a term of the registry, which the manager of the backup controllers starts once it leads.
 func TestRunRegistryStartsNoRunOutsideATerm(t *testing.T) {
-	sc := newFakeSidecars("h0")
-	registry := newTestRegistry(sc)
+	ch := newFakeClickHouse("h0")
+	registry := newTestRegistry(ch)
 	key := runKey{kind: api.ClickHouseBackupCRDResourceKind, namespace: testNamespace, name: "b1", cluster: "main", operation: api.BackupRunOperationBackup}
 	start := func() (*run, error) {
 		return registry.start(key, testCHI, newBackupCR("b1"), backupSpec("b1", "h0"), nil, time.Now(), 0, nil)
@@ -65,9 +65,9 @@ func TestRunRegistryStartsNoRunOutsideATerm(t *testing.T) {
 // A run that the end of a term interrupted is dropped as the next term starts, so that the controllers of that term
 // resume it from its status as they do after a restart of the operator; one that completed keeps its outcome.
 func TestRunRegistryDropsTheRunsAnEndedTermInterrupted(t *testing.T) {
-	sc := newFakeSidecars("h0", "h1")
-	sc.hosts["h0"].hang = "create_remote"
-	registry := newTestRegistry(sc)
+	ch := newFakeClickHouse("h0", "h1")
+	ch.hosts["h0"].hang = "create_remote"
+	registry := newTestRegistry(ch)
 	key := func(name string) runKey {
 		return runKey{kind: api.ClickHouseBackupCRDResourceKind, namespace: testNamespace, name: name, cluster: "main", operation: api.BackupRunOperationBackup}
 	}

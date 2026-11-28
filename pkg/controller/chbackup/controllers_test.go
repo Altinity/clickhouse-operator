@@ -34,14 +34,14 @@ import (
 )
 
 // withSidecars runs the runs of the test on the fake sidecars, with the ClickHouse credentials of the operator set.
-func withSidecars(t *testing.T, sc *fakeSidecars) {
+func withSidecars(t *testing.T, ch *fakeClickHouse) {
 	t.Helper()
 	saved, savedPoll := runs.newClickHouse, runs.poll
 	runs.newClickHouse = func(*model.RunSpec) (clickHouse, error) {
 		if err := clickHouseAccess(); err != nil {
 			return nil, err
 		}
-		return sc, nil
+		return ch, nil
 	}
 	runs.poll = time.Millisecond
 	runtime := &chop.Config().Runtime
@@ -71,9 +71,9 @@ func reconcileUntil(t *testing.T, reconcile func() (ctrl.Result, error), done fu
 
 // A backup runs on every cluster it targets, its status recording each run, and completes once each completed.
 func TestBackupRunsOnEveryCluster(t *testing.T) {
-	sc := newFakeSidecars()
-	sc.any = true
-	withSidecars(t, sc)
+	ch := newFakeClickHouse()
+	ch.any = true
+	withSidecars(t, ch)
 	chi := installation(t, api.StatusCompleted, backupCluster("main", 2, true))
 	chb := newBackupCR("b1")
 	chb.Spec.BackupName = "manual"
@@ -89,7 +89,7 @@ func TestBackupRunsOnEveryCluster(t *testing.T) {
 	require.NotNil(t, cluster.Run)
 	require.Equal(t, api.BackupRunOperationBackup, cluster.Run.Operation)
 	require.Len(t, cluster.Run.Actions, 2)
-	require.Equal(t, []string{"chi-demo-main-0-0: create_remote --rbac manual", "chi-demo-main-1-0: create_remote --rbac manual"}, sc.commands())
+	require.Equal(t, []string{"chi-demo-main-0-0: create_remote --rbac manual", "chi-demo-main-1-0: create_remote --rbac manual"}, ch.commands())
 	require.Equal(t, api.BackupReasonStarted, condition(t, got.Status.Conditions, api.BackupConditionStarted).Reason)
 	require.Equal(t, api.BackupReasonCompleted, condition(t, got.Status.Conditions, api.BackupConditionReady).Reason)
 	require.NotEmpty(t, eventMessages(t, c, "OrchestratorBackupCompleted"), "the run posts its Events on the backup")
@@ -98,9 +98,9 @@ func TestBackupRunsOnEveryCluster(t *testing.T) {
 // Without ClickHouse credentials its configuration sets itself the operator drives no sidecar, the default ones
 // included: the backup waits, telling why.
 func TestBackupWaitsForClickHouseAccess(t *testing.T) {
-	sc := newFakeSidecars()
-	sc.any = true
-	withSidecars(t, sc)
+	ch := newFakeClickHouse()
+	ch.any = true
+	withSidecars(t, ch)
 	chop.Config().Runtime.ClickHouseAccessExplicit = ptr.To(false)
 	chi := installation(t, api.StatusCompleted, backupCluster("main", 1, true))
 	c := newClient(t, nil, newBackupCR("b1"))
@@ -112,16 +112,16 @@ func TestBackupWaitsForClickHouseAccess(t *testing.T) {
 	got := getBackup(t, c, "b1")
 	require.Equal(t, api.OperationPhasePending, got.Status.Phase)
 	require.Equal(t, api.BackupReasonNoClickHouseAccess, got.Status.Clusters[0].Reason)
-	require.Empty(t, sc.commands())
+	require.Empty(t, ch.commands())
 }
 
 // A restore runs once its validation holds the schedules of its clusters, and completes.
 func TestRestoreRuns(t *testing.T) {
-	sc := newFakeSidecars()
-	sc.any = true
-	withSidecars(t, sc)
+	ch := newFakeClickHouse()
+	ch.any = true
+	withSidecars(t, ch)
 	for _, host := range []string{"chi-demo-main-0-0", "chi-demo-main-0-1"} {
-		sc.hosts[host] = &fakeHost{remote: []backupRow{{Name: "nightly-20260101-000000", DataSize: 1, MetadataSize: 1}}}
+		ch.hosts[host] = &fakeHost{remote: []backupRow{{Name: "nightly-20260101-000000", DataSize: 1, MetadataSize: 1}}}
 	}
 	chi := installation(t, api.StatusCompleted, backupCluster("main", 1, true))
 	c := newClient(t, nil, newRestoreCR("r1"))
@@ -131,15 +131,15 @@ func TestRestoreRuns(t *testing.T) {
 	})
 	got := getRestore(t, c, "r1")
 	require.Equal(t, api.OperationPhaseCompleted, got.Status.Phase, got.Status.Clusters[0].Message)
-	require.Contains(t, sc.commands(), "chi-demo-main-0-0: restore --data=1 --ignore-dependencies nightly-20260101-000000")
-	require.Contains(t, sc.commands(), "chi-demo-main-0-1: restore --schema=1 --ignore-dependencies nightly-20260101-000000")
+	require.Contains(t, ch.commands(), "chi-demo-main-0-0: restore --data=1 --ignore-dependencies nightly-20260101-000000")
+	require.Contains(t, ch.commands(), "chi-demo-main-0-1: restore --schema=1 --ignore-dependencies nightly-20260101-000000")
 }
 
 // A backup waits while a restore of its cluster runs: two operations never drive one cluster at once.
 func TestBackupWaitsForARestoreOfItsCluster(t *testing.T) {
-	sc := newFakeSidecars()
-	sc.any = true
-	withSidecars(t, sc)
+	ch := newFakeClickHouse()
+	ch.any = true
+	withSidecars(t, ch)
 	chi := installation(t, api.StatusCompleted, backupCluster("main", 1, true))
 	restore := newRestoreCR("r1")
 	restore.Status.Phase = api.OperationPhaseRunning
@@ -153,16 +153,16 @@ func TestBackupWaitsForARestoreOfItsCluster(t *testing.T) {
 	}
 	got := getBackup(t, c, "b1")
 	require.Equal(t, api.BackupReasonOperationInProgress, got.Status.Clusters[0].Reason)
-	require.Empty(t, sc.commands())
+	require.Empty(t, ch.commands())
 }
 
 // A schedule runs at the scheduled times of all its entries on every cluster it backs up, no resource made for a run: the run
 // lives in status.active, then in status.recentRuns, and the status of its cluster tells the backup it made. A scheduled time
 // before the schedule was created never runs.
 func TestScheduleRunsAtItsSlots(t *testing.T) {
-	sc := newFakeSidecars()
-	sc.any = true
-	withSidecars(t, sc)
+	ch := newFakeClickHouse()
+	ch.any = true
+	withSidecars(t, ch)
 	chi := installation(t, api.StatusCompleted, backupCluster("main", 1, true))
 	chbs := newScheduleCR("nightly")
 	chbs.Spec.BackupNamePrefix = "nightly"
@@ -195,15 +195,15 @@ func TestScheduleRunsAtItsSlots(t *testing.T) {
 	require.Equal(t, "nightly-20261112030000", got.Status.LastBackupName)
 	require.Equal(t, []string{"chi-demo-main-0-0"}, got.Status.Clusters[0].RetentionHosts)
 	require.Equal(t, api.BackupReasonCompleted, condition(t, got.Status.Conditions, api.BackupConditionLastBackupSucceeded).Reason)
-	require.Equal(t, []string{"chi-demo-main-0-0: create_remote --rbac nightly-20261112030000"}, sc.commands())
+	require.Equal(t, []string{"chi-demo-main-0-0: create_remote --rbac nightly-20261112030000"}, ch.commands())
 
 	// The scheduled time that ran never runs again. The next one does.
 	_, err = reconcile()
 	require.NoError(t, err)
-	require.Len(t, sc.commands(), 1)
+	require.Len(t, ch.commands(), 1)
 	clock.SetTime(time.Date(2026, time.November, 13, 3, 0, 1, 0, time.UTC))
 	reconcileUntil(t, reconcile, func() bool { return len(getSchedule(t, c, "nightly").Status.RecentRuns) == 2 })
-	require.True(t, strings.HasSuffix(sc.commands()[1], "create_remote --rbac nightly-20261113030000"))
+	require.True(t, strings.HasSuffix(ch.commands()[1], "create_remote --rbac nightly-20261113030000"))
 	recent := getSchedule(t, c, "nightly").Status.RecentRuns
 	require.Equal(t, "nightly-20261113030000", recent[0].BackupName, "newest first")
 }
@@ -211,9 +211,9 @@ func TestScheduleRunsAtItsSlots(t *testing.T) {
 // The night the clocks go back, an hourly schedule of a zone that repeats a wall-clock hour runs the scheduled times of that hour
 // once, the first occurrence: the second would make a backup of the name of the first, which the preflight refuses.
 func TestScheduleRunsTheRepeatedWallClockHourOnce(t *testing.T) {
-	sc := newFakeSidecars()
-	sc.any = true
-	withSidecars(t, sc)
+	ch := newFakeClickHouse()
+	ch.any = true
+	withSidecars(t, ch)
 	chi := installation(t, api.StatusCompleted, backupCluster("main", 1, true))
 	chbs := newScheduleCR("nightly")
 	chbs.Spec.BackupNamePrefix = "nightly"
@@ -229,7 +229,7 @@ func TestScheduleRunsTheRepeatedWallClockHourOnce(t *testing.T) {
 
 	// 00:00Z is 02:00 CEST, 01:00Z is 02:00 CET again, 02:00Z is 03:00 CET
 	reconcileUntil(t, reconcile, func() bool { return len(getSchedule(t, c, "nightly").Status.RecentRuns) == 1 })
-	require.Equal(t, []string{"chi-demo-main-0-0: create_remote --rbac nightly-20261025020000"}, sc.commands())
+	require.Equal(t, []string{"chi-demo-main-0-0: create_remote --rbac nightly-20261025020000"}, ch.commands())
 
 	clock.SetTime(time.Date(2026, time.October, 25, 1, 0, 5, 0, time.UTC))
 	for i := 0; i < 5; i++ {
@@ -240,12 +240,12 @@ func TestScheduleRunsTheRepeatedWallClockHourOnce(t *testing.T) {
 	got := getSchedule(t, c, "nightly")
 	require.Empty(t, got.Status.Active, "the second 02:00 starts no run")
 	require.Len(t, got.Status.RecentRuns, 1)
-	require.Len(t, sc.commands(), 1)
+	require.Len(t, ch.commands(), 1)
 	require.Equal(t, time.Date(2026, time.October, 25, 2, 0, 0, 0, time.UTC), got.Status.NextScheduleTime.Time.UTC(), "the next scheduled time is 03:00")
 
 	clock.SetTime(time.Date(2026, time.October, 25, 2, 0, 5, 0, time.UTC))
 	reconcileUntil(t, reconcile, func() bool { return len(getSchedule(t, c, "nightly").Status.RecentRuns) == 2 })
-	require.Equal(t, "chi-demo-main-0-0: create_remote --rbac nightly-20261025030000", sc.commands()[1])
+	require.Equal(t, "chi-demo-main-0-0: create_remote --rbac nightly-20261025030000", ch.commands()[1])
 	for _, run := range getSchedule(t, c, "nightly").Status.RecentRuns {
 		require.Equal(t, api.OperationPhaseCompleted, run.Phase, run.Message)
 	}
@@ -254,9 +254,9 @@ func TestScheduleRunsTheRepeatedWallClockHourOnce(t *testing.T) {
 // A schedule held by a restore of its cluster runs nothing. A scheduled time missed by more than startingDeadlineSeconds is
 // skipped.
 func TestScheduleHoldsForARestoreAndSkipsLateSlots(t *testing.T) {
-	sc := newFakeSidecars()
-	sc.any = true
-	withSidecars(t, sc)
+	ch := newFakeClickHouse()
+	ch.any = true
+	withSidecars(t, ch)
 	chi := installation(t, api.StatusCompleted, backupCluster("main", 1, true))
 	chbs := newScheduleCR("nightly")
 	chbs.CreationTimestamp = meta.NewTime(time.Date(2026, time.November, 1, 0, 0, 0, 0, time.UTC))
@@ -282,15 +282,15 @@ func TestScheduleHoldsForARestoreAndSkipsLateSlots(t *testing.T) {
 	require.Empty(t, got.Status.Active, "the scheduled time is past its starting deadline")
 	require.Equal(t, time.Date(2026, time.November, 12, 3, 0, 0, 0, time.UTC), got.Status.Clusters[0].LastScheduleTime.Time.UTC())
 	require.NotEmpty(t, eventMessages(t, c, reasonScheduledRunSkipped))
-	require.Empty(t, sc.commands())
+	require.Empty(t, ch.commands())
 }
 
 // The scheduled times missed since the last scheduled time of a cluster, as the operator did not run, are told by a ScheduledRunSkipped
 // warning when the latest scheduled time runs. A run of the next scheduled time tells none.
 func TestScheduleWarnsOfMissedSlots(t *testing.T) {
-	sc := newFakeSidecars()
-	sc.any = true
-	withSidecars(t, sc)
+	ch := newFakeClickHouse()
+	ch.any = true
+	withSidecars(t, ch)
 	chi := installation(t, api.StatusCompleted, backupCluster("main", 1, true))
 	chbs := newScheduleCR("nightly")
 	chbs.CreationTimestamp = meta.NewTime(time.Date(2026, time.November, 1, 0, 0, 0, 0, time.UTC))

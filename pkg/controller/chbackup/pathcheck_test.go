@@ -55,9 +55,9 @@ var replicaSharedPaths = map[string]string{
 // A backup of every replica whose replicas would write the backup of one name at one storage path is aborted before
 // anything is sent to a sidecar, telling why in its status and in a Warning Event.
 func TestBackupOfEveryReplicaAtOneStoragePathIsAborted(t *testing.T) {
-	sc := newFakeSidecars()
-	sc.any = true
-	withSidecars(t, sc)
+	ch := newFakeClickHouse()
+	ch.any = true
+	withSidecars(t, ch)
 	chi := installation(t, api.StatusCompleted, backupCluster("main", 1, true))
 	chb := newBackupCR("b1")
 	chb.Spec.BackupName = "manual"
@@ -74,7 +74,7 @@ func TestBackupOfEveryReplicaAtOneStoragePathIsAborted(t *testing.T) {
 	require.Contains(t, cluster.Message, "storage path 's3://backups/backup/main/0' is not unique: replicas chi-demo-main-0-0 and "+
 		"chi-demo-main-0-1 of shard 0 of cluster main both write a backup of one name there")
 	require.Nil(t, cluster.Run, "no run started")
-	require.Empty(t, sc.commands())
+	require.Empty(t, ch.commands())
 	events := eventMessagesOfType(t, c, api.BackupReasonStoragePathConflict, core.EventTypeWarning)
 	require.Len(t, events, 1)
 	require.Contains(t, events[0], "give every replica a storage path of its own, e.g. with {replica}")
@@ -83,9 +83,9 @@ func TestBackupOfEveryReplicaAtOneStoragePathIsAborted(t *testing.T) {
 // A backup of every replica at paths of their own runs, a macro the operator does not define in a path warned of, in
 // an Event, not refused.
 func TestBackupOfEveryReplicaAtPathsOfTheirOwnRuns(t *testing.T) {
-	sc := newFakeSidecars()
-	sc.any = true
-	withSidecars(t, sc)
+	ch := newFakeClickHouse()
+	ch.any = true
+	withSidecars(t, ch)
 	chi := installation(t, api.StatusCompleted, backupCluster("main", 1, true))
 	chb := newBackupCR("b1")
 	chb.Spec.BackupName = "manual"
@@ -100,7 +100,7 @@ func TestBackupOfEveryReplicaAtPathsOfTheirOwnRuns(t *testing.T) {
 	})
 	got := getBackup(t, c, "b1")
 	require.Equal(t, api.OperationPhaseCompleted, got.Status.Phase, got.Status.Clusters[0].Message)
-	require.Len(t, sc.commands(), 2, "both replicas back up")
+	require.Len(t, ch.commands(), 2, "both replicas back up")
 	advice := eventMessagesOfType(t, c, "OrchestratorStoragePathAdvice", core.EventTypeWarning)
 	require.Len(t, advice, 1)
 	require.Contains(t, advice[0], "the storage path check skips the object disk path 'object_disks/{layer}/{shard}/{replica}' of "+
@@ -110,9 +110,9 @@ func TestBackupOfEveryReplicaAtPathsOfTheirOwnRuns(t *testing.T) {
 // A schedule of a backup of every replica whose replicas would write the backup of one name at one storage path is
 // aborted, and runs nothing, until the paths change.
 func TestScheduleOfEveryReplicaAtOneStoragePathIsAborted(t *testing.T) {
-	sc := newFakeSidecars()
-	sc.any = true
-	withSidecars(t, sc)
+	ch := newFakeClickHouse()
+	ch.any = true
+	withSidecars(t, ch)
 	chi := installation(t, api.StatusCompleted, backupCluster("main", 1, true))
 	chbs := newScheduleCR("nightly")
 	chbs.Spec.BackupNamePrefix = "nightly"
@@ -134,7 +134,7 @@ func TestScheduleOfEveryReplicaAtOneStoragePathIsAborted(t *testing.T) {
 	require.Equal(t, api.BackupReasonStoragePathConflict, validated.Reason)
 	require.Empty(t, got.Status.Active, "the backup at the scheduled time does not run")
 	require.Len(t, eventMessagesOfType(t, c, reasonScheduleAborted, core.EventTypeWarning), 1)
-	require.Empty(t, sc.commands())
+	require.Empty(t, ch.commands())
 
 	// Paths of their own for every replica release it
 	fixed := storageSettings(t, chi, "main", map[string]string{
@@ -149,5 +149,5 @@ func TestScheduleOfEveryReplicaAtOneStoragePathIsAborted(t *testing.T) {
 	got = getSchedule(t, c, "nightly")
 	require.Equal(t, api.SchedulePhaseActive, got.Status.Phase, got.Status.Message)
 	require.Equal(t, api.OperationPhaseCompleted, got.Status.RecentRuns[0].Phase, got.Status.RecentRuns[0].Message)
-	require.Len(t, sc.commands(), 2, "both replicas back up")
+	require.Len(t, ch.commands(), 2, "both replicas back up")
 }

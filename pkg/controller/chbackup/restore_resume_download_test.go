@@ -66,11 +66,11 @@ func earlierDownloads(command string, hosts ...string) []api.BackupRunAction {
 // earlier run left: its preflight checks that copy in place of downloading the schema over it, and deletes it not. A
 // host its earlier run downloaded nothing on gets the copy of the schema as ever, deleted before the download.
 func TestRestoreRerunFromAnotherInstallationResumesItsDownload(t *testing.T) {
-	sc := newFakeSidecars("h0", "h1")
-	sc.hosts["h0"].local = []backupRow{{Name: "b1", Location: "local", Desc: "broken (can't stat metadata.json)"}}
+	ch := newFakeClickHouse("h0", "h1")
+	ch.hosts["h0"].local = []backupRow{{Name: "b1", Location: "local", Desc: "broken (can't stat metadata.json)"}}
 	spec := foreignRestoreSpec()
 	spec.PreviousActions = earlierDownloads(foreignDownload, "h0")
-	outcome, status, events := runOf(t, sc, spec, nil)
+	outcome, status, events := runOf(t, ch, spec, nil)
 	require.False(t, outcome.failed, outcome.message)
 	require.Equal(t, []string{
 		"h1: download --schema --rbac " + foreignEnv + " b1",
@@ -81,7 +81,7 @@ func TestRestoreRerunFromAnotherInstallationResumesItsDownload(t *testing.T) {
 		"h1: restore --data=1 --ignore-dependencies --replicated-copy-to-detached " + foreignEnv + " b1",
 		"h0: restore --data=1 --ignore-dependencies " + foreignEnv + " b1",
 		"h0: delete local b1", "h1: delete local b1",
-	}, sc.commands())
+	}, ch.commands())
 	require.Equal(t, []string{"h0"}, status.Plan.Resumed)
 	require.Empty(t, status.Plan.Replaced)
 	require.NotContains(t, reasonsOf(events), "OrchestratorRerunReplaced")
@@ -89,7 +89,7 @@ func TestRestoreRerunFromAnotherInstallationResumesItsDownload(t *testing.T) {
 	require.Contains(t, eventsOf(events, "OrchestratorHostStepSucceeded"), "h1: download b1 succeeded")
 
 	// A copy no run of the restore downloaded is refused as ever
-	foreign := newFakeSidecars("h0", "h1")
+	foreign := newFakeClickHouse("h0", "h1")
 	foreign.hosts["h1"].local = []backupRow{{Name: "b1", Location: "local", Desc: "broken (can't stat metadata.json)"}}
 	outcome, _, _ = runOf(t, foreign, spec, nil)
 	require.True(t, outcome.failed)
@@ -100,19 +100,19 @@ func TestRestoreRerunFromAnotherInstallationResumesItsDownload(t *testing.T) {
 // Without resumeDownload a rerun of a restore from another installation with validateTopology deletes the local copy its
 // earlier run downloaded before its preflight, and downloads the backup again from scratch.
 func TestRestoreRerunFromAnotherInstallationStartsOver(t *testing.T) {
-	sc := newFakeSidecars("h0", "h1")
-	sc.hosts["h0"].local = []backupRow{{Name: "b1", Location: "local", Desc: "broken (can't stat metadata.json)"}}
+	ch := newFakeClickHouse("h0", "h1")
+	ch.hosts["h0"].local = []backupRow{{Name: "b1", Location: "local", Desc: "broken (can't stat metadata.json)"}}
 	spec := foreignRestoreSpec()
 	spec.ResumeDownload = false
 	spec.PreviousActions = earlierDownloads(foreignDownload, "h0")
-	outcome, status, events := runOf(t, sc, spec, nil)
+	outcome, status, events := runOf(t, ch, spec, nil)
 	require.False(t, outcome.failed, outcome.message)
 	require.Equal(t, []string{
 		"h0: delete local b1",
 		"h0: download --schema --rbac " + foreignEnv + " b1", "h1: download --schema --rbac " + foreignEnv + " b1",
 		"h0: delete local b1", "h1: delete local b1",
 		"h0: " + foreignDownload, "h1: " + foreignDownload,
-	}, sc.commands()[:7])
+	}, ch.commands()[:7])
 	require.Equal(t, []string{"h0"}, status.Plan.Replaced)
 	require.Empty(t, status.Plan.Resumed)
 	require.Equal(t, []string{"h0: the local copy of b1 an earlier run of the restore downloaded deleted, the download starts over"},
@@ -124,33 +124,33 @@ func TestRestoreRerunFromAnotherInstallationStartsOver(t *testing.T) {
 // Without resumeDownload a rerun of a restore of the own backups deletes the local copies its earlier run downloaded,
 // complete or not, and downloads the backup again; by default it resumes the incomplete one and keeps the complete one.
 func TestRestoreRerunStartsOverWithoutResumeDownload(t *testing.T) {
-	setup := func() *fakeSidecars {
-		sc := newFakeSidecars("h0", "h1")
+	setup := func() *fakeClickHouse {
+		ch := newFakeClickHouse("h0", "h1")
 		for _, host := range []string{"h0", "h1"} {
-			sc.hosts[host].remote = []backupRow{{Name: "b1", DataSize: 1, MetadataSize: 1}}
+			ch.hosts[host].remote = []backupRow{{Name: "b1", DataSize: 1, MetadataSize: 1}}
 		}
-		sc.hosts["h0"].local = []backupRow{{Name: "b1", Location: "local", Desc: "broken (can't stat metadata.json)"}}
-		sc.hosts["h1"].local = []backupRow{{Name: "b1", Location: "local", DataSize: 100, MetadataSize: 10}}
-		return sc
+		ch.hosts["h0"].local = []backupRow{{Name: "b1", Location: "local", Desc: "broken (can't stat metadata.json)"}}
+		ch.hosts["h1"].local = []backupRow{{Name: "b1", Location: "local", DataSize: 100, MetadataSize: 10}}
+		return ch
 	}
 	spec := restoreSpec("h0", "h1")
 	spec.ResumeDownload = false
 	spec.PreviousActions = earlierDownloads("download --hardlink-exists-files b1", "h0", "h1")
-	sc := setup()
-	outcome, status, events := runOf(t, sc, spec, nil)
+	ch := setup()
+	outcome, status, events := runOf(t, ch, spec, nil)
 	require.False(t, outcome.failed, outcome.message)
 	require.Equal(t, []string{
 		"h0: delete local b1", "h1: delete local b1",
 		"h0: download --hardlink-exists-files b1", "h1: download --hardlink-exists-files b1",
-	}, sc.commands()[:4])
+	}, ch.commands()[:4])
 	require.Equal(t, []string{"h0", "h1"}, status.Plan.Replaced)
 	require.Len(t, eventsOf(events, "OrchestratorRerunReplaced"), 2)
 
 	spec.ResumeDownload = true
-	sc = setup()
-	outcome, status, events = runOf(t, sc, spec, nil)
+	ch = setup()
+	outcome, status, events = runOf(t, ch, spec, nil)
 	require.False(t, outcome.failed, outcome.message)
-	require.Equal(t, []string{"h0: download --hardlink-exists-files b1"}, commandsHolding(sc, "download"),
+	require.Equal(t, []string{"h0: download --hardlink-exists-files b1"}, commandsHolding(ch, "download"),
 		"the incomplete copy is resumed, the complete one kept")
 	require.Equal(t, []string{"h0"}, status.Plan.Resumed)
 	require.Empty(t, eventsOf(events, "OrchestratorRerunReplaced"))
@@ -161,20 +161,20 @@ func TestRestoreFirstRunIgnoresResumeDownload(t *testing.T) {
 	var commands [][]string
 	for _, resume := range []bool{true, false} {
 		for _, foreign := range []bool{false, true} {
-			sc := newFakeSidecars("h0", "h1")
+			ch := newFakeClickHouse("h0", "h1")
 			spec := foreignRestoreSpec()
 			if !foreign {
 				spec = restoreSpec("h0", "h1")
 				for _, host := range []string{"h0", "h1"} {
-					sc.hosts[host].remote = []backupRow{{Name: "b1", DataSize: 1, MetadataSize: 1}}
+					ch.hosts[host].remote = []backupRow{{Name: "b1", DataSize: 1, MetadataSize: 1}}
 				}
 			}
 			spec.ResumeDownload = resume
-			outcome, status, events := runOf(t, sc, spec, nil)
+			outcome, status, events := runOf(t, ch, spec, nil)
 			require.False(t, outcome.failed, outcome.message)
 			require.Empty(t, status.Plan.Replaced)
 			require.Empty(t, eventsOf(events, "OrchestratorRerunReplaced"))
-			commands = append(commands, sc.commands())
+			commands = append(commands, ch.commands())
 		}
 	}
 	require.Equal(t, commands[0], commands[2])

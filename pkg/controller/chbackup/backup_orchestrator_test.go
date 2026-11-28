@@ -64,9 +64,9 @@ func (host *fakeHost) runs() bool {
 	return slices.ContainsFunc(host.actions, func(row actionRow) bool { return row.running() })
 }
 
-// fakeSidecars runs the commands of the tests on fake hosts at once, as clickhouse-backup would: create_remote makes a
+// fakeClickHouse runs the commands of the tests on fake hosts at once, as clickhouse-backup would: create_remote makes a
 // remote backup, download a local one, delete deletes one, restore changes nothing the tests read.
-type fakeSidecars struct {
+type fakeClickHouse struct {
 	mu    sync.Mutex
 	hosts map[string]*fakeHost
 	// seconds is the clock of ClickHouse, which every query moves on
@@ -95,15 +95,15 @@ type fakeSidecars struct {
 	remaining map[string]int
 }
 
-func newFakeSidecars(hosts ...string) *fakeSidecars {
-	f := &fakeSidecars{hosts: map[string]*fakeHost{}, fail: map[string]string{}, pushErr: map[string]error{}}
+func newFakeClickHouse(hosts ...string) *fakeClickHouse {
+	f := &fakeClickHouse{hosts: map[string]*fakeHost{}, fail: map[string]string{}, pushErr: map[string]error{}}
 	for _, host := range hosts {
 		f.hosts[host] = &fakeHost{}
 	}
 	return f
 }
 
-func (f *fakeSidecars) now() time.Time {
+func (f *fakeClickHouse) now() time.Time {
 	f.seconds++
 	return time.Date(2026, time.November, 12, 0, 0, 0, 0, time.UTC).Add(time.Duration(f.seconds) * time.Second)
 }
@@ -114,7 +114,7 @@ func clickHouseTime(value string) time.Time {
 	return t
 }
 
-func (f *fakeSidecars) host(name string) (*fakeHost, error) {
+func (f *fakeClickHouse) host(name string) (*fakeHost, error) {
 	host, found := f.hosts[name]
 	switch {
 	case !found && f.any:
@@ -126,7 +126,7 @@ func (f *fakeSidecars) host(name string) (*fakeHost, error) {
 	return host, nil
 }
 
-func (f *fakeSidecars) Now(_ context.Context, host string) (string, error) {
+func (f *fakeClickHouse) Now(_ context.Context, host string) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if _, err := f.host(host); err != nil {
@@ -135,7 +135,7 @@ func (f *fakeSidecars) Now(_ context.Context, host string) (string, error) {
 	return f.now().Format(clickHouseTimeLayout), nil
 }
 
-func (f *fakeSidecars) Push(_ context.Context, name, command string, receiveTimeout time.Duration) error {
+func (f *fakeClickHouse) Push(_ context.Context, name, command string, receiveTimeout time.Duration) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	host, err := f.host(name)
@@ -233,7 +233,7 @@ func (f *fakeSidecars) Push(_ context.Context, name, command string, receiveTime
 	return nil
 }
 
-func (f *fakeSidecars) Action(_ context.Context, name, command, timeFrom string) (*actionRow, error) {
+func (f *fakeClickHouse) Action(_ context.Context, name, command, timeFrom string) (*actionRow, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	host, err := f.host(name)
@@ -262,7 +262,7 @@ func (f *fakeSidecars) Action(_ context.Context, name, command, timeFrom string)
 	return nil, nil
 }
 
-func (f *fakeSidecars) Actions(_ context.Context, name, timeFrom string) ([]actionRow, error) {
+func (f *fakeClickHouse) Actions(_ context.Context, name, timeFrom string) ([]actionRow, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	host, err := f.host(name)
@@ -278,7 +278,7 @@ func (f *fakeSidecars) Actions(_ context.Context, name, timeFrom string) ([]acti
 	return rows, nil
 }
 
-func (f *fakeSidecars) Busy(_ context.Context, name string) (bool, error) {
+func (f *fakeClickHouse) Busy(_ context.Context, name string) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	host, err := f.host(name)
@@ -288,7 +288,7 @@ func (f *fakeSidecars) Busy(_ context.Context, name string) (bool, error) {
 	return host.runs(), nil
 }
 
-func (f *fakeSidecars) Running(_ context.Context, name string) ([]actionRow, error) {
+func (f *fakeClickHouse) Running(_ context.Context, name string) ([]actionRow, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	host, err := f.host(name)
@@ -307,7 +307,7 @@ func (f *fakeSidecars) Running(_ context.Context, name string) ([]actionRow, err
 	return rows, nil
 }
 
-func (f *fakeSidecars) List(_ context.Context, name, location string) ([]backupRow, error) {
+func (f *fakeClickHouse) List(_ context.Context, name, location string) ([]backupRow, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	host, err := f.host(name)
@@ -320,7 +320,7 @@ func (f *fakeSidecars) List(_ context.Context, name, location string) ([]backupR
 	return slices.Clone(host.remote), nil
 }
 
-func (f *fakeSidecars) Ready(_ context.Context, name string) error {
+func (f *fakeClickHouse) Ready(_ context.Context, name string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	host, err := f.host(name)
@@ -331,7 +331,7 @@ func (f *fakeSidecars) Ready(_ context.Context, name string) error {
 }
 
 // Query answers the queries of the orchestrator from the fake hosts.
-func (f *fakeSidecars) Query(ctx context.Context, host, query string) ([]map[string]string, error) {
+func (f *fakeClickHouse) Query(ctx context.Context, host, query string) ([]map[string]string, error) {
 	actionRows := func(rows []actionRow, err error) ([]map[string]string, error) {
 		var out []map[string]string
 		for _, row := range rows {
@@ -385,7 +385,7 @@ func (f *fakeSidecars) Query(ctx context.Context, host, query string) ([]map[str
 }
 
 // Exec runs the command an INSERT INTO system.backup_actions inserts.
-func (f *fakeSidecars) Exec(ctx context.Context, host, query string, _ time.Duration) error {
+func (f *fakeClickHouse) Exec(ctx context.Context, host, query string, _ time.Duration) error {
 	seconds, _ := strconv.Atoi(regexp.MustCompile(`http_receive_timeout = (\d+)`).FindStringSubmatch(query)[1])
 	return f.Push(ctx, host, sqlValues(query)[0], time.Duration(seconds)*time.Second)
 }
@@ -400,7 +400,7 @@ func sqlValues(query string) []string {
 }
 
 // commands returns the commands inserted, "host: command".
-func (f *fakeSidecars) commands() []string {
+func (f *fakeClickHouse) commands() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return slices.Clone(f.pushed)
@@ -413,7 +413,7 @@ type postedEvent struct {
 
 // runOf runs the spec on the fake sidecars from the status given, nil for a run that starts, and returns how it went,
 // its status and its Events.
-func runOf(t *testing.T, sc *fakeSidecars, spec *model.RunSpec, status *api.BackupRunStatus) (runOutcome, *api.BackupRunStatus, []postedEvent) {
+func runOf(t *testing.T, ch *fakeClickHouse, spec *model.RunSpec, status *api.BackupRunStatus) (runOutcome, *api.BackupRunStatus, []postedEvent) {
 	t.Helper()
 	resumed := status != nil
 	if status == nil {
@@ -422,7 +422,7 @@ func runOf(t *testing.T, sc *fakeSidecars, spec *model.RunSpec, status *api.Back
 	var events []postedEvent
 	o := &orchestrator{
 		spec:   spec,
-		ch:     sc,
+		ch:     ch,
 		mu:     &sync.Mutex{},
 		status: status,
 		event: func(eventType, reason, message string) {
@@ -454,10 +454,10 @@ func backupSpec(name string, hosts ...string) *model.RunSpec {
 // A backup is made by create_remote --rbac of its name on every host at once, inserted into system.backup_actions of
 // each, and completes once the row of each tells success.
 func TestOrchestratorBacksUp(t *testing.T) {
-	sc := newFakeSidecars("h0", "h1")
-	outcome, status, events := runOf(t, sc, backupSpec("b1", "h0", "h1"), nil)
+	ch := newFakeClickHouse("h0", "h1")
+	outcome, status, events := runOf(t, ch, backupSpec("b1", "h0", "h1"), nil)
 	require.False(t, outcome.failed, outcome.message)
-	require.Equal(t, []string{"h0: create_remote --rbac b1", "h1: create_remote --rbac b1"}, sc.commands())
+	require.Equal(t, []string{"h0: create_remote --rbac b1", "h1: create_remote --rbac b1"}, ch.commands())
 	require.Equal(t, "b1", outcome.backupName)
 	require.Empty(t, outcome.noData)
 	require.True(t, status.Mutated)
@@ -473,20 +473,20 @@ func TestOrchestratorBacksUp(t *testing.T) {
 
 // A backup the storage of a host holds already is refused before anything changes.
 func TestOrchestratorRefusesABackupThatExists(t *testing.T) {
-	sc := newFakeSidecars("h0", "h1")
-	sc.hosts["h1"].remote = []backupRow{{Name: "b1"}}
-	outcome, _, _ := runOf(t, sc, backupSpec("b1", "h0", "h1"), nil)
+	ch := newFakeClickHouse("h0", "h1")
+	ch.hosts["h1"].remote = []backupRow{{Name: "b1"}}
+	outcome, _, _ := runOf(t, ch, backupSpec("b1", "h0", "h1"), nil)
 	require.True(t, outcome.failed)
 	require.True(t, outcome.unchanged)
 	require.Equal(t, "backup b1 already exists in the storage of h1", outcome.message)
-	require.Empty(t, sc.commands())
+	require.Empty(t, ch.commands())
 }
 
 // A backup made with config overrides takes an --env flag of each; an incremental one from a base takes it by
 // --diff-from-remote.
 func TestOrchestratorBacksUpWithOverridesAndABase(t *testing.T) {
-	sc := newFakeSidecars("h0")
-	sc.hosts["h0"].remote = []backupRow{{Name: "base", DataSize: 1, MetadataSize: 1}}
+	ch := newFakeClickHouse("h0")
+	ch.hosts["h0"].remote = []backupRow{{Name: "base", DataSize: 1, MetadataSize: 1}}
 	spec := backupSpec("b1", "h0")
 	spec.ConfigOverrides = []string{"S3_STORAGE_CLASS=GLACIER"}
 	spec.DiffFromRemote = "base"
@@ -494,14 +494,14 @@ func TestOrchestratorBacksUpWithOverridesAndABase(t *testing.T) {
 	spec.SkipTables = []string{"db.tmp_*", "logs.*"}
 	spec.SkipTableEngines = []string{"Kafka", "RabbitMQ"}
 	spec.Partitions = []string{"2026", "2027"}
-	outcome, status, _ := runOf(t, sc, spec, nil)
+	outcome, status, _ := runOf(t, ch, spec, nil)
 	require.False(t, outcome.failed, outcome.message)
 	require.Equal(t, []string{"h0: create_remote --rbac --env=S3_STORAGE_CLASS=GLACIER --tables=db.*,other.t? --partitions=2026,2027 " +
 		"--env=CLICKHOUSE_SKIP_TABLES=" + defaultSkipTables + ",db.tmp_*,logs.* --env=CLICKHOUSE_SKIP_TABLE_ENGINES=Kafka,RabbitMQ " +
-		"--diff-from-remote=base b1"}, sc.commands())
+		"--diff-from-remote=base b1"}, ch.commands())
 	require.Equal(t, "base", status.Hosts[0].Base)
 
-	missing := newFakeSidecars("h0")
+	missing := newFakeClickHouse("h0")
 	outcome, _, _ = runOf(t, missing, spec, nil)
 	require.True(t, outcome.failed)
 	require.Equal(t, "base backup base is missing in the storage of h0", outcome.message)
@@ -509,13 +509,13 @@ func TestOrchestratorBacksUpWithOverridesAndABase(t *testing.T) {
 
 // A failed backup deletes what it left, local and remote, on the hosts it failed on.
 func TestOrchestratorDropsAFailedBackup(t *testing.T) {
-	sc := newFakeSidecars("h0", "h1")
-	sc.fail["h1|create_remote"] = "upload failed"
-	outcome, _, events := runOf(t, sc, backupSpec("b1", "h0", "h1"), nil)
+	ch := newFakeClickHouse("h0", "h1")
+	ch.fail["h1|create_remote"] = "upload failed"
+	outcome, _, events := runOf(t, ch, backupSpec("b1", "h0", "h1"), nil)
 	require.True(t, outcome.failed)
 	require.False(t, outcome.unchanged)
 	require.Contains(t, outcome.message, "backup b1 failed on h1: h1: create_remote --rbac b1 ended with status 'error': upload failed")
-	require.Equal(t, []string{"h0: create_remote --rbac b1", "h1: create_remote --rbac b1"}, sc.commands(),
+	require.Equal(t, []string{"h0: create_remote --rbac b1", "h1: create_remote --rbac b1"}, ch.commands(),
 		"a backup that failed left nothing to delete")
 	require.Contains(t, reasonsOf(events), "OrchestratorHostFailed")
 	require.Contains(t, reasonsOf(events), "OrchestratorBackupFailed")
@@ -525,20 +525,20 @@ func TestOrchestratorDropsAFailedBackup(t *testing.T) {
 // loses its own copy, which the run deletes, and the backup fails only on a shard no replica of which made it.
 func TestOrchestratorBacksUpAShardOnAnyReplica(t *testing.T) {
 	shardOf := func(host string) string { return strings.SplitN(host, "-", 2)[0] }
-	sc := newFakeSidecars("s0-r0", "s0-r1", "s1-r0", "s1-r1")
-	sc.fail["s0-r0|create_remote"] = "upload failed"
+	ch := newFakeClickHouse("s0-r0", "s0-r1", "s1-r0", "s1-r1")
+	ch.fail["s0-r0|create_remote"] = "upload failed"
 	spec := backupSpec("b1", "s0-r0", "s0-r1", "s1-r0", "s1-r1")
 	spec.Shard = shardOf
-	outcome, _, events := runOf(t, sc, spec, nil)
+	outcome, _, events := runOf(t, ch, spec, nil)
 	require.False(t, outcome.failed, outcome.message)
 	require.Equal(t, []string{"s0-r1", "s1-r0", "s1-r1"}, outcome.hostsUsed)
 	require.Contains(t, reasonsOf(events), "OrchestratorReplicaFailed")
 	require.NotContains(t, reasonsOf(events), "OrchestratorBackupFailed")
 
-	sc = newFakeSidecars("s0-r0", "s0-r1", "s1-r0", "s1-r1")
-	sc.fail["s0-r0|create_remote"] = "upload failed"
-	sc.fail["s0-r1|create_remote"] = "upload failed"
-	outcome, _, events = runOf(t, sc, spec, nil)
+	ch = newFakeClickHouse("s0-r0", "s0-r1", "s1-r0", "s1-r1")
+	ch.fail["s0-r0|create_remote"] = "upload failed"
+	ch.fail["s0-r1|create_remote"] = "upload failed"
+	outcome, _, events = runOf(t, ch, spec, nil)
 	require.True(t, outcome.failed)
 	require.Contains(t, outcome.message, "backup b1 failed on s0-r0, s0-r1")
 	require.Contains(t, reasonsOf(events), "OrchestratorBackupFailed")
@@ -546,9 +546,9 @@ func TestOrchestratorBacksUpAShardOnAnyReplica(t *testing.T) {
 
 // A backup counts as complete for retention once every shard lists it complete on any of its replicas.
 func TestOrchestratorRetentionTakesABackupCompleteOnAnyReplicaOfEveryShard(t *testing.T) {
-	sc := newFakeSidecars("s0-r0", "s0-r1")
-	sc.hosts["s0-r0"].remote = []backupRow{{Name: "b1", DataSize: 1, MetadataSize: 1}}
-	o := &orchestrator{spec: &model.RunSpec{Shard: func(host string) string { return "s0" }}, ch: sc, mu: &sync.Mutex{},
+	ch := newFakeClickHouse("s0-r0", "s0-r1")
+	ch.hosts["s0-r0"].remote = []backupRow{{Name: "b1", DataSize: 1, MetadataSize: 1}}
+	o := &orchestrator{spec: &model.RunSpec{Shard: func(host string) string { return "s0" }}, ch: ch, mu: &sync.Mutex{},
 		status: &api.BackupRunStatus{}, event: func(string, string, string) {}, clock: clock.RealClock{}, poll: time.Millisecond}
 	sets, unlisted := o.listAll(context.Background(), []string{"s0-r0", "s0-r1"}, func(_, name string) (string, bool) { return name, true }, nil)
 	require.Empty(t, unlisted)
@@ -562,7 +562,7 @@ func TestOrchestratorRetentionTakesABackupCompleteOnAnyReplicaOfEveryShard(t *te
 // A shard must hold only the backups made since its oldest listed backup: a shard added later leaves the older ones
 // complete, a backup it misses after that is incomplete, and a shard that lists none holds no backup back.
 func TestOrchestratorRetentionTakesBackupsBeforeAShardWasAddedComplete(t *testing.T) {
-	sc := newFakeSidecars("h0", "h1")
+	ch := newFakeClickHouse("h0", "h1")
 	rows := func(names ...string) []backupRow {
 		var listed []backupRow
 		for _, name := range names {
@@ -570,7 +570,7 @@ func TestOrchestratorRetentionTakesBackupsBeforeAShardWasAddedComplete(t *testin
 		}
 		return listed
 	}
-	o := &orchestrator{spec: &model.RunSpec{}, ch: sc, mu: &sync.Mutex{}, status: &api.BackupRunStatus{},
+	o := &orchestrator{spec: &model.RunSpec{}, ch: ch, mu: &sync.Mutex{}, status: &api.BackupRunStatus{},
 		event: func(string, string, string) {}, clock: clock.RealClock{}, poll: time.Millisecond}
 	complete := func(timeOf func(string) string) []string {
 		sets, unlisted := o.listAll(context.Background(), []string{"h0", "h1"},
@@ -580,27 +580,27 @@ func TestOrchestratorRetentionTakesBackupsBeforeAShardWasAddedComplete(t *testin
 	}
 	byName := func(key string) string { return key }
 
-	sc.hosts["h0"].remote = rows("d-20261101020000", "d-20261102020000", "d-20261103020000", "d-20261104020000")
-	sc.hosts["h1"].remote = rows("d-20261103020000", "d-20261104020000")
+	ch.hosts["h0"].remote = rows("d-20261101020000", "d-20261102020000", "d-20261103020000", "d-20261104020000")
+	ch.hosts["h1"].remote = rows("d-20261103020000", "d-20261104020000")
 	require.Equal(t, []string{"d-20261101020000", "d-20261102020000", "d-20261103020000", "d-20261104020000"}, complete(byName))
 	require.Equal(t, []string{"d-20261103020000", "d-20261104020000"}, complete(nil), "every shard must hold each")
 
-	sc.hosts["h1"].remote = rows("d-20261102020000", "d-20261104020000")
+	ch.hosts["h1"].remote = rows("d-20261102020000", "d-20261104020000")
 	require.Equal(t, []string{"d-20261101020000", "d-20261102020000", "d-20261104020000"}, complete(byName),
 		"the backup the shard missed after it was added")
 
-	sc.hosts["h1"].remote = nil
+	ch.hosts["h1"].remote = nil
 	require.Len(t, complete(byName), 4, "a shard that lists no backup")
 }
 
 // retentionOn runs the retention of a daily schedule that keeps one backup, of prefix d, after the backup of the key
 // made, on the hosts, and returns its Events.
-func retentionOn(t *testing.T, sc *fakeSidecars, made string, pins []api.BackupRetentionPin, hosts ...string) []postedEvent {
+func retentionOn(t *testing.T, ch *fakeClickHouse, made string, pins []api.BackupRetentionPin, hosts ...string) []postedEvent {
 	t.Helper()
 	var events []postedEvent
 	spec := &model.RunSpec{Operation: api.BackupRunOperationBackup, Cluster: "main", Prefix: "d", RetentionHosts: hosts,
 		Entries: []model.SlotEntry{{Period: api.BackupPeriodDaily, Hour: 2, Day: -1, Keep: 1}}, KeepBackups: pins}
-	o := &orchestrator{spec: spec, ch: sc, mu: &sync.Mutex{}, status: &api.BackupRunStatus{Plan: &api.BackupRunPlan{Key: made}},
+	o := &orchestrator{spec: spec, ch: ch, mu: &sync.Mutex{}, status: &api.BackupRunStatus{Plan: &api.BackupRunPlan{Key: made}},
 		event: func(eventType, reason, message string) {
 			events = append(events, postedEvent{eventType, reason, message})
 		},
@@ -614,20 +614,20 @@ func retentionOn(t *testing.T, sc *fakeSidecars, made string, pins []api.BackupR
 // and a pin leaves it as well.
 func TestOrchestratorRetentionOfIncompleteBackups(t *testing.T) {
 	const broken = "d-20261102020000"
-	setUp := func() *fakeSidecars {
-		sc := newFakeSidecars("h0", "h1")
+	setUp := func() *fakeClickHouse {
+		ch := newFakeClickHouse("h0", "h1")
 		for _, host := range []string{"h0", "h1"} {
-			sc.hosts[host].remote = []backupRow{
+			ch.hosts[host].remote = []backupRow{
 				{Name: "d-20261101020000", DataSize: 1, MetadataSize: 1},
 				{Name: broken, Desc: "broken (can't stat metadata.json)"},
 				{Name: "d-20261103020000", DataSize: 1, MetadataSize: 1},
 			}
 		}
-		return sc
+		return ch
 	}
-	deleted := func(sc *fakeSidecars) []string {
+	deleted := func(ch *fakeClickHouse) []string {
 		var names []string
-		for _, command := range sc.commands() {
+		for _, command := range ch.commands() {
 			if _, name, found := strings.Cut(command, commandDeleteRemote+" "); found && strings.HasPrefix(command, "h0: ") {
 				names = append(names, name)
 			}
@@ -635,61 +635,61 @@ func TestOrchestratorRetentionOfIncompleteBackups(t *testing.T) {
 		return names
 	}
 
-	sc := setUp()
-	retentionOn(t, sc, "d-20261103020000", nil, "h0", "h1")
-	require.Equal(t, []string{broken, "d-20261101020000"}, deleted(sc), "no command writes it")
+	ch := setUp()
+	retentionOn(t, ch, "d-20261103020000", nil, "h0", "h1")
+	require.Equal(t, []string{broken, "d-20261101020000"}, deleted(ch), "no command writes it")
 
-	sc = setUp()
-	sc.hosts["h0"].actions = []actionRow{{Command: "create_remote --rbac " + broken, Start: sc.now(), Finish: sc.now(), Status: "error"}}
-	retentionOn(t, sc, "d-20261103020000", nil, "h0", "h1")
-	require.Equal(t, []string{broken, "d-20261101020000"}, deleted(sc), "a create_remote that failed writes nothing")
+	ch = setUp()
+	ch.hosts["h0"].actions = []actionRow{{Command: "create_remote --rbac " + broken, Start: ch.now(), Finish: ch.now(), Status: "error"}}
+	retentionOn(t, ch, "d-20261103020000", nil, "h0", "h1")
+	require.Equal(t, []string{broken, "d-20261101020000"}, deleted(ch), "a create_remote that failed writes nothing")
 
-	sc = setUp()
-	sc.hosts["h1"].runningError = errors.New("connection refused")
-	events := retentionOn(t, sc, "d-20261103020000", nil, "h0", "h1")
-	require.Equal(t, []string{"d-20261101020000"}, deleted(sc), "system.backup_actions of h1 cannot be read")
+	ch = setUp()
+	ch.hosts["h1"].runningError = errors.New("connection refused")
+	events := retentionOn(t, ch, "d-20261103020000", nil, "h0", "h1")
+	require.Equal(t, []string{"d-20261101020000"}, deleted(ch), "system.backup_actions of h1 cannot be read")
 	require.Contains(t, reasonsOf(events), "OrchestratorRetentionIncompleteKept")
 
-	sc = setUp()
-	retentionOn(t, sc, "d-20261103020000", []api.BackupRetentionPin{{Name: broken}}, "h0", "h1")
-	require.Equal(t, []string{"d-20261101020000"}, deleted(sc), "pinned")
+	ch = setUp()
+	retentionOn(t, ch, "d-20261103020000", []api.BackupRetentionPin{{Name: broken}}, "h0", "h1")
+	require.Equal(t, []string{"d-20261101020000"}, deleted(ch), "pinned")
 
 	// A sidecar that runs a command refuses any other, the deletes of retention included: which backups a command in
 	// progress writes is told apart
-	written := func(sc *fakeSidecars) []string {
-		o := &orchestrator{spec: &model.RunSpec{RetentionHosts: []string{"h0", "h1"}}, ch: sc, mu: &sync.Mutex{},
+	written := func(ch *fakeClickHouse) []string {
+		o := &orchestrator{spec: &model.RunSpec{RetentionHosts: []string{"h0", "h1"}}, ch: ch, mu: &sync.Mutex{},
 			status: &api.BackupRunStatus{}, event: func(string, string, string) {}, clock: clock.RealClock{}, poll: time.Millisecond,
 			bestEffort: true}
 		sets, _ := o.listAll(context.Background(), []string{"h0", "h1"}, func(_, name string) (string, bool) { return name, true }, nil)
 		return util.MapGetSortedKeys(o.writing(context.Background(), sets, "d-20261103020000"))
 	}
-	sc = setUp()
-	require.Empty(t, written(sc))
-	sc.hosts["h1"].actions = []actionRow{{Command: "upload --diff-from-remote=d-20261101020000 " + broken, Start: sc.now(),
+	ch = setUp()
+	require.Empty(t, written(ch))
+	ch.hosts["h1"].actions = []actionRow{{Command: "upload --diff-from-remote=d-20261101020000 " + broken, Start: ch.now(),
 		Status: actionInProgress}}
-	require.Equal(t, []string{broken}, written(sc), "an upload in progress writes it")
-	sc = setUp()
-	sc.hosts["h0"].actions = []actionRow{{Command: "create_remote --rbac " + broken, Start: sc.now(), Status: actionInProgress}}
-	require.Equal(t, []string{broken}, written(sc), "a create_remote in progress writes it")
-	sc = setUp()
-	sc.hosts["h0"].actions = []actionRow{{Command: "create_remote --rbac d-20261101020000", Start: sc.now(), Status: actionInProgress}}
-	require.Empty(t, written(sc), "a command in progress of another backup")
-	sc = setUp()
-	sc.hosts["h0"].runningError = errors.New("connection refused")
-	require.Equal(t, []string{broken}, written(sc), "system.backup_actions of h0 cannot be read")
+	require.Equal(t, []string{broken}, written(ch), "an upload in progress writes it")
+	ch = setUp()
+	ch.hosts["h0"].actions = []actionRow{{Command: "create_remote --rbac " + broken, Start: ch.now(), Status: actionInProgress}}
+	require.Equal(t, []string{broken}, written(ch), "a create_remote in progress writes it")
+	ch = setUp()
+	ch.hosts["h0"].actions = []actionRow{{Command: "create_remote --rbac d-20261101020000", Start: ch.now(), Status: actionInProgress}}
+	require.Empty(t, written(ch), "a command in progress of another backup")
+	ch = setUp()
+	ch.hosts["h0"].runningError = errors.New("connection refused")
+	require.Equal(t, []string{broken}, written(ch), "system.backup_actions of h0 cannot be read")
 }
 
 // A pin whose until is past no longer keeps its backup, which retention deletes and tells.
 func TestOrchestratorRetentionPinExpires(t *testing.T) {
-	sc := newFakeSidecars("h0")
-	sc.hosts["h0"].remote = []backupRow{
+	ch := newFakeClickHouse("h0")
+	ch.hosts["h0"].remote = []backupRow{
 		{Name: "d-20261101020000", DataSize: 1, MetadataSize: 1}, {Name: "d-20261103020000", DataSize: 1, MetadataSize: 1},
 	}
-	events := retentionOn(t, sc, "d-20261103020000", []api.BackupRetentionPin{{Name: "d-20261101020000", Until: "2099-01-01T00:00:00Z"}}, "h0")
-	require.Empty(t, sc.commands())
+	events := retentionOn(t, ch, "d-20261103020000", []api.BackupRetentionPin{{Name: "d-20261101020000", Until: "2099-01-01T00:00:00Z"}}, "h0")
+	require.Empty(t, ch.commands())
 	require.NotContains(t, reasonsOf(events), "OrchestratorRetentionHeldExpired")
-	events = retentionOn(t, sc, "d-20261103020000", []api.BackupRetentionPin{{Name: "d-20261101020000", Until: "2026-11-02T00:00:00Z"}}, "h0")
-	require.Equal(t, []string{"h0: delete remote d-20261101020000"}, sc.commands())
+	events = retentionOn(t, ch, "d-20261103020000", []api.BackupRetentionPin{{Name: "d-20261101020000", Until: "2026-11-02T00:00:00Z"}}, "h0")
+	require.Equal(t, []string{"h0: delete remote d-20261101020000"}, ch.commands())
 	require.Contains(t, reasonsOf(events), "OrchestratorRetentionHeldExpired")
 }
 
@@ -705,44 +705,44 @@ func TestBusyBackoff(t *testing.T) {
 
 // A sidecar that runs another operation refuses the command, which is inserted again once it is free.
 func TestOrchestratorQueuesOnABusySidecar(t *testing.T) {
-	sc := newFakeSidecars("h0")
-	sc.hosts["h0"].busy = 2
-	outcome, _, _ := runOf(t, sc, backupSpec("b1", "h0"), nil)
+	ch := newFakeClickHouse("h0")
+	ch.hosts["h0"].busy = 2
+	outcome, _, _ := runOf(t, ch, backupSpec("b1", "h0"), nil)
 	require.False(t, outcome.failed, outcome.message)
-	require.Equal(t, []string{"h0: create_remote --rbac b1"}, sc.commands())
+	require.Equal(t, []string{"h0: create_remote --rbac b1"}, ch.commands())
 }
 
 // A preferred replica that does not answer leaves the backup of its shard to the first replica.
 func TestOrchestratorFallsBackFromThePreferredReplica(t *testing.T) {
-	sc := newFakeSidecars("h0-1", "h0-0", "h1-1", "h1-0")
-	sc.hosts["h1-1"].notReady = errors.New("connection refused")
+	ch := newFakeClickHouse("h0-1", "h0-0", "h1-1", "h1-0")
+	ch.hosts["h1-1"].notReady = errors.New("connection refused")
 	spec := backupSpec("b1", "h0-1", "h1-1")
 	spec.FallbackHosts = []string{"h0-0", "h1-0"}
-	outcome, _, events := runOf(t, sc, spec, nil)
+	outcome, _, events := runOf(t, ch, spec, nil)
 	require.False(t, outcome.failed, outcome.message)
 	require.Equal(t, []string{"h0-1", "h1-0"}, outcome.hostsUsed)
-	require.Equal(t, []string{"h0-1: create_remote --rbac b1", "h1-0: create_remote --rbac b1"}, sc.commands())
+	require.Equal(t, []string{"h0-1: create_remote --rbac b1", "h1-0: create_remote --rbac b1"}, ch.commands())
 	require.Contains(t, reasonsOf(events), "OrchestratorReplicaFallback")
 }
 
 // A run resumed after a restart of the operator inserts no command again whose row it recorded: it polls the row.
 func TestOrchestratorResumesACommandItRecorded(t *testing.T) {
-	sc := newFakeSidecars("h0")
-	timeFrom := sc.now().Format(clickHouseTimeLayout)
-	sc.hosts["h0"].actions = []actionRow{{Command: "create_remote --rbac b1", Start: sc.now(), Finish: sc.now(), Status: actionSuccess}}
-	sc.hosts["h0"].remote = []backupRow{{Name: "b1", DataSize: 1, MetadataSize: 1}}
+	ch := newFakeClickHouse("h0")
+	timeFrom := ch.now().Format(clickHouseTimeLayout)
+	ch.hosts["h0"].actions = []actionRow{{Command: "create_remote --rbac b1", Start: ch.now(), Finish: ch.now(), Status: actionSuccess}}
+	ch.hosts["h0"].remote = []backupRow{{Name: "b1", DataSize: 1, MetadataSize: 1}}
 	status := &api.BackupRunStatus{
 		Operation: api.BackupRunOperationBackup, Step: stepCreate, Mutated: true,
 		Hosts:   []api.BackupRunHost{{Host: "h0", Backup: "b1"}},
 		Actions: []api.BackupRunAction{{Step: stepCreate, Host: "h0", Command: "create_remote --rbac b1", TimeFrom: timeFrom}},
 		Plan:    &api.BackupRunPlan{BackupName: "b1", Key: "b1"},
 	}
-	outcome, _, _ := runOf(t, sc, backupSpec("b1", "h0"), status)
+	outcome, _, _ := runOf(t, ch, backupSpec("b1", "h0"), status)
 	require.False(t, outcome.failed, outcome.message)
-	require.Empty(t, sc.commands(), "the command ran before the restart")
+	require.Empty(t, ch.commands(), "the command ran before the restart")
 
 	// A command planned but never inserted is inserted; one inserted whose record a restart lost is found by its row
-	lost := newFakeSidecars("h0")
+	lost := newFakeClickHouse("h0")
 	lost.hosts["h0"].actions = []actionRow{{Command: "create_remote --rbac b1", Start: lost.now(), Finish: lost.now(), Status: actionSuccess}}
 	status.Actions[0].TimeFrom = ""
 	outcome, _, _ = runOf(t, lost, backupSpec("b1", "h0"), status)
@@ -753,12 +753,12 @@ func TestOrchestratorResumesACommandItRecorded(t *testing.T) {
 // A command a resumed run adopts, which it inserted before a restart lost its record, marks the run as one that changed
 // something, as a command it inserts does: the run's cleanup after a failure, and its deletion, count on it.
 func TestOrchestratorMarksAnAdoptedCommandMutated(t *testing.T) {
-	sc := newFakeSidecars("h0")
-	sc.hosts["h0"].actions = []actionRow{{Command: "create_remote --rbac b1", Start: sc.now(), Finish: sc.now(), Status: actionSuccess}}
+	ch := newFakeClickHouse("h0")
+	ch.hosts["h0"].actions = []actionRow{{Command: "create_remote --rbac b1", Start: ch.now(), Finish: ch.now(), Status: actionSuccess}}
 	status := &api.BackupRunStatus{Operation: api.BackupRunOperationBackup}
-	outcome, status, _ := runOf(t, sc, backupSpec("b1", "h0"), status)
+	outcome, status, _ := runOf(t, ch, backupSpec("b1", "h0"), status)
 	require.False(t, outcome.failed, outcome.message)
-	require.Empty(t, sc.commands(), "the command is adopted, not inserted again")
+	require.Empty(t, ch.commands(), "the command is adopted, not inserted again")
 	require.True(t, status.Mutated)
 }
 
@@ -767,13 +767,13 @@ func TestOrchestratorMarksAnAdoptedCommandMutated(t *testing.T) {
 func TestOrchestratorAdoptsNoCommandOfAnEarlierOperation(t *testing.T) {
 	earlier := actionRow{Command: "create_remote --rbac b1", Start: clickHouseTime("2026-11-11 23:58:00"), Finish: clickHouseTime("2026-11-11 23:58:30"),
 		Status: actionSuccess}
-	sc := newFakeSidecars("h0")
-	sc.hosts["h0"].actions = []actionRow{{Command: "create_remote --rbac b1", Start: sc.now(), Finish: sc.now(), Status: actionSuccess}}
-	outcome, _, _ := runOf(t, sc, backupSpec("b1", "h0"), nil)
+	ch := newFakeClickHouse("h0")
+	ch.hosts["h0"].actions = []actionRow{{Command: "create_remote --rbac b1", Start: ch.now(), Finish: ch.now(), Status: actionSuccess}}
+	outcome, _, _ := runOf(t, ch, backupSpec("b1", "h0"), nil)
 	require.False(t, outcome.failed, outcome.message)
-	require.Equal(t, []string{"h0: create_remote --rbac b1"}, sc.commands(), "a new run adopts no row")
+	require.Equal(t, []string{"h0: create_remote --rbac b1"}, ch.commands(), "a new run adopts no row")
 
-	resumed := newFakeSidecars("h0")
+	resumed := newFakeClickHouse("h0")
 	resumed.hosts["h0"].actions = []actionRow{earlier}
 	status := &api.BackupRunStatus{Operation: api.BackupRunOperationBackup}
 	outcome, _, _ = runOf(t, resumed, backupSpec("b1", "h0"), status)
@@ -784,12 +784,12 @@ func TestOrchestratorAdoptsNoCommandOfAnEarlierOperation(t *testing.T) {
 // A scheduled run names its backup after its scheduled time, and prunes the series of the schedule after it: every entry keeps
 // its newest keep backups.
 func TestOrchestratorPrunesAfterAScheduledRun(t *testing.T) {
-	sc := newFakeSidecars("h0", "h1")
+	ch := newFakeClickHouse("h0", "h1")
 	for _, host := range []string{"h0", "h1"} {
 		for _, day := range []string{"09", "10", "11"} {
-			sc.hosts[host].remote = append(sc.hosts[host].remote, backupRow{Name: "nightly-202611" + day + "030000", DataSize: 1, MetadataSize: 1})
+			ch.hosts[host].remote = append(ch.hosts[host].remote, backupRow{Name: "nightly-202611" + day + "030000", DataSize: 1, MetadataSize: 1})
 		}
-		sc.hosts[host].remote = append(sc.hosts[host].remote, backupRow{Name: "other-20261101030000", DataSize: 1, MetadataSize: 1})
+		ch.hosts[host].remote = append(ch.hosts[host].remote, backupRow{Name: "other-20261101030000", DataSize: 1, MetadataSize: 1})
 	}
 	spec := &model.RunSpec{
 		Operation: api.BackupRunOperationBackup, Cluster: "main", Prefix: "nightly",
@@ -798,32 +798,32 @@ func TestOrchestratorPrunesAfterAScheduledRun(t *testing.T) {
 		BackupHosts:    []string{"h0", "h1"},
 		RetentionHosts: []string{"h0", "h1"},
 	}
-	outcome, _, events := runOf(t, sc, spec, nil)
+	outcome, _, events := runOf(t, ch, spec, nil)
 	require.False(t, outcome.failed, outcome.message)
 	require.Equal(t, "nightly-20261112030000", outcome.backupName)
 	require.Equal(t, []string{
 		"h0: create_remote --rbac nightly-20261112030000", "h1: create_remote --rbac nightly-20261112030000",
 		"h0: delete remote nightly-20261110030000", "h0: delete remote nightly-20261109030000",
 		"h1: delete remote nightly-20261110030000", "h1: delete remote nightly-20261109030000",
-	}, sc.commands())
+	}, ch.commands())
 	require.Contains(t, reasonsOf(events), "OrchestratorRetentionDeleted")
 
 	// A restore of the cluster in progress skips retention
 	spec.Slot = spec.Slot.Add(24 * time.Hour)
 	spec.RestoreInProgress = true
-	before := len(sc.commands())
-	outcome, _, _ = runOf(t, sc, spec, nil)
+	before := len(ch.commands())
+	outcome, _, _ = runOf(t, ch, spec, nil)
 	require.False(t, outcome.failed, outcome.message)
-	require.Len(t, sc.commands(), before+2)
+	require.Len(t, ch.commands(), before+2)
 }
 
 // The run of a scheduled time that does not exist the day the clocks go forward, 02:30 in Berlin on 2026-03-29, which the zone
 // moves to 03:30, which the backup is named after, is the run of the entry whose scheduled time it is: it makes the backup as that
 // entry says, with its config overrides and as incremental, and retention keeps it, as it keeps the backup of any scheduled time.
 func TestOrchestratorRunsTheSlotOfASpringForwardGap(t *testing.T) {
-	sc := newFakeSidecars("h0")
+	ch := newFakeClickHouse("h0")
 	for _, name := range []string{"nightly-20260327023000", "nightly-20260328023000"} {
-		sc.hosts["h0"].remote = append(sc.hosts["h0"].remote, backupRow{Name: name, DataSize: 1, MetadataSize: 1})
+		ch.hosts["h0"].remote = append(ch.hosts["h0"].remote, backupRow{Name: name, DataSize: 1, MetadataSize: 1})
 	}
 	spec := &model.RunSpec{
 		Operation: api.BackupRunOperationBackup, Cluster: "main", Prefix: "nightly", TimeZone: "Europe/Berlin",
@@ -836,25 +836,25 @@ func TestOrchestratorRunsTheSlotOfASpringForwardGap(t *testing.T) {
 		BackupHosts:    []string{"h0"},
 		RetentionHosts: []string{"h0"},
 	}
-	outcome, _, _ := runOf(t, sc, spec, nil)
+	outcome, _, _ := runOf(t, ch, spec, nil)
 	require.False(t, outcome.failed, outcome.message)
 	require.Equal(t, "nightly-20260329033000", outcome.backupName)
-	require.Equal(t, []string{"h0: create_remote --rbac --env=S3_STORAGE_CLASS=GLACIER nightly-20260329033000"}, sc.commands()[:1],
+	require.Equal(t, []string{"h0: create_remote --rbac --env=S3_STORAGE_CLASS=GLACIER nightly-20260329033000"}, ch.commands()[:1],
 		"the scheduled time is the weekly entry's, whose overrides the backup is made with")
 
 	// The next day's run keeps the backup of the gap, which is the Sunday's, and prunes the one before it
 	spec.Slot = time.Date(2026, time.March, 30, 0, 30, 0, 0, time.UTC)
-	outcome, _, _ = runOf(t, sc, spec, nil)
+	outcome, _, _ = runOf(t, ch, spec, nil)
 	require.False(t, outcome.failed, outcome.message)
 	require.ElementsMatch(t, []string{"h0: delete remote nightly-20260328023000", "h0: delete remote nightly-20260327023000"},
-		commandsHolding(sc, "delete remote"), "the backup of the gap is kept")
+		commandsHolding(ch, "delete remote"), "the backup of the gap is kept")
 }
 
 // An incremental entry makes the backup incremental from the newest backup of the series every host holds, until the
 // chain is as long as the entry keeps.
 func TestOrchestratorMakesIncrementalBackups(t *testing.T) {
-	sc := newFakeSidecars("h0")
-	sc.hosts["h0"].remote = []backupRow{
+	ch := newFakeClickHouse("h0")
+	ch.hosts["h0"].remote = []backupRow{
 		{Name: "nightly-20261110030000", DataSize: 1, MetadataSize: 1},
 		{Name: "nightly-20261111030000", Required: "nightly-20261110030000", DataSize: 1, MetadataSize: 1},
 	}
@@ -866,16 +866,16 @@ func TestOrchestratorMakesIncrementalBackups(t *testing.T) {
 		BackupHosts:    []string{"h0"},
 		RetentionHosts: []string{"h0"},
 	}
-	outcome, _, events := runOf(t, sc, spec, nil)
+	outcome, _, events := runOf(t, ch, spec, nil)
 	require.False(t, outcome.failed, outcome.message)
-	require.Equal(t, "h0: create_remote --rbac --diff-from-remote=nightly-20261111030000 nightly-20261112030000", sc.commands()[0])
+	require.Equal(t, "h0: create_remote --rbac --diff-from-remote=nightly-20261111030000 nightly-20261112030000", ch.commands()[0])
 	require.Contains(t, reasonsOf(events), "OrchestratorIncrementalBase")
 }
 
 // With a naming template every shard backs up under a name of its own, which a template of the Altinity usual backup
 // workflow makes of its shard and the scheduled time.
 func TestOrchestratorNamesTheBackupOfEveryShard(t *testing.T) {
-	sc := newFakeSidecars("h0", "h1")
+	ch := newFakeClickHouse("h0", "h1")
 	spec := &model.RunSpec{
 		Operation: api.BackupRunOperationBackup, Cluster: "main", Prefix: "nightly",
 		Slot:        time.Date(2026, time.November, 12, 3, 0, 0, 0, time.UTC),
@@ -883,10 +883,10 @@ func TestOrchestratorNamesTheBackupOfEveryShard(t *testing.T) {
 		Entries:     model.SlotEntries([]api.BackupScheduleEntry{{Period: api.BackupPeriodDaily, Keep: 2}}, "03:00", ""),
 		BackupHosts: []string{"h0", "h1"},
 	}
-	outcome, _, _ := runOf(t, sc, spec, nil)
+	outcome, _, _ := runOf(t, ch, spec, nil)
 	require.False(t, outcome.failed, outcome.message)
 	require.Equal(t, "shard1-20261112030000", outcome.backupName)
-	require.Equal(t, []string{"h0: create_remote --rbac shard1-20261112030000", "h1: create_remote --rbac shard2-20261112030000"}, sc.commands())
+	require.Equal(t, []string{"h0: create_remote --rbac shard1-20261112030000", "h1: create_remote --rbac shard2-20261112030000"}, ch.commands())
 }
 
 func restoreSpec(hosts ...string) *model.RunSpec {
@@ -899,11 +899,11 @@ func restoreSpec(hosts ...string) *model.RunSpec {
 // one, then drops the downloaded copies. Without
 // overwrite it drops nothing: clickhouse-backup refuses tables that exist.
 func TestOrchestratorRestores(t *testing.T) {
-	sc := newFakeSidecars("h0", "h1")
+	ch := newFakeClickHouse("h0", "h1")
 	for _, host := range []string{"h0", "h1"} {
-		sc.hosts[host].remote = []backupRow{{Name: "b1", DataSize: 1, MetadataSize: 1}}
+		ch.hosts[host].remote = []backupRow{{Name: "b1", DataSize: 1, MetadataSize: 1}}
 	}
-	outcome, status, events := runOf(t, sc, restoreSpec("h0", "h1"), nil)
+	outcome, status, events := runOf(t, ch, restoreSpec("h0", "h1"), nil)
 	require.False(t, outcome.failed, outcome.message)
 	require.Equal(t, []string{
 		"h0: download --hardlink-exists-files b1", "h1: download --hardlink-exists-files b1",
@@ -912,12 +912,12 @@ func TestOrchestratorRestores(t *testing.T) {
 		"h1: restore --data=1 --ignore-dependencies --replicated-copy-to-detached b1",
 		"h0: restore --data=1 --ignore-dependencies b1",
 		"h0: delete local b1", "h1: delete local b1",
-	}, sc.commands())
+	}, ch.commands())
 	require.Equal(t, stepCleanup, status.Step)
 	require.Contains(t, reasonsOf(events), "OrchestratorRestoreCompleted")
 	require.False(t, outcome.rbacNotRestored)
 
-	missing := newFakeSidecars("h0")
+	missing := newFakeClickHouse("h0")
 	outcome, _, _ = runOf(t, missing, restoreSpec("h0"), nil)
 	require.True(t, outcome.failed)
 	require.True(t, outcome.unchanged)
@@ -929,16 +929,16 @@ func TestOrchestratorRestores(t *testing.T) {
 // whole (--rm); one of some tables never drops a database, as clickhouse-backup drops the tables of the backup that
 // exist anyway. The filters of the restore go on every step, the database mapping on the restore steps.
 func TestOrchestratorOverwrites(t *testing.T) {
-	sc := newFakeSidecars("h0", "h1")
+	ch := newFakeClickHouse("h0", "h1")
 	for _, host := range []string{"h0", "h1"} {
-		sc.hosts[host].remote = []backupRow{{Name: "b1", DataSize: 1, MetadataSize: 1, RBACSize: 5}}
+		ch.hosts[host].remote = []backupRow{{Name: "b1", DataSize: 1, MetadataSize: 1, RBACSize: 5}}
 	}
 	spec := restoreSpec("h0", "h1")
 	spec.Overwrite = true
 	spec.Tables = []string{"db.*", "other.t?"}
 	spec.SkipTables = []string{"db.tmp_*", "logs.*"}
 	spec.DatabaseMapping = "db:db2"
-	outcome, _, _ := runOf(t, sc, spec, nil)
+	outcome, _, _ := runOf(t, ch, spec, nil)
 	require.False(t, outcome.failed, outcome.message)
 	skip := "--env=CLICKHOUSE_SKIP_TABLES=" + defaultSkipTables + ",db.tmp_*,logs.*"
 	require.Equal(t, []string{
@@ -949,60 +949,60 @@ func TestOrchestratorOverwrites(t *testing.T) {
 		"h1: restore --data=1 --ignore-dependencies --replicated-copy-to-detached --tables=db.*,other.t? " + skip + " --restore-database-mapping=db:db2 b1",
 		"h0: restore --data=1 --ignore-dependencies --tables=db.*,other.t? " + skip + " --restore-database-mapping=db:db2 b1",
 		"h0: delete local b1", "h1: delete local b1",
-	}, sc.commands())
+	}, ch.commands())
 	require.True(t, outcome.rbacNotRestored, "the backup holds access entities the restore left out")
 
-	sc = newFakeSidecars("h0")
-	sc.hosts["h0"].remote = []backupRow{{Name: "b1", DataSize: 1, MetadataSize: 1}}
+	ch = newFakeClickHouse("h0")
+	ch.hosts["h0"].remote = []backupRow{{Name: "b1", DataSize: 1, MetadataSize: 1}}
 	spec = restoreSpec("h0")
 	spec.Overwrite = true
-	outcome, _, _ = runOf(t, sc, spec, nil)
+	outcome, _, _ = runOf(t, ch, spec, nil)
 	require.False(t, outcome.failed, outcome.message)
-	require.Contains(t, sc.commands(), "h0: restore --schema=1 --rm --ignore-dependencies --env=RESTORE_SCHEMA_ON_CLUSTER={cluster} b1",
+	require.Contains(t, ch.commands(), "h0: restore --schema=1 --rm --ignore-dependencies --env=RESTORE_SCHEMA_ON_CLUSTER={cluster} b1",
 		"an overwrite of every table recreates the databases of the backup")
-	require.Contains(t, sc.commands(), "h0: restore --data=1 --ignore-dependencies b1")
+	require.Contains(t, ch.commands(), "h0: restore --data=1 --ignore-dependencies b1")
 
-	sc = newFakeSidecars("h0")
-	sc.hosts["h0"].remote = []backupRow{{Name: "b1", DataSize: 1, MetadataSize: 1, RBACSize: 5}}
+	ch = newFakeClickHouse("h0")
+	ch.hosts["h0"].remote = []backupRow{{Name: "b1", DataSize: 1, MetadataSize: 1, RBACSize: 5}}
 	spec = restoreSpec("h0")
 	spec.RestoreRBAC = true
-	outcome, _, _ = runOf(t, sc, spec, nil)
+	outcome, _, _ = runOf(t, ch, spec, nil)
 	require.False(t, outcome.failed, outcome.message)
-	require.Contains(t, sc.commands(), "h0: restore --schema=1 --ignore-dependencies --rbac --env=RESTORE_SCHEMA_ON_CLUSTER={cluster} b1")
+	require.Contains(t, ch.commands(), "h0: restore --schema=1 --ignore-dependencies --rbac --env=RESTORE_SCHEMA_ON_CLUSTER={cluster} b1")
 	require.False(t, outcome.rbacNotRestored)
 }
 
 // A schema-only restore downloads only the schema, on every host.
 func TestOrchestratorRestoresSchemaOnly(t *testing.T) {
-	sc := newFakeSidecars("h0", "h1")
+	ch := newFakeClickHouse("h0", "h1")
 	for _, host := range []string{"h0", "h1"} {
-		sc.hosts[host].remote = []backupRow{{Name: "b1", DataSize: 1, MetadataSize: 1}}
+		ch.hosts[host].remote = []backupRow{{Name: "b1", DataSize: 1, MetadataSize: 1}}
 	}
 	spec := restoreSpec("h0", "h1")
 	spec.SchemaOnly = true
-	outcome, _, _ := runOf(t, sc, spec, nil)
+	outcome, _, _ := runOf(t, ch, spec, nil)
 	require.False(t, outcome.failed, outcome.message)
 	require.Equal(t, []string{
 		"h0: download --schema b1", "h1: download --schema b1",
 		"h0: restore --schema=1 --ignore-dependencies --env=RESTORE_SCHEMA_ON_CLUSTER={cluster} b1",
 		"h1: restore --schema=1 --ignore-dependencies b1",
 		"h0: delete local b1", "h1: delete local b1",
-	}, sc.commands())
+	}, ch.commands())
 }
 
 // A restore of partitions downloads and attaches them into the tables as they are, without the schema step.
 // The config overrides come before the settings of the operator, which win.
 func TestOrchestratorRestoresPartitions(t *testing.T) {
-	sc := newFakeSidecars("h0", "h1")
+	ch := newFakeClickHouse("h0", "h1")
 	for _, host := range []string{"h0", "h1"} {
-		sc.hosts[host].remote = []backupRow{{Name: "b1", DataSize: 1, MetadataSize: 1}}
+		ch.hosts[host].remote = []backupRow{{Name: "b1", DataSize: 1, MetadataSize: 1}}
 	}
 	spec := restoreSpec("h0", "h1")
 	spec.Partitions = []string{"2026"}
 	spec.SkipTableEngines = []string{"Kafka"}
 	spec.DatabaseMapping = "db:db2"
 	spec.ConfigOverrides = []string{"DOWNLOAD_CONCURRENCY=8"}
-	outcome, _, _ := runOf(t, sc, spec, nil)
+	outcome, _, _ := runOf(t, ch, spec, nil)
 	require.False(t, outcome.failed, outcome.message)
 	env := "--env=DOWNLOAD_CONCURRENCY=8 --env=CLICKHOUSE_SKIP_TABLE_ENGINES=Kafka --env=CLICKHOUSE_CHECK_REPLICAS_BEFORE_ATTACH=0"
 	require.Equal(t, []string{
@@ -1011,16 +1011,16 @@ func TestOrchestratorRestoresPartitions(t *testing.T) {
 		"h1: restore --data=1 --ignore-dependencies --replicated-copy-to-detached --partitions=2026 " + env + " --restore-database-mapping=db:db2 b1",
 		"h0: restore --data=1 --ignore-dependencies --partitions=2026 " + env + " --restore-database-mapping=db:db2 b1",
 		"h0: delete local b1", "h1: delete local b1",
-	}, sc.commands())
+	}, ch.commands())
 }
 
 // A run past its deadline stops, and tells it.
 func TestOrchestratorStopsAtItsDeadline(t *testing.T) {
-	sc := newFakeSidecars("h0")
-	sc.hosts["h0"].busy = 1 << 30
+	ch := newFakeClickHouse("h0")
+	ch.hosts["h0"].busy = 1 << 30
 	spec := backupSpec("b1", "h0")
 	spec.Deadline = time.Nanosecond
-	outcome, _, _ := runOf(t, sc, spec, nil)
+	outcome, _, _ := runOf(t, ch, spec, nil)
 	require.True(t, outcome.failed)
 	require.True(t, outcome.deadline)
 	require.Equal(t, api.BackupReasonDeadlineExceeded, outcomeReason(outcome, api.BackupRunOperationBackup))
@@ -1029,19 +1029,19 @@ func TestOrchestratorStopsAtItsDeadline(t *testing.T) {
 // A restore of a backup named by a template that holds {prefix} names the backup of every shard with the prefix the
 // name of the backup tells.
 func TestOrchestratorRestoresABackupNamedWithAPrefix(t *testing.T) {
-	sc := newFakeSidecars("h0", "h1")
-	sc.hosts["h0"].remote = []backupRow{{Name: "nightly-shard1-20261112030000", DataSize: 1, MetadataSize: 1}}
-	sc.hosts["h1"].remote = []backupRow{{Name: "nightly-shard2-20261112030000", DataSize: 1, MetadataSize: 1}}
+	ch := newFakeClickHouse("h0", "h1")
+	ch.hosts["h0"].remote = []backupRow{{Name: "nightly-shard1-20261112030000", DataSize: 1, MetadataSize: 1}}
+	ch.hosts["h1"].remote = []backupRow{{Name: "nightly-shard2-20261112030000", DataSize: 1, MetadataSize: 1}}
 	spec := &model.RunSpec{Operation: api.BackupRunOperationRestore, Cluster: "main", BackupName: "nightly-shard1-20261112030000",
 		SchemaHosts: []string{"h0", "h1"}, DataHosts: []string{"h0", "h1"},
 		Naming: model.Naming{Template: "{prefix}-shard{shardNum}-{YYYYMMDDHHIISS}", Cluster: "main", Shards: []string{"0", "1"}, ShardOf: map[string]int{"h0": 0, "h1": 1}}}
-	outcome, _, _ := runOf(t, sc, spec, nil)
+	outcome, _, _ := runOf(t, ch, spec, nil)
 	require.False(t, outcome.failed, outcome.message)
 	require.Equal(t, []string{
 		"h0: download --hardlink-exists-files nightly-shard1-20261112030000",
 		"h1: download --hardlink-exists-files nightly-shard2-20261112030000",
-	}, sc.commands()[:2])
-	require.Contains(t, sc.commands(), "h1: restore --data=1 --ignore-dependencies nightly-shard2-20261112030000")
+	}, ch.commands()[:2])
+	require.Contains(t, ch.commands(), "h1: restore --data=1 --ignore-dependencies nightly-shard2-20261112030000")
 }
 
 // A scheduled run lists the backups of the series that retention keeps: a backup deleted on every host is left out, one
@@ -1049,9 +1049,9 @@ func TestOrchestratorRestoresABackupNamedWithAPrefix(t *testing.T) {
 // of an incremental backup is named.
 func TestOrchestratorListsTheSeriesRetentionKeeps(t *testing.T) {
 	day := func(d int) time.Time { return time.Date(2026, time.November, d, 3, 0, 5, 0, time.UTC) }
-	sc := newFakeSidecars("h0", "h1")
+	ch := newFakeClickHouse("h0", "h1")
 	for i, host := range []string{"h0", "h1"} {
-		sc.hosts[host].remote = []backupRow{
+		ch.hosts[host].remote = []backupRow{
 			{Name: "nightly-20261109030000", DataSize: 1, MetadataSize: 1, Size: 10, Created: day(9)},
 			{Name: "nightly-20261110030000", DataSize: 1, MetadataSize: 1, Size: 10, Created: day(10)},
 			{Name: "nightly-20261111030000", Required: "nightly-20261110030000", DataSize: 1, MetadataSize: 1, Size: 5,
@@ -1059,7 +1059,7 @@ func TestOrchestratorListsTheSeriesRetentionKeeps(t *testing.T) {
 			{Name: "other-20261101030000", DataSize: 1, MetadataSize: 1},
 		}
 	}
-	sc.fail["h1|delete remote nightly-20261109030000"] = "access denied"
+	ch.fail["h1|delete remote nightly-20261109030000"] = "access denied"
 	spec := &model.RunSpec{
 		Operation: api.BackupRunOperationBackup, Cluster: "main", Prefix: "nightly",
 		Slot:           time.Date(2026, time.November, 12, 3, 0, 0, 0, time.UTC),
@@ -1067,7 +1067,7 @@ func TestOrchestratorListsTheSeriesRetentionKeeps(t *testing.T) {
 		BackupHosts:    []string{"h0", "h1"},
 		RetentionHosts: []string{"h0", "h1"},
 	}
-	outcome, _, _ := runOf(t, sc, spec, nil)
+	outcome, _, _ := runOf(t, ch, spec, nil)
 	require.False(t, outcome.failed, outcome.message)
 	var names []string
 	for _, backup := range outcome.series {
@@ -1081,9 +1081,9 @@ func TestOrchestratorListsTheSeriesRetentionKeeps(t *testing.T) {
 	require.Equal(t, int64(220), outcome.series[2].Size)
 
 	// A one-off backup lists itself only
-	sc = newFakeSidecars("h0")
-	sc.hosts["h0"].remote = []backupRow{{Name: "other", DataSize: 1, MetadataSize: 1, Size: 3}}
-	outcome, _, _ = runOf(t, sc, backupSpec("b1", "h0"), nil)
+	ch = newFakeClickHouse("h0")
+	ch.hosts["h0"].remote = []backupRow{{Name: "other", DataSize: 1, MetadataSize: 1, Size: 3}}
+	outcome, _, _ = runOf(t, ch, backupSpec("b1", "h0"), nil)
 	require.False(t, outcome.failed, outcome.message)
 	require.Equal(t, []api.StoredBackup{{Name: "b1", Size: 110, State: api.StoredBackupComplete}}, outcome.stored)
 	require.Nil(t, outcome.series, "no retention")
