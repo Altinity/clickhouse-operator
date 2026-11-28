@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -102,9 +103,15 @@ func newFakeSidecars(hosts ...string) *fakeSidecars {
 	return f
 }
 
-func (f *fakeSidecars) now() string {
+func (f *fakeSidecars) now() time.Time {
 	f.seconds++
-	return time.Date(2026, time.November, 12, 0, 0, 0, 0, time.UTC).Add(time.Duration(f.seconds) * time.Second).Format(clickHouseTimeLayout)
+	return time.Date(2026, time.November, 12, 0, 0, 0, 0, time.UTC).Add(time.Duration(f.seconds) * time.Second)
+}
+
+// clickHouseTime is a time as ClickHouse writes it.
+func clickHouseTime(value string) time.Time {
+	t, _ := time.ParseInLocation(clickHouseTimeLayout, value, time.UTC)
+	return t
 }
 
 func (f *fakeSidecars) host(name string) (*fakeHost, error) {
@@ -125,7 +132,7 @@ func (f *fakeSidecars) Now(_ context.Context, host string) (string, error) {
 	if _, err := f.host(host); err != nil {
 		return "", err
 	}
-	return f.now(), nil
+	return f.now().Format(clickHouseTimeLayout), nil
 }
 
 func (f *fakeSidecars) Push(_ context.Context, name, command string, receiveTimeout time.Duration) error {
@@ -242,7 +249,7 @@ func (f *fakeSidecars) Action(_ context.Context, name, command, timeFrom string)
 		return nil, nil
 	}
 	for i, row := range host.actions {
-		if (row.Command == command) && (row.Start >= timeFrom) {
+		if (row.Command == command) && !row.Start.Before(clickHouseTime(timeFrom)) {
 			if key := name + "|" + command; row.running() && (f.remaining[key] > 0) {
 				if f.remaining[key]--; f.remaining[key] == 0 {
 					host.actions[i].Status, host.actions[i].Finish = actionSuccess, f.now()
@@ -264,7 +271,7 @@ func (f *fakeSidecars) Actions(_ context.Context, name, timeFrom string) ([]acti
 	}
 	var rows []actionRow
 	for _, row := range host.actions {
-		if row.Start >= timeFrom {
+		if !row.Start.Before(clickHouseTime(timeFrom)) {
 			rows = append(rows, row)
 		}
 	}
@@ -323,6 +330,75 @@ func (f *fakeSidecars) Ready(_ context.Context, name string) error {
 	return host.notReady
 }
 
+// Query answers the queries of the orchestrator from the fake hosts.
+func (f *fakeSidecars) Query(ctx context.Context, host, query string) ([]map[string]string, error) {
+	actionRows := func(rows []actionRow, err error) ([]map[string]string, error) {
+		var out []map[string]string
+		for _, row := range rows {
+			out = append(out, map[string]string{"command": row.Command, "start": row.Start.Format(clickHouseTimeLayout),
+				"finish": row.Finish.Format(clickHouseTimeLayout), "status": row.Status,
+				"error": row.Error})
+		}
+		return out, err
+	}
+	switch {
+	case query == "SELECT toString(now('UTC')) AS t":
+		now, err := f.Now(ctx, host)
+		return []map[string]string{{"t": now}}, err
+	case strings.Contains(query, "FROM system.tables"):
+		if err := f.Ready(ctx, host); err != nil {
+			return nil, err
+		}
+		return []map[string]string{{"n": "2"}}, nil
+	case query == "SELECT count() FROM system.backup_actions":
+		return []map[string]string{{"n": "0"}}, nil
+	case strings.HasPrefix(query, "SELECT count() AS n FROM system.backup_actions"):
+		busy, err := f.Busy(ctx, host)
+		return []map[string]string{{"n": map[bool]string{true: "1", false: "0"}[busy]}}, err
+	case strings.Contains(query, "FROM system.backup_list"):
+		rows, err := f.List(ctx, host, sqlValues(query)[0])
+		var out []map[string]string
+		for _, row := range rows {
+			created := ""
+			if !row.Created.IsZero() {
+				created = strconv.FormatInt(row.Created.Unix(), 10)
+			}
+			out = append(out, map[string]string{"name": row.Name, "location": row.Location, "required": row.Required, "desc": row.Desc,
+				"data_size": strconv.FormatUint(row.DataSize, 10), "object_disk_size": strconv.FormatUint(row.ObjectDiskSize, 10),
+				"metadata_size": strconv.FormatUint(row.MetadataSize, 10), "rbac_size": strconv.FormatUint(row.RBACSize, 10),
+				"size": strconv.FormatUint(row.Size, 10), "created_unix": created})
+		}
+		return out, err
+	case strings.Contains(query, "WHERE command = "):
+		values := sqlValues(query)
+		row, err := f.Action(ctx, host, values[0], values[1])
+		if row == nil {
+			return nil, err
+		}
+		return actionRows([]actionRow{*row}, err)
+	case strings.Contains(query, "WHERE status = 'in progress'"):
+		return actionRows(f.Running(ctx, host))
+	case strings.Contains(query, "WHERE start >= "):
+		return actionRows(f.Actions(ctx, host, sqlValues(query)[0]))
+	}
+	return nil, fmt.Errorf("the fake sidecars do not answer %q", query)
+}
+
+// Exec runs the command an INSERT INTO system.backup_actions inserts.
+func (f *fakeSidecars) Exec(ctx context.Context, host, query string, _ time.Duration) error {
+	seconds, _ := strconv.Atoi(regexp.MustCompile(`http_receive_timeout = (\d+)`).FindStringSubmatch(query)[1])
+	return f.Push(ctx, host, sqlValues(query)[0], time.Duration(seconds)*time.Second)
+}
+
+// sqlValues returns the quoted values of a query, unquoted.
+func sqlValues(query string) []string {
+	var values []string
+	for _, match := range regexp.MustCompile(`'((?:[^'\\]|\\.)*)'`).FindAllStringSubmatch(query, -1) {
+		values = append(values, strings.NewReplacer(`\'`, `'`, `\\`, `\`).Replace(match[1]))
+	}
+	return values
+}
+
 // commands returns the commands inserted, "host: command".
 func (f *fakeSidecars) commands() []string {
 	f.mu.Lock()
@@ -346,7 +422,7 @@ func runOf(t *testing.T, sc *fakeSidecars, spec *model.RunSpec, status *api.Back
 	var events []postedEvent
 	o := &orchestrator{
 		spec:   spec,
-		sc:     sc,
+		ch:     sc,
 		mu:     &sync.Mutex{},
 		status: status,
 		event: func(eventType, reason, message string) {
@@ -472,7 +548,7 @@ func TestOrchestratorBacksUpAShardOnAnyReplica(t *testing.T) {
 func TestOrchestratorRetentionTakesABackupCompleteOnAnyReplicaOfEveryShard(t *testing.T) {
 	sc := newFakeSidecars("s0-r0", "s0-r1")
 	sc.hosts["s0-r0"].remote = []backupRow{{Name: "b1", DataSize: 1, MetadataSize: 1}}
-	o := &orchestrator{spec: &model.RunSpec{Shard: func(host string) string { return "s0" }}, sc: sc, mu: &sync.Mutex{},
+	o := &orchestrator{spec: &model.RunSpec{Shard: func(host string) string { return "s0" }}, ch: sc, mu: &sync.Mutex{},
 		status: &api.BackupRunStatus{}, event: func(string, string, string) {}, clock: clock.RealClock{}, poll: time.Millisecond}
 	sets, unlisted := o.listAll(context.Background(), []string{"s0-r0", "s0-r1"}, func(_, name string) (string, bool) { return name, true }, nil)
 	require.Empty(t, unlisted)
@@ -494,7 +570,7 @@ func TestOrchestratorRetentionTakesBackupsBeforeAShardWasAddedComplete(t *testin
 		}
 		return listed
 	}
-	o := &orchestrator{spec: &model.RunSpec{}, sc: sc, mu: &sync.Mutex{}, status: &api.BackupRunStatus{},
+	o := &orchestrator{spec: &model.RunSpec{}, ch: sc, mu: &sync.Mutex{}, status: &api.BackupRunStatus{},
 		event: func(string, string, string) {}, clock: clock.RealClock{}, poll: time.Millisecond}
 	complete := func(timeOf func(string) string) []string {
 		sets, unlisted := o.listAll(context.Background(), []string{"h0", "h1"},
@@ -524,7 +600,7 @@ func retentionOn(t *testing.T, sc *fakeSidecars, made string, pins []api.BackupR
 	var events []postedEvent
 	spec := &model.RunSpec{Operation: api.BackupRunOperationBackup, Cluster: "main", Prefix: "d", RetentionHosts: hosts,
 		Entries: []model.SlotEntry{{Period: api.BackupPeriodDaily, Hour: 2, Day: -1, Keep: 1}}, KeepBackups: pins}
-	o := &orchestrator{spec: spec, sc: sc, mu: &sync.Mutex{}, status: &api.BackupRunStatus{Plan: &api.BackupRunPlan{Key: made}},
+	o := &orchestrator{spec: spec, ch: sc, mu: &sync.Mutex{}, status: &api.BackupRunStatus{Plan: &api.BackupRunPlan{Key: made}},
 		event: func(eventType, reason, message string) {
 			events = append(events, postedEvent{eventType, reason, message})
 		},
@@ -581,7 +657,7 @@ func TestOrchestratorRetentionOfIncompleteBackups(t *testing.T) {
 	// A sidecar that runs a command refuses any other, the deletes of retention included: which backups a command in
 	// progress writes is told apart
 	written := func(sc *fakeSidecars) []string {
-		o := &orchestrator{spec: &model.RunSpec{RetentionHosts: []string{"h0", "h1"}}, sc: sc, mu: &sync.Mutex{},
+		o := &orchestrator{spec: &model.RunSpec{RetentionHosts: []string{"h0", "h1"}}, ch: sc, mu: &sync.Mutex{},
 			status: &api.BackupRunStatus{}, event: func(string, string, string) {}, clock: clock.RealClock{}, poll: time.Millisecond,
 			bestEffort: true}
 		sets, _ := o.listAll(context.Background(), []string{"h0", "h1"}, func(_, name string) (string, bool) { return name, true }, nil)
@@ -652,7 +728,7 @@ func TestOrchestratorFallsBackFromThePreferredReplica(t *testing.T) {
 // A run resumed after a restart of the operator inserts no command again whose row it recorded: it polls the row.
 func TestOrchestratorResumesACommandItRecorded(t *testing.T) {
 	sc := newFakeSidecars("h0")
-	timeFrom := sc.now()
+	timeFrom := sc.now().Format(clickHouseTimeLayout)
 	sc.hosts["h0"].actions = []actionRow{{Command: "create_remote --rbac b1", Start: sc.now(), Finish: sc.now(), Status: actionSuccess}}
 	sc.hosts["h0"].remote = []backupRow{{Name: "b1", DataSize: 1, MetadataSize: 1}}
 	status := &api.BackupRunStatus{
@@ -689,7 +765,7 @@ func TestOrchestratorMarksAnAdoptedCommandMutated(t *testing.T) {
 // An identical command of an earlier operation is no command of the run: a new run inserts its own, and so does a run
 // resumed after a restart for a row that finished before it started.
 func TestOrchestratorAdoptsNoCommandOfAnEarlierOperation(t *testing.T) {
-	earlier := actionRow{Command: "create_remote --rbac b1", Start: "2026-11-11 23:58:00", Finish: "2026-11-11 23:58:30",
+	earlier := actionRow{Command: "create_remote --rbac b1", Start: clickHouseTime("2026-11-11 23:58:00"), Finish: clickHouseTime("2026-11-11 23:58:30"),
 		Status: actionSuccess}
 	sc := newFakeSidecars("h0")
 	sc.hosts["h0"].actions = []actionRow{{Command: "create_remote --rbac b1", Start: sc.now(), Finish: sc.now(), Status: actionSuccess}}

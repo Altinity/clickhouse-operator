@@ -30,70 +30,38 @@ import (
 	"github.com/altinity/clickhouse-operator/pkg/util"
 )
 
-type backupPlan struct {
-	hosts        []string
-	key          string
-	namingPrefix string
-	name         string
-	commands     map[string]string
-}
-
 func (o *orchestrator) backup(ctx context.Context) error {
 	if o.step() == "" {
-		plan, err := o.planBackup(ctx)
-		if err != nil {
+		if err := o.planBackup(ctx); err != nil {
 			return err
 		}
-		hosts := make([]api.BackupRunHost, 0, len(plan.hosts))
-		for _, host := range plan.hosts {
-			hosts = append(hosts, api.BackupRunHost{Host: host, Backup: o.backupNames[host], Base: baseOf(plan.commands[host])})
-		}
-		o.update(func(status *api.BackupRunStatus) {
-			status.Hosts = hosts
-			status.Step = stepCreate
-		})
-		o.setPlan(func(p *api.BackupRunPlan) {
-			p.BackupName, p.Key, p.NamingPrefix = plan.name, plan.key, plan.namingPrefix
-		})
-		for _, host := range plan.hosts {
-			o.record(api.BackupRunAction{Step: stepCreate, Host: host, Command: plan.commands[host]})
-		}
 	}
+	var hosts []string
+	commands := map[string]string{}
 	o.mu.Lock()
-	hosts := slices.Clone(o.status.Hosts)
-	o.mu.Unlock()
-	var hostNames []string
-	for _, host := range hosts {
-		hostNames = append(hostNames, host.Host)
+	for _, host := range o.status.Hosts {
+		hosts = append(hosts, host.Host)
 		o.backupNames[host.Host] = host.Backup
 	}
+	for _, action := range o.status.Actions {
+		if action.Step == stepCreate {
+			commands[action.Host] = action.Command
+		}
+	}
+	o.mu.Unlock()
 	name := o.plan().BackupName
 	o.outcome.backupName = name
-	if !slices.Equal(hostNames, o.spec.BackupHosts) {
-		o.outcome.hostsUsed = hostNames
+	if !slices.Equal(hosts, o.spec.BackupHosts) {
+		o.outcome.hostsUsed = hosts
 	}
 
 	if o.step() == stepCreate {
-		failed, failures := o.runAll(ctx, stepCreate, hostNames, true, o.createCommand)
-		var made, unmade []string
-		for _, host := range hostNames {
-			if o.succeeded(stepCreate, host) {
-				made = append(made, host)
-			} else {
-				unmade = append(unmade, host)
-			}
-		}
-		var lost []string
-		for _, host := range unmade {
-			shard := o.shardOf(host)
-			if !slices.ContainsFunc(made, func(other string) bool { return o.shardOf(other) == shard }) && !slices.Contains(lost, shard) {
-				lost = append(lost, shard)
-			}
-		}
+		failed, failures := o.runAll(ctx, stepCreate, hosts, true, func(host string) string { return commands[host] })
+		made, unmade := o.splitBySuccess(stepCreate, hosts)
 		if (len(unmade) > 0) && (ctx.Err() == nil) {
 			o.dropFailedBackup(context.WithoutCancel(ctx), unmade)
 		}
-		if (len(lost) > 0) || (ctx.Err() != nil) {
+		if o.shardsWithout(made, unmade) || (ctx.Err() != nil) {
 			if len(failed) == 0 {
 				failed = unmade
 			}
@@ -105,37 +73,42 @@ func (o *orchestrator) backup(ctx context.Context) error {
 			o.eventf(core.EventTypeWarning, "OrchestratorReplicaFailed", "backup %s failed on %s, whose shards other replicas backed up",
 				name, strings.Join(unmade, ", "))
 		}
-		o.log.Info("backup %s completed on %d shard(s)", name, len(hostNames)-len(unmade))
+		o.log.Info("backup %s completed on %d shard(s)", name, len(made))
 		o.setStep(stepReport)
 	}
-	var made []string
-	for _, host := range hostNames {
-		if o.succeeded(stepCreate, host) {
-			made = append(made, host)
-		}
-	}
-	if (len(made) > 0) && (len(made) < len(hostNames)) {
-		hostNames = made
+
+	if made, _ := o.splitBySuccess(stepCreate, hosts); (len(made) > 0) && (len(made) < len(hosts)) {
+		hosts = made
 		o.outcome.hostsUsed = made
 	}
 	if !o.spec.SchemaOnly {
-		o.reportData(ctx, hostNames, name)
+		o.reportData(ctx, hosts, name)
 	}
-	o.eventf(core.EventTypeNormal, "OrchestratorBackupCompleted", "backup %s completed on %d host(s)", name, len(hostNames))
+	o.eventf(core.EventTypeNormal, "OrchestratorBackupCompleted", "backup %s completed on %d host(s)", name, len(hosts))
+
 	o.setStep(stepRetention)
 	o.retention(ctx)
 	return nil
 }
 
-func (o *orchestrator) createCommand(host string) string {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	for _, action := range o.status.Actions {
-		if (action.Step == stepCreate) && (action.Host == host) {
-			return action.Command
+func (o *orchestrator) splitBySuccess(step api.BackupRunStep, hosts []string) (succeeded, failed []string) {
+	for _, host := range hosts {
+		if o.succeeded(step, host) {
+			succeeded = append(succeeded, host)
+		} else {
+			failed = append(failed, host)
 		}
 	}
-	return ""
+	return succeeded, failed
+}
+
+func (o *orchestrator) shardsWithout(made, failed []string) bool {
+	for _, host := range failed {
+		if !slices.ContainsFunc(made, func(other string) bool { return o.shardOf(other) == o.shardOf(host) }) {
+			return true
+		}
+	}
+	return false
 }
 
 func baseOf(command string) string {
@@ -147,162 +120,129 @@ func baseOf(command string) string {
 	return ""
 }
 
-func (o *orchestrator) planBackup(ctx context.Context) (*backupPlan, error) {
-	spec := o.spec
-	naming := spec.Naming
+func (o *orchestrator) planBackup(ctx context.Context) error {
+	spec, naming := o.spec, o.spec.Naming
+
 	hosts := o.fallBackHosts(ctx)
-	slotTag := ""
+
+	slot := ""
 	if !spec.Slot.IsZero() {
-		slotTag = model.SlotTag(spec.Slot, spec.TimeZone)
+		slot = model.SlotTag(spec.Slot, spec.TimeZone)
 	}
-	plan := &backupPlan{hosts: hosts, commands: map[string]string{}}
 	// A ClickHouseBackup always has a name. A scheduled run has none: its name is the prefix and the scheduled time.
+	key, prefix := spec.Prefix+"-"+slot, ""
 	switch {
 	case spec.BackupName != "":
-		key, prefix, err := naming.Key("backup name", spec.BackupName, spec.Prefix)
-		if err != nil {
-			return nil, err
+		var err error
+		if key, prefix, err = naming.Key("backup name", spec.BackupName, spec.Prefix); err != nil {
+			return err
 		}
-		plan.key, plan.namingPrefix = key, prefix
 	case naming.IsTemplate():
-		plan.key, plan.namingPrefix = slotTag, spec.Prefix
-	default:
-		plan.key = spec.Prefix + "-" + slotTag
+		key, prefix = slot, spec.Prefix
+	}
+	name := key
+	if naming.IsTemplate() {
+		var err error
+		if name, err = naming.FirstName(key, prefix); err != nil {
+			return err
+		}
 	}
 	for _, host := range hosts {
-		name, err := naming.HostName(host, plan.key, plan.namingPrefix)
-		if err != nil {
-			return nil, err
+		var err error
+		if o.backupNames[host], err = naming.HostName(host, key, prefix); err != nil {
+			return err
 		}
-		o.backupNames[host] = name
-	}
-	plan.name = plan.key
-	if naming.IsTemplate() {
-		name, err := naming.FirstName(plan.key, plan.namingPrefix)
-		if err != nil {
-			return nil, err
-		}
-		plan.name = name
-		var named []string
-		for _, host := range hosts {
-			named = append(named, host+"="+o.backupNames[host])
-		}
-		o.log.Info("backup %s: named by the naming template '%s', %s", plan.name, naming.Template, strings.Join(named, " "))
 	}
 
-	bases := map[string]string{}
-	if spec.DiffFromRemote != "" {
-		key, prefix, err := naming.Key("diffFromRemote", spec.DiffFromRemote, spec.Prefix)
-		if err != nil {
-			return nil, err
-		}
-		for _, host := range hosts {
-			if bases[host], err = naming.HostName(host, key, prefix); err != nil {
-				return nil, err
-			}
-		}
-	}
-	incremental, keep := false, 0
-	overrides := spec.ConfigOverrides
-	switch {
-	case (len(spec.Entries) > 0) && spec.RunsSchedule:
-		if winner := model.IncrementalEntry(spec.Entries); winner < 0 {
-			o.log.Info("backup %s: runs the schedule now, which has no incremental entry: the backup is full", plan.name)
-		} else if spec.DiffFromRemote == "" {
-			o.log.Info("backup %s: runs the schedule now, incremental as its %s entry", plan.name, spec.Entries[winner].Period)
-			incremental, keep = true, spec.Entries[winner].Keep
-		}
-	case len(spec.Entries) > 0:
-		winner, matched := model.WinnerEntry(spec.Entries, slotTag, naming.Tolerance())
-		if winner < 0 {
-			o.log.Info("backup %s: the scheduled time %s belongs to no schedule entry, the backup is full", plan.name, slotTag)
-		} else {
-			lighter := ""
-			if len(matched) > 1 {
-				lighter = " and lighter ones"
-			}
-			o.log.Info("backup %s: the scheduled time %s belongs to the %s entry%s", plan.name, slotTag, spec.Entries[winner].Period, lighter)
-			if spec.Entries[winner].Incremental && (spec.DiffFromRemote == "") {
-				incremental, keep = true, spec.Entries[winner].Keep
-			}
-			overrides = spec.Entries[winner].ConfigOverrides
-		}
-	}
+	incremental, keep, overrides := o.backupEntry(name, slot)
 	flags := configOverrides(overrides)
 	if flags != "" {
-		o.log.Info("backup %s: made with the config overrides%s", plan.name, flags)
-		o.eventf(core.EventTypeNormal, "OrchestratorConfigOverrides", "backup %s is made with the config overrides%s", plan.name, flags)
-	}
-	if err := o.checkPaths(); err != nil {
-		return nil, err
-	}
-	if err := o.ready(ctx, hosts); err != nil {
-		return nil, err
+		o.log.Info("backup %s: made with the config overrides%s", name, flags)
+		o.eventf(core.EventTypeNormal, "OrchestratorConfigOverrides", "backup %s is made with the config overrides%s", name, flags)
 	}
 
-	o.eventf(core.EventTypeNormal, "OrchestratorBackupStarted", "backup %s on %d host(s)", plan.name, len(hosts))
-	o.log.Info("backup %s: preflight on %d host(s)", plan.name, len(hosts))
-	required := map[string]map[string]string{}
-	left := &leftCopies{remote: map[string]bool{}, local: map[string]bool{}}
+	if err := o.checkPaths(); err != nil {
+		return err
+	}
+	if err := o.ready(ctx, hosts); err != nil {
+		return err
+	}
+	o.eventf(core.EventTypeNormal, "OrchestratorBackupStarted", "backup %s on %d host(s)", name, len(hosts))
+	bases := map[string]string{}
+	if spec.DiffFromRemote != "" {
+		baseKey, basePrefix, err := naming.Key("diffFromRemote", spec.DiffFromRemote, spec.Prefix)
+		if err != nil {
+			return err
+		}
+		for _, host := range hosts {
+			if bases[host], err = naming.HostName(host, baseKey, basePrefix); err != nil {
+				return err
+			}
+		}
+	}
+	series := map[string]map[string]string{}
+	left := leftCopies{remote: map[string]bool{}, local: map[string]bool{}}
 	for _, host := range hosts {
+		backup := o.backupNames[host]
 		rows, err := o.list(ctx, host, "remote")
 		if err != nil {
-			return nil, fmt.Errorf("preflight failed on %s: %v", host, err)
+			return fmt.Errorf("preflight failed on %s: %v", host, err)
 		}
-		earlier := o.leftByEarlierRun(host, o.backupNames[host])
-		if findBackup(rows, o.backupNames[host]) != nil {
-			if !earlier {
-				return nil, fmt.Errorf("backup %s already exists in the storage of %s", o.backupNames[host], host)
+		earlier := o.leftByEarlierRun(host, backup)
+		for _, row := range rows {
+			sameTime := false
+			if parsed, ok := naming.Parse(row.Name, prefix); naming.IsTemplate() && ok {
+				sameTime = parsed.Tag == key
 			}
-			left.remote[host] = true
-		}
-		if naming.IsTemplate() {
-			for _, row := range rows {
-				if parsed, ok := naming.Parse(row.Name, plan.namingPrefix); ok && (parsed.Tag == plan.key) && !(earlier && (row.Name == o.backupNames[host])) {
-					return nil, fmt.Errorf("backup %s, of the same time as %s, already exists in the storage of %s", row.Name, plan.name, host)
+			switch {
+			case (row.Name == backup) && earlier:
+				left.remote[host] = true
+			case row.Name == backup:
+				return fmt.Errorf("backup %s already exists in the storage of %s", backup, host)
+			case sameTime:
+				return fmt.Errorf("backup %s, of the same time as %s, already exists in the storage of %s", row.Name, name, host)
+			}
+			if seriesKey, ok := naming.SeriesKey(host, row.Name, spec.Prefix); incremental && ok && !row.broken() && (seriesKey != key) {
+				if series[host] == nil {
+					series[host] = map[string]string{}
 				}
+				series[host][seriesKey] = row.Required
 			}
 		}
 		if earlier {
-			present, err := o.listed(ctx, host, "local", o.backupNames[host])
-			if err != nil {
-				return nil, fmt.Errorf("preflight failed on %s: %v", host, err)
+			if left.local[host], err = o.listed(ctx, host, "local", backup); err != nil {
+				return fmt.Errorf("preflight failed on %s: %v", host, err)
 			}
-			left.local[host] = present
 		}
-		if (spec.DiffFromRemote != "") && (findBackup(rows, bases[host]) == nil) {
-			return nil, fmt.Errorf("base backup %s is missing in the storage of %s", bases[host], host)
-		}
-		if incremental {
-			required[host] = map[string]string{}
-			for _, row := range rows {
-				if row.broken() {
-					continue
-				}
-				if key, ok := naming.SeriesKey(host, row.Name, spec.Prefix); ok && (key != plan.key) {
-					required[host][key] = row.Required
-				}
-			}
+		if (bases[host] != "") && (findBackup(rows, bases[host]) == nil) {
+			return fmt.Errorf("base backup %s is missing in the storage of %s", bases[host], host)
 		}
 	}
+
 	if incremental {
-		base, chain := model.IncrementalBase(naming, spec.Prefix, required, hosts, keep)
-		if base != "" {
-			for _, host := range hosts {
-				name, err := naming.HostName(host, base, plan.namingPrefix)
-				if err != nil {
-					return nil, err
-				}
-				bases[host] = name
-			}
-			o.log.Info("backup %s: incremental from %s, which ends a chain of %d incremental backups", plan.name, bases[hosts[0]], chain)
-			o.eventf(core.EventTypeNormal, "OrchestratorIncrementalBase", "%s is incremental from %s", plan.name, bases[hosts[0]])
-		} else {
+		base, chain := model.IncrementalBase(naming, spec.Prefix, series, hosts, keep)
+		if base == "" {
 			o.log.Info("backup %s: full, as the chain of incremental backups is %d long, of %d at most, or there is no base every "+
-				"host holds", plan.name, chain, keep)
-			o.eventf(core.EventTypeNormal, "OrchestratorIncrementalFull", "%s is a full backup", plan.name)
+				"host holds", name, chain, keep)
+			o.eventf(core.EventTypeNormal, "OrchestratorIncrementalFull", "%s is a full backup", name)
+		} else {
+			for _, host := range hosts {
+				var err error
+				if bases[host], err = naming.HostName(host, base, prefix); err != nil {
+					return err
+				}
+			}
+			o.log.Info("backup %s: incremental from %s, which ends a chain of %d incremental backups", name, bases[hosts[0]], chain)
+			o.eventf(core.EventTypeNormal, "OrchestratorIncrementalBase", "%s is incremental from %s", name, bases[hosts[0]])
 		}
 	}
+
+	if err := o.replaceLeft(ctx, hosts, left); err != nil {
+		return err
+	}
+
+	var statusHosts []api.BackupRunHost
+	var actions []api.BackupRunAction
 	for _, host := range hosts {
 		command := commandCreateRemote + flags
 		if spec.SchemaOnly {
@@ -320,12 +260,43 @@ func (o *orchestrator) planBackup(ctx context.Context) (*backupPlan, error) {
 		if bases[host] != "" {
 			command += " --diff-from-remote=" + bases[host]
 		}
-		plan.commands[host] = command + " " + o.backupNames[host]
+		command += " " + o.backupNames[host]
+		statusHosts = append(statusHosts, api.BackupRunHost{Host: host, Backup: o.backupNames[host], Base: bases[host]})
+		actions = append(actions, api.BackupRunAction{Step: stepCreate, Host: host, Command: command})
 	}
-	if err := o.replaceLeft(ctx, hosts, left); err != nil {
-		return nil, err
+	o.setPlan(func(plan *api.BackupRunPlan) { plan.BackupName, plan.Key, plan.NamingPrefix = name, key, prefix })
+	o.update(func(status *api.BackupRunStatus) {
+		status.Hosts = statusHosts
+		status.Actions = append(status.Actions, actions...)
+		status.Step = stepCreate
+	})
+	return nil
+}
+
+func (o *orchestrator) backupEntry(name, slot string) (incremental bool, keep int, overrides []string) {
+	spec := o.spec
+	overrides = spec.ConfigOverrides
+	switch {
+	case len(spec.Entries) == 0:
+	case spec.RunsSchedule:
+		winner := model.IncrementalEntry(spec.Entries)
+		if winner < 0 {
+			o.log.Info("backup %s: runs the schedule now, which has no incremental entry: the backup is full", name)
+		} else if spec.DiffFromRemote == "" {
+			o.log.Info("backup %s: runs the schedule now, incremental as its %s entry", name, spec.Entries[winner].Period)
+			incremental, keep = true, spec.Entries[winner].Keep
+		}
+	default:
+		winner, _ := model.WinnerEntry(spec.Entries, slot, spec.Naming.Tolerance())
+		if winner < 0 {
+			o.log.Info("backup %s: the scheduled time %s belongs to no schedule entry, the backup is full", name, slot)
+			break
+		}
+		entry := spec.Entries[winner]
+		o.log.Info("backup %s: the scheduled time %s belongs to the %s entry", name, slot, entry.Period)
+		incremental, keep, overrides = entry.Incremental && (spec.DiffFromRemote == ""), entry.Keep, entry.ConfigOverrides
 	}
-	return plan, nil
+	return incremental, keep, overrides
 }
 
 type leftCopies struct {
@@ -341,7 +312,7 @@ func (o *orchestrator) leftByEarlierRun(host, name string) bool {
 }
 
 // clickhouse-backup refuses a name it already lists, and cannot resume a backup whose local state was deleted.
-func (o *orchestrator) replaceLeft(ctx context.Context, hosts []string, left *leftCopies) error {
+func (o *orchestrator) replaceLeft(ctx context.Context, hosts []string, left leftCopies) error {
 	deletedRemote := map[string]bool{}
 	for _, host := range hosts {
 		name := o.backupNames[host]
@@ -570,7 +541,7 @@ func (o *orchestrator) writing(ctx context.Context, sets model.BackupSets, made 
 	for _, host := range spec.RetentionHosts {
 		var rows []actionRow
 		err := o.retry(ctx, host, "read the commands in progress", func() (err error) {
-			rows, err = o.sc.Running(ctx, host)
+			rows, err = o.selectActions(ctx, host, "status = 'in progress'")
 			return err
 		})
 		if err != nil {

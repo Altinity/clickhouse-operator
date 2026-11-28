@@ -64,7 +64,7 @@ func (o *orchestrator) deleteUnfinished(ctx context.Context) error {
 func (o *orchestrator) deleteFrom(ctx context.Context, host, name string, deletedRemote map[string]bool) (bool, error) {
 	var rows []actionRow
 	if err := o.retry(ctx, host, "read the commands in progress", func() (err error) {
-		rows, err = o.sc.Running(ctx, host)
+		rows, err = o.selectActions(ctx, host, "status = 'in progress'")
 		return err
 	}); err != nil {
 		return true, err
@@ -110,20 +110,20 @@ func (o *orchestrator) deleteFrom(ctx context.Context, host, name string, delete
 
 func (o *orchestrator) kill(ctx context.Context, host, command string) error {
 	kill := killCommand(command)
-	timeFrom, err := o.sc.Now(ctx, host)
+	timeFrom, err := o.selectNow(ctx, host)
 	if err != nil {
 		return fmt.Errorf("cannot read the time of ClickHouse: %s", describeQueryError(err))
 	}
 	o.record(api.BackupRunAction{Step: stepKill, Host: host, Command: kill, TimeFrom: timeFrom})
 	o.log.Info("%s: %s", host, kill)
 	o.eventf(core.EventTypeNormal, "OrchestratorCommand", "%s: %s", host, kill)
-	pushErr := o.sc.Push(ctx, host, kill, o.httpReceiveTimeout())
+	pushErr := o.insertAction(ctx, host, kill)
 	polls := max(o.errorResponsesMax(), 1)
 	for attempt := 0; attempt < polls; attempt++ {
 		if (attempt > 0) && !o.sleep(ctx) {
 			return ctx.Err()
 		}
-		rows, err := o.sc.Running(ctx, host)
+		rows, err := o.selectActions(ctx, host, "status = 'in progress'")
 		if err != nil {
 			continue
 		}

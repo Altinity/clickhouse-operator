@@ -82,7 +82,7 @@ func (o *orchestrator) restore(ctx context.Context) error {
 			return err
 		}
 		if len(downloads) > 0 {
-			failed, failures := o.runAll(ctx, stepDownload, downloads, false, o.commandOf(stepDownload))
+			failed, failures := o.runAll(ctx, stepDownload, downloads, false, func(host string) string { return o.restoreCommand(stepDownload, host) })
 			if len(failed) > 0 {
 				o.keepDownloads()
 				return fmt.Errorf("download of %s failed on %s: %s", name, strings.Join(failed, ", "), strings.Join(failures, "; "))
@@ -100,12 +100,12 @@ func (o *orchestrator) restore(ctx context.Context) error {
 		o.setStep(stepCopy)
 	}
 	if o.step() == stepCopy {
-		if o.copiesToDetached() && (len(hosts.data) > 0) {
+		if o.plan().CopyToDetached && (len(hosts.data) > 0) {
 			if len(o.plan().DataHosts) == 0 {
 				o.chooseDataHosts(ctx)
 			}
 			if copies := o.plan().CopyHosts; len(copies) > 0 {
-				failed, failures := o.runAll(ctx, stepCopy, copies, true, o.commandOf(stepCopy))
+				failed, failures := o.runAll(ctx, stepCopy, copies, true, func(host string) string { return o.restoreCommand(stepCopy, host) })
 				if len(failed) > 0 {
 					o.keepDownloads()
 					return fmt.Errorf("copy of the data of %s to detached failed on %s: %s", name, strings.Join(failed, ", "),
@@ -141,8 +141,46 @@ func (o *orchestrator) restore(ctx context.Context) error {
 	return nil
 }
 
-func (o *orchestrator) copiesToDetached() bool {
-	return o.plan().CopyToDetached
+func (o *orchestrator) restoreCommand(step api.BackupRunStep, host string) string {
+	spec := o.spec
+	var flags []string
+	switch step {
+	case stepDownload:
+		flags = []string{commandDownload, "--hardlink-exists-files"}
+		if !o.downloadsData(host, o.plan().CopyToDetached) {
+			flags = []string{commandDownload, "--schema"}
+		}
+	case stepSchema:
+		flags = []string{commandRestore, "--schema=1"}
+		// --rm drops the whole backup databases, so use it only when all tables are restored.
+		if spec.Overwrite && (len(spec.Tables) == 0) {
+			flags = append(flags, "--rm")
+		}
+		flags = append(flags, "--ignore-dependencies")
+		if spec.RestoreRBAC {
+			flags = append(flags, "--rbac")
+		}
+	case stepData:
+		flags = []string{commandRestore, "--data=1", "--ignore-dependencies"}
+	case stepCopy:
+		flags = []string{commandRestore, "--data=1", "--ignore-dependencies", "--replicated-copy-to-detached"}
+	}
+	if len(spec.Tables) > 0 {
+		flags = append(flags, "--tables="+strings.Join(spec.Tables, ","))
+	}
+	if len(spec.Partitions) > 0 {
+		flags = append(flags, "--partitions="+strings.Join(spec.Partitions, ","))
+	}
+	if env := o.plan().ActionEnv; env != "" {
+		flags = append(flags, env)
+	}
+	if (spec.DatabaseMapping != "") && (step != stepDownload) {
+		flags = append(flags, "--restore-database-mapping="+spec.DatabaseMapping)
+	}
+	if (step == stepSchema) && (len(spec.SchemaHosts) > 0) && (host == spec.SchemaHosts[0]) {
+		flags = append(flags, "--env=RESTORE_SCHEMA_ON_CLUSTER={cluster}")
+	}
+	return strings.Join(flags, " ") + " " + o.backupNames[host]
 }
 
 func (o *orchestrator) restoreShards() [][]string {
@@ -223,7 +261,7 @@ func (o *orchestrator) chooseDataHosts(ctx context.Context) {
 	for _, shard := range o.restoreShards() {
 		chosen := 0
 		for ; chosen < len(shard)-1; chosen++ {
-			err := o.sc.Ready(ctx, shard[chosen])
+			err := o.selectReady(ctx, shard[chosen])
 			if err == nil {
 				break
 			}
@@ -240,13 +278,9 @@ func (o *orchestrator) chooseDataHosts(ctx context.Context) {
 	o.setPlan(func(plan *api.BackupRunPlan) { plan.DataHosts, plan.CopyHosts = data, copies })
 }
 
-func (o *orchestrator) commandOf(step api.BackupRunStep) func(host string) string {
-	return func(host string) string { return o.restoreCommand(step, host) }
-}
-
 func (o *orchestrator) runData(ctx context.Context, hosts []string) ([]string, []string) {
-	if !o.copiesToDetached() || (len(o.plan().DataHosts) == 0) {
-		return o.runAll(ctx, stepData, hosts, true, o.commandOf(stepData))
+	if !o.plan().CopyToDetached || (len(o.plan().DataHosts) == 0) {
+		return o.runAll(ctx, stepData, hosts, true, func(host string) string { return o.restoreCommand(stepData, host) })
 	}
 	data := slices.Clone(o.plan().DataHosts)
 	var actions []*api.BackupRunAction
@@ -304,48 +338,6 @@ func (o *orchestrator) reportRBAC() {
 		o.eventf(core.EventTypeWarning, "OrchestratorRBACNotRestored", "%s", message)
 		o.outcome.rbacNotRestored = true
 	}
-}
-
-func (o *orchestrator) restoreCommand(step api.BackupRunStep, host string) string {
-	spec := o.spec
-	var flags []string
-	switch step {
-	case stepDownload:
-		flags = []string{commandDownload, "--hardlink-exists-files"}
-		if !o.downloadsData(host, o.copiesToDetached()) {
-			flags = []string{commandDownload, "--schema"}
-		}
-	case stepSchema:
-		flags = []string{commandRestore, "--schema=1"}
-		// --rm drops the whole backup databases, so use it only when all tables are restored.
-		if spec.Overwrite && (len(spec.Tables) == 0) {
-			flags = append(flags, "--rm")
-		}
-		flags = append(flags, "--ignore-dependencies")
-		if spec.RestoreRBAC {
-			flags = append(flags, "--rbac")
-		}
-	case stepData:
-		flags = []string{commandRestore, "--data=1", "--ignore-dependencies"}
-	case stepCopy:
-		flags = []string{commandRestore, "--data=1", "--ignore-dependencies", "--replicated-copy-to-detached"}
-	}
-	if len(spec.Tables) > 0 {
-		flags = append(flags, "--tables="+strings.Join(spec.Tables, ","))
-	}
-	if len(spec.Partitions) > 0 {
-		flags = append(flags, "--partitions="+strings.Join(spec.Partitions, ","))
-	}
-	if env := o.plan().ActionEnv; env != "" {
-		flags = append(flags, env)
-	}
-	if (spec.DatabaseMapping != "") && (step != stepDownload) {
-		flags = append(flags, "--restore-database-mapping="+spec.DatabaseMapping)
-	}
-	if (step == stepSchema) && (len(spec.SchemaHosts) > 0) && (host == spec.SchemaHosts[0]) {
-		flags = append(flags, "--env=RESTORE_SCHEMA_ON_CLUSTER={cluster}")
-	}
-	return strings.Join(flags, " ") + " " + o.backupNames[host]
 }
 
 func (o *orchestrator) restoreEnv() string {

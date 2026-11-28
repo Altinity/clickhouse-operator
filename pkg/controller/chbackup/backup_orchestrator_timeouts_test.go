@@ -36,7 +36,7 @@ import (
 // testOrchestrator returns an orchestrator of the spec on the fake sidecars, polling every millisecond.
 func testOrchestrator(t *testing.T, sc *fakeSidecars, spec *model.RunSpec) *orchestrator {
 	t.Helper()
-	return &orchestrator{spec: spec, sc: sc, mu: &sync.Mutex{}, status: &api.BackupRunStatus{Operation: spec.Operation},
+	return &orchestrator{spec: spec, ch: sc, mu: &sync.Mutex{}, status: &api.BackupRunStatus{Operation: spec.Operation},
 		event: func(string, string, string) {}, log: log.V(1).M(t.Name()), clock: clock.RealClock{}, poll: time.Millisecond,
 		startedAt: time.Date(2026, time.November, 12, 0, 0, 0, 0, time.UTC)}
 }
@@ -197,4 +197,23 @@ func TestDescribeQueryError(t *testing.T) {
 // dur returns a duration of a spec.
 func dur(d time.Duration) *meta.Duration {
 	return &meta.Duration{Duration: d}
+}
+
+// A sidecar is busy when clickhouse-backup tells that another operation runs, and only then: the digits of a backup
+// name or of a date the error echoes are no status code.
+func TestBusyError(t *testing.T) {
+	require.True(t, busyError(errors.New("code: 86, message: Received error from remote server /backup/actions. "+
+		"HTTP status code: 500 Internal Server Error, body: {\"status\":\"error\",\"error\":\"another operation is currently running\"}")))
+	require.False(t, busyError(errors.New("code: 86, message: HTTP status code: 500, body: create_remote shard1-20260423010000: no such table")))
+	require.False(t, busyError(errors.New("code: 86, message: HTTP status code: 500, body: restore b409: backup b409 not found")))
+	require.False(t, busyError(errors.New("connection refused")))
+}
+
+// The insert of a command sets the HTTP timeouts of the URL engine towards the sidecar, so a synchronous delete that
+// takes long is not cut by the default of ClickHouse.
+func TestPushQuerySetsTheHTTPTimeouts(t *testing.T) {
+	require.Equal(t, "INSERT INTO system.backup_actions (command) SELECT 'delete remote b1' SETTINGS async_insert = 0, "+
+		"http_receive_timeout = 14400, http_send_timeout = 14400", pushQuery("delete remote b1", 4*time.Hour))
+	require.Contains(t, pushQuery("create_remote --rbac b'1", 0), "SELECT 'create_remote --rbac b\\'1' SETTINGS async_insert = 0, "+
+		"http_receive_timeout = 1, http_send_timeout = 1")
 }

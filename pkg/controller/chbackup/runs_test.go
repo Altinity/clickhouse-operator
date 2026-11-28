@@ -29,7 +29,7 @@ import (
 // newTestRegistry returns a registry whose runs drive the fake sidecars.
 func newTestRegistry(sc *fakeSidecars) *runRegistry {
 	registry := newRunRegistry()
-	registry.newSidecars = func(*model.RunSpec) (sidecars, error) { return sc, nil }
+	registry.newClickHouse = func(*model.RunSpec) (clickHouse, error) { return sc, nil }
 	registry.clock = clock.RealClock{}
 	registry.poll = time.Millisecond
 	return registry

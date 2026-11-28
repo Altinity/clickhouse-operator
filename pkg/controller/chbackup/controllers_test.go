@@ -36,8 +36,8 @@ import (
 // withSidecars runs the runs of the test on the fake sidecars, with the ClickHouse credentials of the operator set.
 func withSidecars(t *testing.T, sc *fakeSidecars) {
 	t.Helper()
-	saved, savedPoll := runs.newSidecars, runs.poll
-	runs.newSidecars = func(*model.RunSpec) (sidecars, error) {
+	saved, savedPoll := runs.newClickHouse, runs.poll
+	runs.newClickHouse = func(*model.RunSpec) (clickHouse, error) {
 		if err := clickHouseAccess(); err != nil {
 			return nil, err
 		}
@@ -48,7 +48,7 @@ func withSidecars(t *testing.T, sc *fakeSidecars) {
 	explicit := runtime.ClickHouseAccessExplicit
 	runtime.ClickHouseAccessExplicit = ptr.To(true)
 	t.Cleanup(func() {
-		runs.newSidecars, runs.poll = saved, savedPoll
+		runs.newClickHouse, runs.poll = saved, savedPoll
 		runtime.ClickHouseAccessExplicit = explicit
 		runs.mu.Lock()
 		runs.runs = map[runKey]*run{}

@@ -86,20 +86,20 @@ type runRegistry struct {
 	mu   sync.Mutex
 	runs map[runKey]*run
 	// ctx is nil before the first term. No run starts after it is done.
-	ctx         context.Context
-	notify      map[string]chan event.GenericEvent
-	newSidecars func(spec *model.RunSpec) (sidecars, error)
-	clock       clock.WithTicker
-	poll        time.Duration
+	ctx           context.Context
+	notify        map[string]chan event.GenericEvent
+	newClickHouse func(spec *model.RunSpec) (clickHouse, error)
+	clock         clock.WithTicker
+	poll          time.Duration
 }
 
 func newRunRegistry() *runRegistry {
 	return &runRegistry{
-		runs:        map[runKey]*run{},
-		notify:      map[string]chan event.GenericEvent{},
-		newSidecars: func(spec *model.RunSpec) (sidecars, error) { return newSQLSidecars(spec.Endpoint) },
-		clock:       clock.RealClock{},
-		poll:        pollInterval,
+		runs:          map[runKey]*run{},
+		notify:        map[string]chan event.GenericEvent{},
+		newClickHouse: func(spec *model.RunSpec) (clickHouse, error) { return newClickHouseSQL(spec.Endpoint) },
+		clock:         clock.RealClock{},
+		poll:          pollInterval,
 	}
 }
 
@@ -232,7 +232,7 @@ func (r *runRegistry) start(
 		return nil, errRunsNotStarted
 	}
 
-	sc, err := r.newSidecars(spec)
+	ch, err := r.newClickHouse(spec)
 	if err != nil {
 		return nil, err
 	}
@@ -246,7 +246,7 @@ func (r *runRegistry) start(
 	run := &run{key: key, chi: chiName, done: make(chan struct{}), cancel: cancel}
 	run.orch = &orchestrator{
 		spec:   spec,
-		sc:     sc,
+		ch:     ch,
 		mu:     &sync.Mutex{},
 		status: status,
 		event: func(eventType, reason, message string) {

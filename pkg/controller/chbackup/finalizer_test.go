@@ -185,7 +185,7 @@ func TestDeletedBackupNeverKillsAnUnrelatedCommand(t *testing.T) {
 	withSidecars(t, sc)
 	other := "create_remote --rbac other"
 	sc.hosts["chi-demo-main-0-0"] = &fakeHost{
-		actions: []actionRow{{Command: other, Start: "2026-11-11 00:00:00", Status: actionInProgress}},
+		actions: []actionRow{{Command: other, Start: clickHouseTime("2026-11-11 00:00:00"), Status: actionInProgress}},
 		local:   []backupRow{{Name: "manual", Location: "local"}},
 	}
 	chb := newBackupCR("b1")

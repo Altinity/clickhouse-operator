@@ -163,7 +163,7 @@ func TestRestoreFallsBackToAReplicaThatCopiedTheData(t *testing.T) {
 // those it did not, and restores the data on the replicas it chose before.
 func TestRestoreResumesInTheMiddleOfTheCopyToDetached(t *testing.T) {
 	sc := copySidecars()
-	sc.hosts["h1"].actions = []actionRow{{Command: copyCommand, Start: "2026-11-12 00:00:01", Finish: "2026-11-12 00:00:09",
+	sc.hosts["h1"].actions = []actionRow{{Command: copyCommand, Start: clickHouseTime("2026-11-12 00:00:01"), Finish: clickHouseTime("2026-11-12 00:00:09"),
 		Status: actionSuccess}}
 	sc.seconds = 10
 	status := &api.BackupRunStatus{Operation: api.BackupRunOperationRestore, Step: stepCopy,
