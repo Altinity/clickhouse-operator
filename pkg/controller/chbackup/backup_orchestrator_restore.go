@@ -61,7 +61,7 @@ func (o *orchestrator) restore(ctx context.Context) error {
 	if o.step() == "" {
 		if err := o.planRestore(ctx, hosts); err != nil {
 			if o.source.env != "" {
-				o.dropSourceCopies(context.WithoutCancel(ctx), false)
+				o.cleanupSourceCopies(context.WithoutCancel(ctx))
 			}
 			return err
 		}
@@ -466,7 +466,7 @@ func (o *orchestrator) planRestore(ctx context.Context, hosts restoreHosts) erro
 			}
 		}
 	} else {
-		if err := o.dropSourceCopies(ctx, true); err != nil {
+		if err := o.dropSourceCopies(ctx); err != nil {
 			return err
 		}
 		for _, host := range hosts.all {
@@ -691,37 +691,37 @@ func (o *orchestrator) sourceCopy(ctx context.Context, host string) error {
 	return nil
 }
 
-// The restore would treat a schema copy as its own, so strict deletes them before it.
-func (o *orchestrator) dropSourceCopies(ctx context.Context, strict bool) error {
-	hosts := slices.Clone(o.source.schemaCopies)
-	if !strict {
-		o.source.schemaCopies = nil
-		o.bestEffort = true
-		defer func() { o.bestEffort = false }()
+// The restore would treat a schema copy as its own, so it deletes them before it.
+func (o *orchestrator) dropSourceCopies(ctx context.Context) error {
+	for len(o.source.schemaCopies) > 0 {
+		host := o.source.schemaCopies[0]
+		name := o.backupNames[host]
+		if err := o.deleteBackup(ctx, stepSource+"-drop", host, "local", name); err != nil {
+			return fmt.Errorf("%s: cannot delete the copy of %s the preflight downloaded, which the restore would take for its own: %v",
+				host, name, err)
+		}
+		o.source.schemaCopies = o.source.schemaCopies[1:]
 	}
+	return nil
+}
+
+func (o *orchestrator) cleanupSourceCopies(ctx context.Context) {
+	hosts := o.source.schemaCopies
+	o.source.schemaCopies = nil
+	o.bestEffort = true
+	defer func() { o.bestEffort = false }()
 	for _, host := range hosts {
 		name := o.backupNames[host]
-		if !strict {
-			if present, err := o.listed(ctx, host, "local", name); (err == nil) && !present {
-				continue
-			}
+		if present, err := o.listed(ctx, host, "local", name); (err == nil) && !present {
+			continue
 		}
-		if strict {
-			if err := o.deleteBackup(ctx, stepSource+"-drop", host, "local", name); err != nil {
-				return fmt.Errorf("%s: cannot delete the copy of %s the preflight downloaded, which the restore would take for its own: %v",
-					host, name, err)
-			}
-		} else if err := o.cleanup(ctx, stepSource+"-drop", host, name); err != nil {
+		if err := o.cleanup(ctx, stepSource+"-drop", host, name); err != nil {
 			o.log.Info("WARNING: %s: the copy of the schema of %s the preflight downloaded is left on local disk (%v), which refuses another "+
 				"restore of %s from another installation until it is deleted with %s", host, name, err, name, deleteByHand(name))
 			o.eventf(core.EventTypeWarning, "OrchestratorSourceCopyLeft", "%s: the copy of the schema of %s the preflight downloaded is "+
 				"left: %v; delete it by hand with %s", host, name, err, deleteByHand(name))
 		}
-		if strict {
-			o.source.schemaCopies = o.source.schemaCopies[1:]
-		}
 	}
-	return nil
 }
 
 func (o *orchestrator) keepDownloads() {

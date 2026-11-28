@@ -160,7 +160,7 @@ func (o *orchestrator) run(ctx context.Context) runOutcome {
 	}
 	if err != nil {
 		if o.source.env != "" && len(o.source.schemaCopies) > 0 {
-			o.dropSourceCopies(context.WithoutCancel(ctx), false)
+			o.cleanupSourceCopies(context.WithoutCancel(ctx))
 		}
 		o.outcome.failed = true
 		o.outcome.message = err.Error()
@@ -756,7 +756,7 @@ func (o *orchestrator) deleteBackup(ctx context.Context, step api.BackupRunStep,
 	return o.runOne(ctx, step, host, command, location == "remote")
 }
 
-// cleanup is bounded, so the run always ends, even if ctx is never cancelled.
+// cleanup is bounded, so the run always ends, even if ctx is never canceled.
 func (o *orchestrator) cleanup(ctx context.Context, step api.BackupRunStep, host, name string) error {
 	return o.cleanupCommand(ctx, step, host, commandDeleteLocal+" "+name)
 }
@@ -871,13 +871,13 @@ func (o *orchestrator) checkPaths() error {
 		return nil
 	}
 	result, err := o.spec.PathCheck.Check()
+	if err != nil {
+		return err
+	}
 	o.storagePaths = result
 	for _, advice := range result.Advice {
 		o.log.Info("WARNING: %s", advice)
 		o.eventf(core.EventTypeWarning, "OrchestratorStoragePathAdvice", "%s", advice)
-	}
-	if err != nil {
-		return err
 	}
 	if result.Log != "" {
 		o.log.Info("%s", result.Log)
