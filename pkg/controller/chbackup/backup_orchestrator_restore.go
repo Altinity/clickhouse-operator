@@ -33,19 +33,6 @@ type restoreHosts struct {
 	schema, data, all []string
 }
 
-func (o *orchestrator) restoreHosts() restoreHosts {
-	spec := o.spec
-	hosts := restoreHosts{schema: spec.SchemaHosts, data: spec.DataHosts}
-	if len(spec.Partitions) > 0 {
-		hosts.schema = nil
-	}
-	if spec.SchemaOnly {
-		hosts.data = nil
-	}
-	hosts.all = util.NonEmpty(util.SliceDistinct(slices.Concat(spec.SchemaHosts, spec.DataHosts)))
-	return hosts
-}
-
 func (o *orchestrator) restore(ctx context.Context) error {
 	spec := o.spec
 	hosts := o.restoreHosts()
@@ -139,6 +126,19 @@ func (o *orchestrator) restore(ctx context.Context) error {
 	o.eventf(core.EventTypeNormal, "OrchestratorRestoreCompleted", "restore %s completed", name)
 	o.reportRBAC()
 	return nil
+}
+
+func (o *orchestrator) restoreHosts() restoreHosts {
+	spec := o.spec
+	hosts := restoreHosts{schema: spec.SchemaHosts, data: spec.DataHosts}
+	if len(spec.Partitions) > 0 {
+		hosts.schema = nil
+	}
+	if spec.SchemaOnly {
+		hosts.data = nil
+	}
+	hosts.all = util.NonEmpty(util.SliceDistinct(slices.Concat(spec.SchemaHosts, spec.DataHosts)))
+	return hosts
 }
 
 func (o *orchestrator) restoreCommand(step api.BackupRunStep, host string) string {

@@ -678,8 +678,10 @@ func (o *orchestrator) wait(ctx context.Context, actions []*api.BackupRunAction,
 	return failures
 }
 
-func (o *orchestrator) runAll(ctx context.Context, step api.BackupRunStep, hosts []string, mutates bool,
-	command func(host string) string) ([]string, []string) {
+func (o *orchestrator) runAll(
+	ctx context.Context, step api.BackupRunStep, hosts []string, mutates bool,
+	command func(host string) string,
+) ([]string, []string) {
 	var actions []*api.BackupRunAction
 	var failed, failures []string
 	for _, host := range hosts {
