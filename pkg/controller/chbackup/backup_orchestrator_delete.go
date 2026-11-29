@@ -108,41 +108,6 @@ func (o *orchestrator) deleteFrom(ctx context.Context, host, name string, delete
 	return false, nil
 }
 
-func (o *orchestrator) kill(ctx context.Context, host, command string) error {
-	kill := killCommand(command)
-	timeFrom, err := o.selectNow(ctx, host)
-	if err != nil {
-		return fmt.Errorf("cannot read the time of ClickHouse: %s", describeQueryError(err))
-	}
-	o.record(api.BackupRunAction{Step: stepKill, Host: host, Command: kill, TimeFrom: timeFrom})
-	o.log.Info("%s: %s", host, kill)
-	o.eventf(core.EventTypeNormal, "OrchestratorCommand", "%s: %s", host, kill)
-	pushErr := o.insertAction(ctx, host, kill)
-	polls := max(o.errorResponsesMax(), 1)
-	for attempt := 0; attempt < polls; attempt++ {
-		if (attempt > 0) && !o.sleep(ctx) {
-			return ctx.Err()
-		}
-		rows, err := o.selectActions(ctx, host, "status = 'in progress'")
-		if err != nil {
-			continue
-		}
-		if !slices.ContainsFunc(rows, func(row actionRow) bool { return row.running() && (row.Command == command) }) {
-			o.eventf(core.EventTypeNormal, "OrchestratorDeletionKilled", "%s: %s killed", host, command)
-			return nil
-		}
-	}
-	if pushErr != nil {
-		return fmt.Errorf("%s: %s", kill, describeQueryError(pushErr))
-	}
-	return fmt.Errorf("%s still runs %d polls after it was killed", command, polls)
-}
-
-// The sidecar splits the command like a shell, so the target command is quoted.
-func killCommand(command string) string {
-	return commandKill + ` "` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(command) + `"`
-}
-
 func namesBackup(command, name string) bool {
 	fields := strings.Fields(command)
 	return (len(fields) > 1) && slices.Contains(fields[1:], name)

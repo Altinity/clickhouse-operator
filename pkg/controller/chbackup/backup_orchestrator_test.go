@@ -126,13 +126,13 @@ func (f *fakeClickHouse) host(name string) (*fakeHost, error) {
 	return host, nil
 }
 
-func (f *fakeClickHouse) Now(_ context.Context, host string) (string, error) {
+func (f *fakeClickHouse) Now(_ context.Context, host string) (time.Time, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if _, err := f.host(host); err != nil {
-		return "", err
+		return time.Time{}, err
 	}
-	return f.now().Format(clickHouseTimeLayout), nil
+	return f.now(), nil
 }
 
 func (f *fakeClickHouse) Push(_ context.Context, name, command string, receiveTimeout time.Duration) error {
@@ -331,42 +331,36 @@ func (f *fakeClickHouse) Ready(_ context.Context, name string) error {
 }
 
 // Query answers the queries of the orchestrator from the fake hosts.
-func (f *fakeClickHouse) Query(ctx context.Context, host, query string) ([]map[string]string, error) {
-	actionRows := func(rows []actionRow, err error) ([]map[string]string, error) {
-		var out []map[string]string
+func (f *fakeClickHouse) Query(ctx context.Context, host, query string) ([]map[string]any, error) {
+	actionRows := func(rows []actionRow, err error) ([]map[string]any, error) {
+		var out []map[string]any
 		for _, row := range rows {
-			out = append(out, map[string]string{"command": row.Command, "start": row.Start.Format(clickHouseTimeLayout),
-				"finish": row.Finish.Format(clickHouseTimeLayout), "status": row.Status,
-				"error": row.Error})
+			out = append(out, map[string]any{"command": row.Command, "start": row.Start, "finish": row.Finish,
+				"status": row.Status, "error": row.Error})
 		}
 		return out, err
 	}
 	switch {
-	case query == "SELECT toString(now('UTC')) AS t":
+	case query == "SELECT now('UTC') AS t":
 		now, err := f.Now(ctx, host)
-		return []map[string]string{{"t": now}}, err
+		return []map[string]any{{"t": now}}, err
 	case strings.Contains(query, "FROM system.tables"):
 		if err := f.Ready(ctx, host); err != nil {
 			return nil, err
 		}
-		return []map[string]string{{"n": "2"}}, nil
+		return []map[string]any{{"n": uint64(2)}}, nil
 	case query == "SELECT count() FROM system.backup_actions":
-		return []map[string]string{{"n": "0"}}, nil
+		return []map[string]any{{"n": uint64(0)}}, nil
 	case strings.HasPrefix(query, "SELECT count() AS n FROM system.backup_actions"):
 		busy, err := f.Busy(ctx, host)
-		return []map[string]string{{"n": map[bool]string{true: "1", false: "0"}[busy]}}, err
+		return []map[string]any{{"n": map[bool]uint64{true: 1, false: 0}[busy]}}, err
 	case strings.Contains(query, "FROM system.backup_list"):
 		rows, err := f.List(ctx, host, sqlValues(query)[0])
-		var out []map[string]string
+		var out []map[string]any
 		for _, row := range rows {
-			created := ""
-			if !row.Created.IsZero() {
-				created = strconv.FormatInt(row.Created.Unix(), 10)
-			}
-			out = append(out, map[string]string{"name": row.Name, "location": row.Location, "required": row.Required, "desc": row.Desc,
-				"data_size": strconv.FormatUint(row.DataSize, 10), "object_disk_size": strconv.FormatUint(row.ObjectDiskSize, 10),
-				"metadata_size": strconv.FormatUint(row.MetadataSize, 10), "rbac_size": strconv.FormatUint(row.RBACSize, 10),
-				"size": strconv.FormatUint(row.Size, 10), "created_unix": created})
+			out = append(out, map[string]any{"name": row.Name, "location": row.Location, "required": row.Required, "desc": row.Desc,
+				"data_size": row.DataSize, "object_disk_size": row.ObjectDiskSize, "metadata_size": row.MetadataSize,
+				"rbac_size": row.RBACSize, "size": row.Size, "created_utc": row.Created})
 		}
 		return out, err
 	case strings.Contains(query, "WHERE command = "):
@@ -390,8 +384,11 @@ func (f *fakeClickHouse) Exec(ctx context.Context, host, query string, _ time.Du
 	return f.Push(ctx, host, sqlValues(query)[0], time.Duration(seconds)*time.Second)
 }
 
-// sqlValues returns the quoted values of a query, unquoted.
+// sqlValues returns the quoted values of a query after its WHERE, unquoted.
 func sqlValues(query string) []string {
+	if where := strings.Index(query, " WHERE "); where >= 0 {
+		query = query[where:]
+	}
 	var values []string
 	for _, match := range regexp.MustCompile(`'((?:[^'\\]|\\.)*)'`).FindAllStringSubmatch(query, -1) {
 		values = append(values, strings.NewReplacer(`\'`, `'`, `\\`, `\`).Replace(match[1]))

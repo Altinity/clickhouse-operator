@@ -81,10 +81,10 @@ func TestOrchestratorPushesWithTheHTTPReceiveTimeout(t *testing.T) {
 // pushed inserts a command into the rows of the host as a sidecar that ran it, and returns its action.
 func pushed(t *testing.T, ch *fakeClickHouse, host, command string) *api.BackupRunAction {
 	t.Helper()
-	timeFrom, err := ch.Now(context.Background(), host)
+	now, err := ch.Now(context.Background(), host)
 	require.NoError(t, err)
 	require.NoError(t, ch.Push(context.Background(), host, command, time.Hour))
-	return &api.BackupRunAction{Step: stepData, Host: host, Command: command, TimeFrom: timeFrom}
+	return &api.BackupRunAction{Step: stepData, Host: host, Command: command, TimeFrom: now.Format(clickHouseTimeLayout)}
 }
 
 // A poll that fails is no poll without a row: errors are retried until the unreachable timeout, however many, and
@@ -202,18 +202,18 @@ func dur(d time.Duration) *meta.Duration {
 // A sidecar is busy when clickhouse-backup tells that another operation runs, and only then: the digits of a backup
 // name or of a date the error echoes are no status code.
 func TestBusyError(t *testing.T) {
-	require.True(t, busyError(errors.New("code: 86, message: Received error from remote server /backup/actions. "+
+	require.True(t, isBusyError(errors.New("code: 86, message: Received error from remote server /backup/actions. "+
 		"HTTP status code: 500 Internal Server Error, body: {\"status\":\"error\",\"error\":\"another operation is currently running\"}")))
-	require.False(t, busyError(errors.New("code: 86, message: HTTP status code: 500, body: create_remote shard1-20260423010000: no such table")))
-	require.False(t, busyError(errors.New("code: 86, message: HTTP status code: 500, body: restore b409: backup b409 not found")))
-	require.False(t, busyError(errors.New("connection refused")))
+	require.False(t, isBusyError(errors.New("code: 86, message: HTTP status code: 500, body: create_remote shard1-20260423010000: no such table")))
+	require.False(t, isBusyError(errors.New("code: 86, message: HTTP status code: 500, body: restore b409: backup b409 not found")))
+	require.False(t, isBusyError(errors.New("connection refused")))
 }
 
 // The insert of a command sets the HTTP timeouts of the URL engine towards the sidecar, so a synchronous delete that
 // takes long is not cut by the default of ClickHouse.
 func TestPushQuerySetsTheHTTPTimeouts(t *testing.T) {
 	require.Equal(t, "INSERT INTO system.backup_actions (command) SELECT 'delete remote b1' SETTINGS async_insert = 0, "+
-		"http_receive_timeout = 14400, http_send_timeout = 14400", pushQuery("delete remote b1", 4*time.Hour))
-	require.Contains(t, pushQuery("create_remote --rbac b'1", 0), "SELECT 'create_remote --rbac b\\'1' SETTINGS async_insert = 0, "+
+		"http_receive_timeout = 14400, http_send_timeout = 14400", getInsertSQL("delete remote b1", 4*time.Hour))
+	require.Contains(t, getInsertSQL("create_remote --rbac b'1", 0), "SELECT 'create_remote --rbac b\\'1' SETTINGS async_insert = 0, "+
 		"http_receive_timeout = 1, http_send_timeout = 1")
 }
