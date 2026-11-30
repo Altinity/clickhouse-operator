@@ -8,7 +8,7 @@ import base64
 import json
 import shlex
 
-from e2e.retry_sleep import retry_sleep
+from e2e.retry_sleep import retry_for, retry_sleep
 
 import e2e.yaml_manifest as yaml_manifest
 import xml.etree.ElementTree as etree
@@ -8728,14 +8728,13 @@ def wait_backup_config_setting(chi, clusters, name, expected, timeout=300):
     which the operator follows within a minute."""
     with Then(f"The configuration files of clusters {clusters} set {name} to {expected!r}"):
         for cluster in clusters:
-            value = None
-            deadline = time.time() + timeout
-            while time.time() < deadline:
-                value = backup_secret_data(backup_config_secret(chi, cluster)).get(name)
-                if value == expected:
-                    break
-                time.sleep(10)
-            assert value == expected, error(f"{backup_config_secret(chi, cluster)}: {name} is {value!r}, expected {expected!r}")
+            secret_name = backup_config_secret(chi, cluster)
+
+            def setting_applied(secret_name=secret_name):
+                value = backup_secret_data(secret_name).get(name)
+                assert value == expected, error(f"{secret_name}: {name} is {value!r}, expected {expected!r}")
+
+            retry_for(timeout, 2, f"{secret_name}: {name} is not {expected!r} yet", setting_applied)
 
 
 def backup_auto_secret_data(chi):
@@ -8912,12 +8911,16 @@ def wait_backup_phase(kind, name, expected, timeout=300):
     """Waits for a backup or restore to end, in the phase expected."""
     with Then(f"{kind} {name} reaches phase {expected}"):
         phase = ""
-        deadline = time.time() + timeout
-        while time.time() < deadline:
+
+        def finished():
+            nonlocal phase
             phase = kubectl.get_field(kind, name, ".status.phase")
-            if phase in backup_terminal_phases:
-                break
-            time.sleep(5)
+            assert phase in backup_terminal_phases, error(f"{kind} {name} phase is {phase}")
+
+        try:
+            retry_for(timeout, 2, f"{kind} {name} has not finished", finished)
+        except AssertionError:
+            pass
         if phase != expected:
             backup_dump(kind, name)
         assert phase == expected, error(f"{kind} {name}: expected phase {expected}, got {phase}")
@@ -8935,52 +8938,11 @@ def backup_delete_resources(resources):
 @Name("test_010087. Operator-managed backup: per-cluster sidecar, Jobs, restore and schedule")
 @Tags("HEAVY")
 def test_010087(self):
-    """Operator-managed backup end to end, on an installation of two backup-enabled clusters, against an S3
-    store started inside the test namespace.
+    """Operator-managed backup of one installation, against an S3 store started in the test namespace.
 
-    spec.backup enables backup for the whole installation and one cluster opts out with
-    clusters[].backup.enabled: "no". The operator must run its clickhouse-backup sidecar in the pods of
-    the inheriting clusters only, keep the sidecar credentials in a Secret of its own, and fail a backup
-    aimed at the cluster that opted out at once, without a Job. The storage Secret asks, as a common
-    recipe for clickhouse-backup does, for a schema restore ON CLUSTER, for parallel operations and for a
-    REST API over TLS on another address: the operator pins all of them in every sidecar whatever the
-    Secret says, and the Jobs reach every sidecar.
-
-    The backup-enabled clusters differ in shape - hot has two shards of one replica holding different row
-    counts, cold one shard of two replicas - and share one storage Secret whose s3.path carries the
-    {cluster} and {shard} macros, so every shard of every cluster writes to a path of its own. A verified
-    backup of the whole installation runs one backup Job and one verify Job per cluster, under one backup
-    name, and reports every cluster.
-
-    The cold cluster is then restored alone, only the tables of one of its databases, while the schedule of
-    the installation goes on backing up the hot cluster: the restore holds the CronJob of the cold cluster
-    and never the one of the hot cluster. The schema is restored on every replica, without ON CLUSTER, so
-    the Distributed tables of the cold cluster keep the clusters they name - all-sharded, and hot by its
-    literal name - where a schema restore ON CLUSTER would rewrite both to the cluster restored. Data is
-    restored on the first replica of the shard only, so a matching count on the second replica proves the
-    restored schema shares one Keeper path. Restoring again without overwrite onto the restored tables must
-    be refused, leave the data alone, and hold no schedule.
-
-    Restoring once more with overwrite replaces the live tables, which hold rows the backup does not. The
-    shard has two replicas and the restore drops a live replicated table, so a drop ON CLUSTER empties the
-    replication of every replica first, then every replica recreates the tables from the backup's
-    definitions and the data goes to the first replica. Every replica then holds the rows of the backup
-    once and none of the replaced ones, which a replica that only recreated its own table would have cloned
-    back from the other, and the Distributed tables name the clusters they read again.
-
-    The hot cluster is then restored with overwrite as well, over rows the backup does not hold. Every
-    shard of it has one replica, which no other replica could clone old parts back to, so every host drops
-    the tables of the backup on its own and no query of the restore runs ON CLUSTER. Every shard then holds
-    the rows of its backup once, the Distributed tables are unchanged, and the restore holds the CronJob of
-    the hot cluster, never the one of the cold cluster.
-
-    The targets of a restore and of a schedule cannot be edited, nor can the backup name prefix of a schedule
-    once set, and a backup that runs the schedule takes no backupName: it is named with the schedule's prefix.
-    The schedule runs one CronJob per cluster, keeps one backup per (cluster, shard) path with its prefix and
-    reports every cluster, as well as the newest backup every cluster completed; the one-off backups carry
-    other names and survive the pruning. Last, a storage path without {cluster} would make shard 0 of both
-    clusters upload to one path: the Job of every cluster refuses such a backup before it changes anything,
-    naming the other cluster.
+    Two clusters inherit backup and a third opts out. The test checks the sidecar and the settings the
+    operator pins, a backup of the installation, restores with and without overwrite, a schedule, and a
+    storage path the clusters would share.
     """
     chi_manifest = "manifests/chi/test-010087-backup.yaml"
     storage_manifest = "manifests/secret/test-010087-backup-storage.yaml"
@@ -9093,9 +9055,7 @@ def test_010087(self):
 
     def wait_rows(kept):
         # Rows land on the first replica of each shard; the second one catches up through replication.
-        for attempt in retries(timeout=180, delay=5):
-            with attempt:
-                check_rows(kept)
+        retry_for(180, 2, "rows have not replicated yet", lambda: check_rows(kept))
 
     def check_backup_rows_once(restored):
         # After a restore with overwrite: the rows of the backup, each once, and none of those it replaced.
@@ -9131,17 +9091,28 @@ def test_010087(self):
         others = [cluster for cluster in backup_clusters if cluster != restored]
         held = False
         phase = ""
-        deadline = time.time() + 600
-        while time.time() < deadline:
+        blocked = None
+
+        def still_running():
+            nonlocal held, phase, blocked
             suspended = {cluster: backup_cronjob_suspended(kubectl.get("cronjob", cronjob)) for cluster, cronjob in cronjobs.items()}
             phase = kubectl.get_field(restore_kind, name, ".status.phase")
             for other in others:
-                assert not suspended[other], error(f"the restore {name} of {restored} suspended CronJob {cronjobs[other]} of {other}")
+                if suspended[other]:
+                    blocked = other
+                    return
             # Read before the phase, so a hold seen with the restore ended was seen while it ran.
             held = held or suspended[restored]
             if phase in backup_terminal_phases:
-                break
-            time.sleep(3)
+                return
+            assert False, error(f"{name} phase is {phase}")
+
+        try:
+            retry_for(600, 2, f"{name} has not finished", still_running)
+        except AssertionError:
+            pass
+        if blocked is not None:
+            assert False, error(f"the restore {name} of {restored} suspended CronJob {cronjobs[blocked]} of {blocked}")
         if phase != "Completed":
             backup_dump(restore_kind, name)
         assert phase == "Completed", error(f"{restore_kind} {name}: expected phase Completed, got {phase}")
@@ -9266,10 +9237,12 @@ def test_010087(self):
         with And("Without ClickHouse credentials, every sidecar reaches ClickHouse with the defaults of clickhouse-backup"):
             for cluster, shard, replica in enabled_hosts:
                 name = pod(cluster, shard, replica)
-                for attempt in retries(timeout=120, delay=5):
-                    with attempt:
-                        code, body = backup_api_get(name, "/backup/tables", api_auth)
-                        assert code == "200", error(f"{name}: /backup/tables answered {code}: {body}")
+
+                def tables_ready(name=name):
+                    code, body = backup_api_get(name, "/backup/tables", api_auth)
+                    assert code == "200", error(f"{name}: /backup/tables answered {code}: {body}")
+
+                retry_for(120, 2, f"{name}: /backup/tables is not ready", tables_ready)
 
         backup_password = f"backup-{os.urandom(8).hex()}"
         with When(f"The ClickHouse username and password are set in {backup_auto_secret(chi)}"):
@@ -9281,24 +9254,28 @@ def test_010087(self):
         with Then("The operator reconciles the CHI: the configuration files take the ClickHouse credentials"):
             for cluster in backup_clusters:
                 name = backup_config_secret(chi, cluster)
-                for attempt in retries(timeout=300, delay=10):
-                    with attempt:
-                        config_file = yaml.safe_load(backup_secret_data(name)["config.yml"])
-                        clickhouse_section = config_file.get("clickhouse") or {}
-                        assert clickhouse_section.get("username") == backup_user, error(
-                            f"{name}: ClickHouse username {clickhouse_section.get('username')}"
-                        )
-                        assert clickhouse_section.get("password") == backup_password, error(
-                            f"{name}: not the ClickHouse password set"
-                        )
+
+                def credentials_written(name=name):
+                    config_file = yaml.safe_load(backup_secret_data(name)["config.yml"])
+                    clickhouse_section = config_file.get("clickhouse") or {}
+                    assert clickhouse_section.get("username") == backup_user, error(
+                        f"{name}: ClickHouse username {clickhouse_section.get('username')}"
+                    )
+                    assert clickhouse_section.get("password") == backup_password, error(
+                        f"{name}: not the ClickHouse password set"
+                    )
+
+                retry_for(300, 2, f"{name}: ClickHouse credentials are not in the configuration file yet", credentials_written)
 
         with And(f"ClickHouse user {backup_user} logs in from its own pod only, not from another pod"):
             name = pod(hot, 0, 0)
             password = shlex.quote(backup_password)
-            for attempt in retries(timeout=300, delay=10):
-                with attempt:
-                    out = clickhouse.query_with_error(chi, "SELECT 1", user=backup_user, pwd=password, pod=name)
-                    assert out == "1", error(f"{backup_user} cannot log in over loopback: {out}")
+
+            def logged_in():
+                out = clickhouse.query_with_error(chi, "SELECT 1", user=backup_user, pwd=password, pod=name)
+                assert out == "1", error(f"{backup_user} cannot log in over loopback: {out}")
+
+            retry_for(300, 2, f"{backup_user} cannot log in yet", logged_in)
             # ClickHouse counts every address of its own pod as local for a user whose networks list a
             # loopback address, so a client in that pod gets in through the host Service as well. The
             # refusal shows from another pod, through the same Service.
@@ -9312,10 +9289,12 @@ def test_010087(self):
         with And("The sidecar API answers with those credentials, and only with them"):
             for cluster, shard, replica in enabled_hosts:
                 name = pod(cluster, shard, replica)
-                for attempt in retries(timeout=120, delay=5):
-                    with attempt:
-                        code, body = backup_api_get(name, "/backup/status", api_auth)
-                        assert code == "200", error(f"{name}: /backup/status answered {code}: {body}")
+
+                def status_ready(name=name):
+                    code, body = backup_api_get(name, "/backup/status", api_auth)
+                    assert code == "200", error(f"{name}: /backup/status answered {code}: {body}")
+
+                retry_for(120, 2, f"{name}: /backup/status is not ready", status_ready)
                 code, body = backup_api_get(name, "/backup/status")
                 assert code == "401", error(f"{name}: unauthenticated /backup/status answered {code}: {body}")
 
@@ -9429,10 +9408,12 @@ def test_010087(self):
                 restarts[name] = kubectl.get("pod", name)["status"]["containerStatuses"]
             for cluster, shard, replica in enabled_hosts:
                 name = pod(cluster, shard, replica)
-                for attempt in retries(timeout=300, delay=10):
-                    with attempt:
-                        code, body = backup_api_get(name, "/backup/status", rotated)
-                        assert code == "200", error(f"{name}: /backup/status with the new password answered {code}: {body}")
+
+                def new_password_accepted(name=name):
+                    code, body = backup_api_get(name, "/backup/status", rotated)
+                    assert code == "200", error(f"{name}: /backup/status with the new password answered {code}: {body}")
+
+                retry_for(300, 2, f"{name}: the sidecar has not taken the new API password yet", new_password_accepted)
                 code, body = backup_api_get(name, "/backup/status", api_auth)
                 assert code == "401", error(f"{name}: /backup/status with the old password answered {code}: {body}")
                 counts = {c["name"]: c.get("restartCount") for c in kubectl.get("pod", name)["status"]["containerStatuses"]}
@@ -9451,51 +9432,62 @@ def test_010087(self):
         with Then("The operator reconciles the CHI: the configuration files take the new ClickHouse credentials"):
             for cluster in backup_clusters:
                 name = backup_config_secret(chi, cluster)
-                for attempt in retries(timeout=300, delay=10):
-                    with attempt:
-                        config_file = yaml.safe_load(backup_secret_data(name)["config.yml"])
-                        assert config_file["clickhouse"]["username"] == rotated_user, error(
-                            f"{name}: ClickHouse username {config_file['clickhouse']['username']}"
-                        )
-                        assert config_file["clickhouse"]["password"] == rotated_password, error(
-                            f"{name}: not the new ClickHouse password"
-                        )
+
+                def rotated_credentials(name=name):
+                    config_file = yaml.safe_load(backup_secret_data(name)["config.yml"])
+                    assert config_file["clickhouse"]["username"] == rotated_user, error(
+                        f"{name}: ClickHouse username {config_file['clickhouse']['username']}"
+                    )
+                    assert config_file["clickhouse"]["password"] == rotated_password, error(
+                        f"{name}: not the new ClickHouse password"
+                    )
+
+                retry_for(300, 2, f"{name}: the new ClickHouse credentials are not in the configuration file yet", rotated_credentials)
 
         with And(f"ClickHouse lets {rotated_user} in with the new password, and {backup_user} no longer"):
             name = pod(hot, 0, 0)
-            for attempt in retries(timeout=300, delay=10):
-                with attempt:
-                    out = clickhouse.query_with_error(
-                        chi, "SELECT 1", user=rotated_user, pwd=shlex.quote(rotated_password), pod=name
-                    )
-                    assert out == "1", error(f"{rotated_user} cannot log in: {out}")
-            for attempt in retries(timeout=300, delay=10):
-                with attempt:
-                    out = clickhouse.query_with_error(
-                        chi, "SELECT 1", user=backup_user, pwd=shlex.quote(backup_password), pod=name
-                    )
-                    assert "AUTHENTICATION_FAILED" in out, error(f"{backup_user} still logs in: {out}")
+
+            def rotated_login():
+                out = clickhouse.query_with_error(
+                    chi, "SELECT 1", user=rotated_user, pwd=shlex.quote(rotated_password), pod=name
+                )
+                assert out == "1", error(f"{rotated_user} cannot log in: {out}")
+
+            retry_for(300, 2, f"{rotated_user} cannot log in yet", rotated_login)
+
+            def old_rejected():
+                out = clickhouse.query_with_error(
+                    chi, "SELECT 1", user=backup_user, pwd=shlex.quote(backup_password), pod=name
+                )
+                assert "AUTHENTICATION_FAILED" in out, error(f"{backup_user} still logs in: {out}")
+
+            retry_for(300, 2, f"{backup_user} is still accepted", old_rejected)
 
         with And("Every sidecar reaches ClickHouse with the new credentials"):
             for cluster, shard, replica in enabled_hosts:
                 name = pod(cluster, shard, replica)
-                for attempt in retries(timeout=300, delay=10):
-                    with attempt:
-                        code, body = backup_api_get(name, "/backup/tables", api_auth)
-                        assert code == "200", error(f"{name}: /backup/tables answered {code}: {body}")
+
+                def tables_with_new_credentials(name=name):
+                    code, body = backup_api_get(name, "/backup/tables", api_auth)
+                    assert code == "200", error(f"{name}: /backup/tables answered {code}: {body}")
+
+                retry_for(300, 2, f"{name}: the sidecar has not taken the new ClickHouse credentials yet", tables_with_new_credentials)
 
         with When(f"A schedule of the whole installation, running every minute and keeping {keep_last} backup, is created"):
             kubectl.apply(util.get_full_path(schedule_manifest))
 
         with Then("The operator runs it in one CronJob per backup-enabled cluster, owned by the schedule"):
             cronjobs = {}
-            for attempt in retries(timeout=120, delay=5):
-                with attempt:
-                    entries = backup_cluster_status(schedule_kind, schedule)
-                    assert sorted(entries) == backup_clusters, error(f"{schedule}: status.clusters {entries}")
-                    cronjobs = {cluster: entry.get("cronJobName") for cluster, entry in entries.items()}
-                    for cluster, name in cronjobs.items():
-                        assert name == f"{schedule}-{cluster}-backup", error(f"{schedule}: cluster {cluster} reports CronJob {name}")
+
+            def cronjobs_reported():
+                nonlocal cronjobs
+                entries = backup_cluster_status(schedule_kind, schedule)
+                assert sorted(entries) == backup_clusters, error(f"{schedule}: status.clusters {entries}")
+                cronjobs = {cluster: entry.get("cronJobName") for cluster, entry in entries.items()}
+                for cluster, name in cronjobs.items():
+                    assert name == f"{schedule}-{cluster}-backup", error(f"{schedule}: cluster {cluster} reports CronJob {name}")
+
+            retry_for(120, 2, "the schedule has not reported a CronJob per cluster yet", cronjobs_reported)
             for cluster, name in cronjobs.items():
                 cronjob_data = kubectl.get("cronjob", name)
                 assert cronjob_data["spec"]["schedule"] == schedule_data["spec"]["schedule"], error(
@@ -9569,16 +9561,17 @@ def test_010087(self):
             check_engines()
 
         with And(f"The schedule went on backing up the {hot} cluster, and resumes the {cold} cluster"):
-            for attempt in retries(timeout=180, delay=10):
-                with attempt:
-                    since_restore = [
-                        job
-                        for job in backup_scheduled_jobs(cronjobs[hot])
-                        if job["metadata"]["creationTimestamp"] >= restore_created
-                    ]
-                    assert any(backup_job_state(job, "succeeded") for job in since_restore), error(
-                        f"no scheduled backup of {hot} succeeded since the restore of {cold}: {backup_job_names(since_restore)}"
-                    )
+            def hot_backed_up():
+                since_restore = [
+                    job
+                    for job in backup_scheduled_jobs(cronjobs[hot])
+                    if job["metadata"]["creationTimestamp"] >= restore_created
+                ]
+                assert any(backup_job_state(job, "succeeded") for job in since_restore), error(
+                    f"no scheduled backup of {hot} succeeded since the restore of {cold}: {backup_job_names(since_restore)}"
+                )
+
+            retry_for(180, 2, f"no scheduled backup of {hot} has succeeded since the restore of {cold}", hot_backed_up)
             kubectl.wait_field("cronjob", cronjobs[cold], ".spec.suspend", "false")
 
         with When("The same restore is applied again, without overwrite, onto the restored tables"):
@@ -9604,22 +9597,24 @@ def test_010087(self):
 
         with And("The refused restore holds no schedule"):
             # It left nothing partly restored; only a failed restore that changed something holds the schedules.
-            for attempt in retries(timeout=120, delay=5):
-                with attempt:
-                    ready = backup_condition(schedule_kind, schedule, "Ready")
-                    assert ready.get("reason") == "Scheduled", error(f"{schedule}: Ready condition {ready}")
+            def schedule_ready():
+                ready = backup_condition(schedule_kind, schedule, "Ready")
+                assert ready.get("reason") == "Scheduled", error(f"{schedule}: Ready condition {ready}")
+
+            retry_for(120, 2, "the schedule is not ready", schedule_ready)
             for name in cronjobs.values():
                 kubectl.wait_field("cronjob", name, ".spec.suspend", "false")
             kubectl.delete_kind(restore_kind, restore_again)
 
         with When(f"{replaced_rows} rows the backup does not hold are added to {local_table} of the {cold} cluster"):
             query(f"INSERT INTO {local_table} SELECT number + {replaced_id_base} FROM numbers({replaced_rows})", cold, 0, 0)
-            for attempt in retries(timeout=120, delay=5):
-                with attempt:
-                    for cluster, shard, replica in cluster_hosts(cold):
-                        out = query(f"SELECT count() FROM {local_table}", cluster, shard, replica)
-                        expected = rows[(cluster, shard)] + replaced_rows
-                        assert out == str(expected), error(f"{cold} replica {replica}: expected {expected} rows, got {out}")
+            def replaced_replicated():
+                for cluster, shard, replica in cluster_hosts(cold):
+                    out = query(f"SELECT count() FROM {local_table}", cluster, shard, replica)
+                    expected = rows[(cluster, shard)] + replaced_rows
+                    assert out == str(expected), error(f"{cold} replica {replica}: expected {expected} rows, got {out}")
+
+            retry_for(120, 2, "the added rows have not replicated yet", replaced_replicated)
 
         with And(f"The {cold} cluster is restored once more, with overwrite, over these live tables"):
             kubectl.apply(util.get_full_path(restore_overwrite_manifest))
@@ -9723,44 +9718,52 @@ def test_010087(self):
 
         with And("At least two scheduled backups succeed on every backup-enabled cluster"):
             succeeded = {}
-            deadline = time.time() + 300
-            while time.time() < deadline:
+            failed_now = None
+
+            def two_succeeded():
+                nonlocal failed_now
                 for cluster, name in cronjobs.items():
                     scheduled = backup_scheduled_jobs(name)
                     failed = backup_job_names([job for job in scheduled if backup_job_state(job, "failed")])
                     if failed:
                         backup_dump(schedule_kind, schedule)
-                    assert not failed, error(f"scheduled backups of {cluster} failed: {failed}")
+                        failed_now = (cluster, failed)
+                        return
                     succeeded[cluster] = backup_job_names([job for job in scheduled if backup_job_state(job, "succeeded")])
-                if all(len(names) >= 2 for names in succeeded.values()):
-                    break
-                time.sleep(10)
-            assert all(len(succeeded.get(cluster, [])) >= 2 for cluster in backup_clusters), error(
-                f"scheduled backups that succeeded within 5 minutes: {succeeded}"
-            )
+                assert all(len(succeeded.get(cluster, [])) >= 2 for cluster in backup_clusters), error(
+                    f"scheduled backups that succeeded within 5 minutes: {succeeded}"
+                )
+
+            retry_for(300, 2, "fewer than two scheduled backups have succeeded on every cluster", two_succeeded)
+            if failed_now is not None:
+                cluster, failed = failed_now
+                assert False, error(f"scheduled backups of {cluster} failed: {failed}")
 
         with And("The schedule is suspended within a minute both clusters already ran, and no run is left in flight"):
             # The CronJobs fire in the same minute, and the runs of one minute make one backup name. Suspended
             # once both made this minute's run, and well before the next minute, they leave one name as the
             # last backup of every cluster; a run still in flight would list its half-uploaded backup next to
             # the kept one.
-            deadline = time.time() + 240
-            while True:
+            def both_ran_this_minute():
                 minute, second = divmod(int(time.time()), 60)
                 slots = {cluster: latest_slot(name) for cluster, name in cronjobs.items()}
-                if (second <= 40) and all(slot == minute for slot in slots.values()):
-                    break
-                assert time.time() < deadline, error(f"the CronJobs never both ran within one minute: {slots}")
-                time.sleep(5)
+                assert (second <= 40) and all(slot == minute for slot in slots.values()), error(
+                    f"the CronJobs never both ran within one minute: {slots}"
+                )
+
+            retry_for(240, 2, "the CronJobs have not both run in this minute", both_ran_this_minute)
             backup_patch(schedule_kind, schedule, {"spec": {"suspend": True}})
             for name in cronjobs.values():
                 kubectl.wait_field("cronjob", name, ".spec.suspend", "true")
             scheduled = []
-            for attempt in retries(timeout=180, delay=10):
-                with attempt:
-                    scheduled = [job for name in cronjobs.values() for job in backup_scheduled_jobs(name)]
-                    running = backup_job_names([job for job in scheduled if not backup_job_finished(job)])
-                    assert running == [], error(f"scheduled backups still running: {running}")
+
+            def runs_finished():
+                nonlocal scheduled
+                scheduled = [job for name in cronjobs.values() for job in backup_scheduled_jobs(name)]
+                running = backup_job_names([job for job in scheduled if not backup_job_finished(job)])
+                assert running == [], error(f"scheduled backups still running: {running}")
+
+            retry_for(180, 2, "scheduled backups are still running", runs_finished)
             failed = backup_job_names([job for job in scheduled if backup_job_state(job, "failed")])
             if failed:
                 backup_dump(schedule_kind, schedule)
@@ -9768,32 +9771,35 @@ def test_010087(self):
 
         with Then("The schedule reports the last successful run of every cluster, and the one backup name of their last minute"):
             last_backup = ""
-            for attempt in retries(timeout=120, delay=5):
-                with attempt:
-                    status = backup_status(schedule_kind, schedule)
-                    entries = {item.get("name"): item for item in status.get("clusters") or []}
-                    names, times = set(), []
-                    for cluster in backup_clusters:
-                        entry = entries.get(cluster) or {}
-                        assert entry.get("cronJobName") == cronjobs[cluster], error(f"{schedule}: cluster {cluster} {entry}")
-                        assert not backup_unset(entry.get("lastSuccessfulTime")), error(f"{schedule}: cluster {cluster} {entry}")
-                        # Each run names its backup after the minute it was due, so the operator knows the name.
-                        assert (entry.get("lastBackupName") or "").startswith(f"{schedule_prefix}-"), error(
-                            f"{schedule}: cluster {cluster} {entry}"
-                        )
-                        names.add(entry["lastBackupName"])
-                        times.append(entry["lastSuccessfulTime"])
-                    assert len(names) == 1, error(f"{schedule}: the clusters report different last backups {entries}")
-                    # The newest backup every cluster completed: the one to recover the installation from.
-                    last_backup = status.get("lastBackupName")
-                    assert last_backup in names, error(f"{schedule}: status.lastBackupName {last_backup}, clusters {names}")
-                    # The last success of the cluster that succeeded least recently.
-                    assert status.get("lastSuccessfulTime") == min(times), error(
-                        f"{schedule}: status.lastSuccessfulTime {status.get('lastSuccessfulTime')}, clusters {times}"
+
+            def last_run_reported():
+                nonlocal last_backup
+                status = backup_status(schedule_kind, schedule)
+                entries = {item.get("name"): item for item in status.get("clusters") or []}
+                names, times = set(), []
+                for cluster in backup_clusters:
+                    entry = entries.get(cluster) or {}
+                    assert entry.get("cronJobName") == cronjobs[cluster], error(f"{schedule}: cluster {cluster} {entry}")
+                    assert not backup_unset(entry.get("lastSuccessfulTime")), error(f"{schedule}: cluster {cluster} {entry}")
+                    # Each run names its backup after the minute it was due, so the operator knows the name.
+                    assert (entry.get("lastBackupName") or "").startswith(f"{schedule_prefix}-"), error(
+                        f"{schedule}: cluster {cluster} {entry}"
                     )
-                    last_run = backup_condition(schedule_kind, schedule, "LastBackupSucceeded")
-                    assert last_run.get("status") == "True", error(f"{schedule}: LastBackupSucceeded condition {last_run}")
-                    assert last_run.get("reason") == "Completed", error(f"{schedule}: LastBackupSucceeded condition {last_run}")
+                    names.add(entry["lastBackupName"])
+                    times.append(entry["lastSuccessfulTime"])
+                assert len(names) == 1, error(f"{schedule}: the clusters report different last backups {entries}")
+                # The newest backup every cluster completed: the one to recover the installation from.
+                last_backup = status.get("lastBackupName")
+                assert last_backup in names, error(f"{schedule}: status.lastBackupName {last_backup}, clusters {names}")
+                # The last success of the cluster that succeeded least recently.
+                assert status.get("lastSuccessfulTime") == min(times), error(
+                    f"{schedule}: status.lastSuccessfulTime {status.get('lastSuccessfulTime')}, clusters {times}"
+                )
+                last_run = backup_condition(schedule_kind, schedule, "LastBackupSucceeded")
+                assert last_run.get("status") == "True", error(f"{schedule}: LastBackupSucceeded condition {last_run}")
+                assert last_run.get("reason") == "Completed", error(f"{schedule}: LastBackupSucceeded condition {last_run}")
+
+            retry_for(120, 2, "the schedule has not reported the last run of every cluster yet", last_run_reported)
 
         with And(f"Every (cluster, shard) path keeps {keep_last} scheduled backup, the last one, and the one-off backups survive"):
             # The last scheduled run pruned after the backup that ran the schedule once was made
@@ -9877,33 +9883,10 @@ def test_010087(self):
 @Name("test_010088. Operator-managed recovery of a new installation from a backup")
 @Tags("HEAVY")
 def test_010088(self):
-    """A new installation names in spec.backup.recovery.backupName the backup of another installation it is
-    to be recovered from, against an S3 store started inside the test namespace.
+    """A new installation recovers one cluster from a backup of another, against an S3 store started in the test namespace.
 
-    The source installation holds a replicated table with different row counts per shard, a SQL user, and a
-    row policy that lets that user see some rows of another table only; it is backed up by a run, now, of a
-    schedule of its own, which the recovery holds while it reads the backup, as it holds every schedule of that
-    installation whatever its retention, and releases once it has completed. The new
-    installation has a cluster of the name and the shards of the source's cluster, which reads the storage
-    paths the source wrote - the default paths hold {namespace} and {installation}, so the recovery names the
-    source, of the same namespace, in recovery.sourceInstallation - and a new cluster that opts out with clusters[].backup.recovery.backupName "".
-    Once its first reconcile completed, the operator restores the recovered cluster alone, in a
-    ClickHouseRestore it owns, access objects included, and records the backup in the recovered-from
-    annotation: the rows of every shard come back, and the SQL user logs in on every host and sees through
-    its row policy what it saw in the source. The clickhouse-backup container of the new installation's
-    pod template sets the restart command of clickhouse-backup's own default configuration, which a
-    sidecar cannot run, and a REST API address and credentials the Jobs do not use: the operator pins
-    the command that loads the restored access objects, and its own address and credentials.
-
-    The backup recovered from carries the default backup name prefix of schedule nightly of the new
-    installation, as a backup made by a schedule of the same name of an installation of the same namespace
-    and name would - one in another Kubernetes cluster, say. Every schedule of the new installation with a
-    default prefix, hourly as well as nightly, shares its prefix and storage paths with its namesake there,
-    whose backups it would overwrite and prune: both are held on every cluster from the start, and stay
-    held, with one warning each, until given a prefix explicitly. Schedule archive has a prefix of its own:
-    it is held on the recovered cluster until that is recovered; on the cluster that opted out it is held
-    only while the recovery restore, which restores access objects shared by every cluster, is validated
-    and has not ended.
+    The recovery brings back the rows and the access objects, and holds schedules whose default backup name
+    prefix would collide with that backup until they are given a prefix of their own.
     """
     source_manifest = "manifests/chi/test-010088-source.yaml"
     recovered_manifest = "manifests/chi/test-010088-recovered.yaml"
@@ -9964,15 +9947,16 @@ def test_010088(self):
         assert out == str(total), error(f"{chi} {distributed_table}: expected {total} rows, got {out}")
 
     def check_reader(chi):
+        def reader_sees_rows(shard):
+            out = clickhouse.query_with_error(
+                chi, f"SELECT count() FROM {secrets_table}", user=reader, pwd=reader_password, pod=pod(chi, main_cluster, shard)
+            )
+            assert out == str(visible_secret_rows), error(
+                f"{chi} shard {shard}: {reader} should see {visible_secret_rows} rows of {secrets_table}, got {out}"
+            )
+
         for shard in range(shards):
-            for attempt in retries(timeout=60, delay=5):
-                with attempt:
-                    out = clickhouse.query_with_error(
-                        chi, f"SELECT count() FROM {secrets_table}", user=reader, pwd=reader_password, pod=pod(chi, main_cluster, shard)
-                    )
-                    assert out == str(visible_secret_rows), error(
-                        f"{chi} shard {shard}: {reader} should see {visible_secret_rows} rows of {secrets_table}, got {out}"
-                    )
+            retry_for(60, 2, f"{chi} shard {shard}: {reader} cannot see the rows yet", lambda shard=shard: reader_sees_rows(shard))
 
     def suspended_clusters(cronjobs):
         return sorted(cluster for cluster, cronjob in cronjobs.items() if backup_cronjob_suspended(cronjob))
@@ -10044,9 +10028,7 @@ def test_010088(self):
                 name = pod(source_chi, main_cluster, shard)
                 clickhouse.query(source_chi, f"INSERT INTO {local_table} SELECT number FROM numbers({count})", pod=name)
                 clickhouse.query(source_chi, f"INSERT INTO {secrets_table} SELECT number FROM numbers({secret_rows})", pod=name)
-            for attempt in retries(timeout=60, delay=5):
-                with attempt:
-                    check_rows(source_chi)
+            retry_for(60, 2, "rows have not replicated yet", lambda: check_rows(source_chi))
 
         with And(f"SQL user {reader} reads that table through a row policy, on every host of the source"):
             for sql in (
@@ -10209,38 +10191,41 @@ def test_010088(self):
 
         with And(f"It recorded the backup in annotation {backup_annotation_recovered_from}"):
             # Once the recovery restore completed.
-            for attempt in retries(timeout=120, delay=5):
-                with attempt:
-                    recovered_from = backup_recovered_from(recovered_chi)
-                    assert recovered_from == source_backup_name, error(
-                        f"{recovered_chi}: {backup_annotation_recovered_from} is {recovered_from}, expected {source_backup_name}"
-                    )
+            def recovered_from_recorded():
+                recovered_from = backup_recovered_from(recovered_chi)
+                assert recovered_from == source_backup_name, error(
+                    f"{recovered_chi}: {backup_annotation_recovered_from} is {recovered_from}, expected {source_backup_name}"
+                )
+
+            retry_for(120, 2, f"{recovered_chi} has not recorded the backup yet", recovered_from_recorded)
 
         with And(f"Every shard of cluster {main_cluster} holds the rows of the source's shard"):
-            for attempt in retries(timeout=120, delay=5):
-                with attempt:
-                    check_rows(recovered_chi)
+            retry_for(120, 2, "rows have not replicated yet", lambda: check_rows(recovered_chi))
 
         with And("The SQL user and its row policy made in the source came back on every host of the cluster, loaded without a restart"):
             check_reader(recovered_chi)
 
         with And(f"Schedule {source_schedule} of the source, whose backup the recovery read, is released"):
-            for attempt in retries(timeout=120, delay=5):
-                with attempt:
-                    cronjobs = backup_schedule_cronjobs(source_schedule)
-                    assert sorted(cronjobs) == [main_cluster], error(f"{source_schedule}: CronJobs of {sorted(cronjobs)}")
-                    assert suspended_clusters(cronjobs) == [], error(f"{source_schedule}: held on {suspended_clusters(cronjobs)}")
-                    ready = backup_condition(schedule_kind, source_schedule, "Ready")
-                    assert ready.get("reason") == "Scheduled", error(f"{source_schedule}: Ready condition {ready}")
+            def source_released():
+                cronjobs = backup_schedule_cronjobs(source_schedule)
+                assert sorted(cronjobs) == [main_cluster], error(f"{source_schedule}: CronJobs of {sorted(cronjobs)}")
+                assert suspended_clusters(cronjobs) == [], error(f"{source_schedule}: held on {suspended_clusters(cronjobs)}")
+                ready = backup_condition(schedule_kind, source_schedule, "Ready")
+                assert ready.get("reason") == "Scheduled", error(f"{source_schedule}: Ready condition {ready}")
+
+            retry_for(120, 2, f"{source_schedule} has not been released yet", source_released)
 
         with And(f"Schedule {archive}, with a backup name prefix of its own, is released"):
-            for attempt in retries(timeout=120, delay=5):
-                with attempt:
-                    cronjobs = backup_schedule_cronjobs(archive)
-                    assert sorted(cronjobs) == recovered_clusters, error(f"{archive}: CronJobs of {sorted(cronjobs)}")
-                    assert suspended_clusters(cronjobs) == [], error(f"{archive}: held on {suspended_clusters(cronjobs)}")
-                    ready = backup_condition(schedule_kind, archive, "Ready")
-                    assert ready.get("reason") == "Scheduled", error(f"{archive}: Ready condition {ready}")
+            def archive_released():
+                nonlocal cronjobs
+                cronjobs = backup_schedule_cronjobs(archive)
+                assert sorted(cronjobs) == recovered_clusters, error(f"{archive}: CronJobs of {sorted(cronjobs)}")
+                assert suspended_clusters(cronjobs) == [], error(f"{archive}: held on {suspended_clusters(cronjobs)}")
+                ready = backup_condition(schedule_kind, archive, "Ready")
+                assert ready.get("reason") == "Scheduled", error(f"{archive}: Ready condition {ready}")
+
+            cronjobs = {}
+            retry_for(120, 2, f"{archive} has not been released yet", archive_released)
             for cluster, cronjob in cronjobs.items():
                 prefix = backup_cronjob_env(cronjob).get("BACKUP_NAME_PREFIX")
                 assert prefix == archive_prefix, error(f"{archive} on {cluster}: backup name prefix {prefix}")
@@ -10252,10 +10237,12 @@ def test_010088(self):
             "only starts like it, stay held on every cluster"
         ):
             for schedule in default_prefixed:
+                def held(schedule=schedule):
+                    nonlocal cronjobs
+                    cronjobs = check_held_for_prefix(schedule)
+
                 cronjobs = {}
-                for attempt in retries(timeout=120, delay=5):
-                    with attempt:
-                        cronjobs = check_held_for_prefix(schedule)
+                retry_for(120, 2, f"{schedule} is not held on every cluster yet", held)
                 for cluster, cronjob in cronjobs.items():
                     prefix = backup_cronjob_env(cronjob).get("BACKUP_NAME_PREFIX")
                     assert prefix == default_prefix(schedule), error(f"{schedule} on {cluster}: backup name prefix {prefix}")
@@ -10264,24 +10251,26 @@ def test_010088(self):
             backup_patch(schedule_kind, nightly, {"spec": {"failedJobsHistoryLimit": 2}})
 
         with Then("It stays held"):
-            for attempt in retries(timeout=120, delay=5):
-                with attempt:
-                    nightly_cronjobs = check_held_for_prefix(nightly)
-                    limits = {cluster: cronjob["spec"].get("failedJobsHistoryLimit") for cluster, cronjob in nightly_cronjobs.items()}
-                    assert set(limits.values()) == {2}, error(f"{nightly}: failedJobsHistoryLimit of the CronJobs {limits}")
+            def nightly_stays_held():
+                nightly_cronjobs = check_held_for_prefix(nightly)
+                limits = {cluster: cronjob["spec"].get("failedJobsHistoryLimit") for cluster, cronjob in nightly_cronjobs.items()}
+                assert set(limits.values()) == {2}, error(f"{nightly}: failedJobsHistoryLimit of the CronJobs {limits}")
+
+            retry_for(120, 2, f"{nightly} is not held yet", nightly_stays_held)
 
         with When(f"Schedule {nightly} is given its prefix explicitly, even the default one"):
             # A schedule without a prefix can be given one, once: the API server refuses any change of it after.
             backup_patch(schedule_kind, nightly, {"spec": {"backupNamePrefix": nightly_default_prefix}})
 
         with Then(f"That informed choice releases it, and it alone: {hourly} stays held"):
-            for attempt in retries(timeout=120, delay=5):
-                with attempt:
-                    nightly_cronjobs = backup_schedule_cronjobs(nightly)
-                    assert sorted(nightly_cronjobs) == recovered_clusters, error(f"{nightly}: CronJobs of {sorted(nightly_cronjobs)}")
-                    assert suspended_clusters(nightly_cronjobs) == [], error(f"{nightly}: held on {suspended_clusters(nightly_cronjobs)}")
-                    ready = backup_condition(schedule_kind, nightly, "Ready")
-                    assert ready.get("reason") == "Scheduled", error(f"{nightly}: Ready condition {ready}")
+            def nightly_released():
+                nightly_cronjobs = backup_schedule_cronjobs(nightly)
+                assert sorted(nightly_cronjobs) == recovered_clusters, error(f"{nightly}: CronJobs of {sorted(nightly_cronjobs)}")
+                assert suspended_clusters(nightly_cronjobs) == [], error(f"{nightly}: held on {suspended_clusters(nightly_cronjobs)}")
+                ready = backup_condition(schedule_kind, nightly, "Ready")
+                assert ready.get("reason") == "Scheduled", error(f"{nightly}: Ready condition {ready}")
+
+            retry_for(120, 2, f"{nightly} has not been released yet", nightly_released)
             check_held_for_prefix(hourly)
 
         with And("Each hold was announced once, by one warning event"):
