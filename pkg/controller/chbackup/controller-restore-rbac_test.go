@@ -108,8 +108,7 @@ func TestRestoreHoldsTheSchedulesOfItsClusters(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			chi := twoClusters(t, api.StatusCompleted)
 			c := newClient(t, nil, tc.restore)
-			controller := NewScheduleController(c, c, newScheme(t), newFakeCR(chi))
-			holds, err := controller.restoreHolds(context.Background(), c, newScheduleCR("s1"), chi, []string{"hot", "cold"})
+			holds, err := restoreHolds(context.Background(), c, chi, []string{"hot", "cold"})
 			require.NoError(t, err)
 			for _, cluster := range []string{"hot", "cold"} {
 				if !slices.Contains(tc.held, cluster) {

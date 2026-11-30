@@ -47,9 +47,8 @@ const (
 // messageValidated is the message of a passed Validated condition.
 const messageValidated = "spec and target are valid"
 
-// operationLockClusterSeparator separates the installation from the cluster in the key of an
-// operation lock: no namespace, installation or cluster name holds it.
-const operationLockClusterSeparator = "/"
+// completedWithoutDataMessage starts the message of a cluster whose backup completed without data, followed by why.
+const completedWithoutDataMessage = "the backup completed, but holds no data: "
 
 const (
 	reasonScheduledBackupSucceeded = "ScheduledBackupSucceeded"
@@ -79,21 +78,6 @@ func staleOwnerMessage(kind, name string) string {
 
 func failedPhase(phase api.OperationPhase) bool {
 	return (phase == api.OperationPhaseFailed) || (phase == api.OperationPhaseAborted)
-}
-
-func failurePhase(reason string) api.OperationPhase {
-	if abortReason(reason) {
-		return api.OperationPhaseAborted
-	}
-	return api.OperationPhaseFailed
-}
-
-func abortReason(reason string) bool {
-	switch reason {
-	case api.BackupReasonFailed, api.BackupReasonFailedUnchanged, api.BackupReasonPartiallyCompleted:
-		return false
-	}
-	return true
 }
 
 // operationInProgressMessage explains the wait for another operation on a cluster of the installation.

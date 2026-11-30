@@ -134,11 +134,11 @@ func TestTopologyFromLayoutCounts(t *testing.T) {
 	topology, err := NewTopology(stored, "")
 	require.NoError(t, err)
 
-	require.Equal(t, []string{"chi-demo-main-0-0", "chi-demo-main-1-0"}, topology.firstPerShard())
+	require.Equal(t, []string{"chi-demo-main-0-0", "chi-demo-main-1-0"}, topology.FirstPerShard())
 	require.Equal(t, []string{"chi-demo-main-0-0", "chi-demo-main-0-1", "chi-demo-main-1-0", "chi-demo-main-1-1"},
-		topology.allReplicas())
-	require.Equal(t, topology.firstPerShard(), topology.hosts(api.ReplicaSelectionFirstPerShard))
-	require.Equal(t, topology.allReplicas(), topology.hosts(api.ReplicaSelectionAllReplicas))
+		topology.AllReplicas())
+	require.Equal(t, topology.FirstPerShard(), topology.Hosts(api.ReplicaSelectionFirstPerShard))
+	require.Equal(t, topology.AllReplicas(), topology.Hosts(api.ReplicaSelectionAllReplicas))
 }
 
 // A backup of one replica per shard runs on backup.preferredReplica of every shard, the first replica of a shard that
@@ -153,14 +153,14 @@ func TestTopologyBacksUpThePreferredReplica(t *testing.T) {
 	_, stored := normalize(t, chi)
 	topology, err := NewTopology(stored, "")
 	require.NoError(t, err)
-	require.Equal(t, []string{"chi-demo-main-0-1", "chi-demo-main-1-0"}, topology.backupHosts(api.ReplicaSelectionFirstPerShard))
-	require.Equal(t, []string{"chi-demo-main-0-0", "chi-demo-main-1-0"}, topology.hosts(api.ReplicaSelectionFirstPerShard))
-	require.Equal(t, topology.allReplicas(), topology.backupHosts(api.ReplicaSelectionAllReplicas))
+	require.Equal(t, []string{"chi-demo-main-0-1", "chi-demo-main-1-0"}, topology.BackupHosts(api.ReplicaSelectionFirstPerShard))
+	require.Equal(t, []string{"chi-demo-main-0-0", "chi-demo-main-1-0"}, topology.Hosts(api.ReplicaSelectionFirstPerShard))
+	require.Equal(t, topology.AllReplicas(), topology.BackupHosts(api.ReplicaSelectionAllReplicas))
 
 	_, stored = normalize(t, newCHI("demo", layoutCluster("main", 2, 2, enabledBackup())))
 	topology, err = NewTopology(stored, "")
 	require.NoError(t, err)
-	require.Equal(t, topology.firstPerShard(), topology.backupHosts(api.ReplicaSelectionFirstPerShard))
+	require.Equal(t, topology.FirstPerShard(), topology.BackupHosts(api.ReplicaSelectionFirstPerShard))
 }
 
 // Explicit shard and replica lists name their hosts after the listed entries and may give each
@@ -187,7 +187,7 @@ func TestTopologyFromExplicitShardsAndReplicas(t *testing.T) {
 	require.Len(t, expected[1], 1)
 	require.Equal(t, expected, topologyShards(topology, "main"))
 	require.Contains(t, expected[0][0], "east", "explicit shard names must reach the host names")
-	require.Equal(t, []string{expected[0][0], expected[1][0]}, topology.firstPerShard())
+	require.Equal(t, []string{expected[0][0], expected[1][0]}, topology.FirstPerShard())
 }
 
 // A cluster may come from a template alone; the installation's own spec then has no cluster to
@@ -210,7 +210,7 @@ func TestTopologyFromTemplateProvidedCluster(t *testing.T) {
 	topology, err := NewTopology(stored, "")
 	require.NoError(t, err)
 	require.Equal(t, createdServices(inMemory, "fromtpl"), topologyShards(topology, "fromtpl"))
-	require.Equal(t, []string{"chi-demo-fromtpl-0-0", "chi-demo-fromtpl-0-1"}, topology.allReplicas())
+	require.Equal(t, []string{"chi-demo-fromtpl-0-0", "chi-demo-fromtpl-0-1"}, topology.AllReplicas())
 }
 
 // Host Service names follow a service template's generateName, and long installation names are
@@ -241,12 +241,12 @@ func TestTopologyFollowsGeneratedAndShortenedNames(t *testing.T) {
 	_, stored := normalize(t, generated)
 	topology, err := NewTopology(stored, "")
 	require.NoError(t, err)
-	require.Equal(t, []string{"svc-demo-0-0", "svc-demo-1-0"}, topology.firstPerShard())
+	require.Equal(t, []string{"svc-demo-0-0", "svc-demo-1-0"}, topology.FirstPerShard())
 
 	_, stored = normalize(t, newCHI(longName, layoutCluster("main", 1, 1, enabledBackup())))
 	topology, err = NewTopology(stored, "")
 	require.NoError(t, err)
-	require.NotContains(t, topology.firstPerShard()[0], longName, "the namer shortens long installation names")
+	require.NotContains(t, topology.FirstPerShard()[0], longName, "the namer shortens long installation names")
 }
 
 func TestTopologyTargetsBackupEnabledClustersOnly(t *testing.T) {
@@ -260,7 +260,7 @@ func TestTopologyTargetsBackupEnabledClustersOnly(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, topology.clusters, 1)
 	require.Equal(t, "backed", topology.clusters[0].name)
-	require.Equal(t, []string{"chi-demo-backed-0-0", "chi-demo-backed-1-0"}, topology.allReplicas())
+	require.Equal(t, []string{"chi-demo-backed-0-0", "chi-demo-backed-1-0"}, topology.AllReplicas())
 
 	topology, err = NewTopology(stored, "backed")
 	require.NoError(t, err)
@@ -290,7 +290,7 @@ func TestTopologyForCluster(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{"cold"}, cold.ClusterNames())
 	require.Equal(t, "cold", cold.cluster())
-	require.Equal(t, []string{"chi-demo-cold-0-0", "chi-demo-cold-0-1"}, cold.allReplicas())
+	require.Equal(t, []string{"chi-demo-cold-0-0", "chi-demo-cold-0-1"}, cold.AllReplicas())
 	require.Equal(t, topology.enabled, cold.enabled, "every backup-enabled cluster stays known, for the path check")
 
 	_, err = topology.ForCluster("plain")
@@ -343,7 +343,7 @@ func TestTopologyKnowsWhatThePathCheckNeeds(t *testing.T) {
 	require.Equal(t, "demo", topology.installation)
 
 	// Every host is checked with the macros the operator gives it, which differ between the replicas of a shard
-	check, err := topology.PathCheck(api.BackupRunOperationBackup, api.ReplicaSelectionAllReplicas,
+	check, err := topology.pathCheck(api.BackupRunOperationBackup, api.ReplicaSelectionAllReplicas,
 		func(core.EnvVar) (string, bool, error) { return "", false, nil })
 	require.NoError(t, err)
 	main := check.Clusters[0]
@@ -351,7 +351,7 @@ func TestTopologyKnowsWhatThePathCheckNeeds(t *testing.T) {
 	for i, host := range main.Hosts {
 		require.Equal(t, i, host.Shard)
 		require.Equal(t, topology.enabled[0].shards[i].hosts[0], host.Name)
-		require.Equal(t, strconv.Itoa(i), host.Macros[MacroAllShardedShard], "the index of the host in the installation")
+		require.Equal(t, strconv.Itoa(i), host.Macros[macroAllShardedShard], "the index of the host in the installation")
 	}
 	require.Equal(t, "chi-demo-main-east-0", main.Hosts[0].Macros[MacroReplica], "the host name of the pod")
 	require.Equal(t, "chi-demo-main-west-0", main.Hosts[1].Macros[MacroReplica])

@@ -26,7 +26,6 @@ import (
 	apiEquality "k8s.io/apimachinery/pkg/api/equality"
 	apiErrors "k8s.io/apimachinery/pkg/api/errors"
 	apiMeta "k8s.io/apimachinery/pkg/api/meta"
-	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	apiMachinery "k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -67,11 +66,7 @@ func (c *BackupController) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	if deleting(cur) {
-		result, err := c.finalize(ctx, cur)
-		if err != nil {
-			return ignoreConflict(err)
-		}
-		return result, nil
+		return c.finalize(ctx, cur)
 	}
 	if err := c.addFinalizer(ctx, cur, backupFinalizer); err != nil {
 		return ignoreConflict(err)
@@ -86,7 +81,7 @@ func (c *BackupController) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		}
 		return ctrl.Result{}, c.reportFinishedBackup(ctx, cur)
 	}
-	reportBackupOutcome(cur, everyCluster)
+	reportBackupOutcome(cur, func(string) bool { return true })
 
 	result, err := c.reconcile(ctx, next, &out)
 	if err != nil {
@@ -100,9 +95,14 @@ func (c *BackupController) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 }
 
 func (c *BackupController) reconcile(ctx context.Context, chb *api.ClickHouseBackup, out *announcements) (ctrl.Result, error) {
-	op := newBackupOperation(chb)
+	op := operation{&chb.Status.OperationStatus, chb.GetGeneration()}
+	// The installation is named when it is first read: a backup that runs a schedule takes it from the schedule
+	// its validation records.
+	targets := &targetResolver{read: func() (*api.ClickHouseInstallation, *pending, error) {
+		return c.readInstallation(ctx, chb.GetNamespace(), chb.TargetInstallation(), true)
+	}}
 	if !op.validated() {
-		result, validated, err := c.validate(ctx, chb, op, out)
+		result, validated, err := c.validate(ctx, chb, op, targets, out)
 		if !validated || (err != nil) {
 			return result, err
 		}
@@ -112,7 +112,6 @@ func (c *BackupController) reconcile(ctx context.Context, chb *api.ClickHouseBac
 	if chb.Status.BackupName == "" {
 		chb.Status.BackupName = model.ResolveBackupName(chb)
 	}
-	targets := c.newTargetResolver(ctx, chb.GetNamespace(), chb.TargetInstallation(), true)
 	var result ctrl.Result
 	for i := range chb.Status.Clusters {
 		cluster := &chb.Status.Clusters[i]
@@ -126,26 +125,30 @@ func (c *BackupController) reconcile(ctx context.Context, chb *api.ClickHouseBac
 		result = shorterResult(result, clusterResult)
 	}
 
-	outcome := op.aggregate()
+	finished, partialFailure := op.concludeRun(backupCompletion)
 	switch {
-	case !outcome.finished:
+	case !finished:
 		return result, nil
-	case !outcome.succeeded():
-		reason, message := failureOf(outcome)
-		op.setCondition(api.BackupConditionReady, meta.ConditionFalse, reason, message)
-		if reason == api.BackupReasonPartiallyCompleted {
-			out.add(c.warning(chb, a.EventActionReconcile, reason, "backup %s %s", chb.Status.BackupName, message))
-		}
-		return ctrl.Result{}, nil
+	case partialFailure != "":
+		out.add(c.warning(chb, a.EventActionReconcile, api.BackupReasonPartiallyCompleted, "backup %s %s", chb.Status.BackupName,
+			partialFailure))
 	}
-	c.succeeded(chb, op, outcome)
-	chb.Status.Phase = api.OperationPhaseCompleted
 	return ctrl.Result{}, nil
 }
 
-func (c *BackupController) validate(ctx context.Context, chb *api.ClickHouseBackup, op *operation, out *announcements) (ctrl.Result, bool, error) {
+func (c *BackupController) validate(
+	ctx context.Context,
+	chb *api.ClickHouseBackup,
+	op operation,
+	targets *targetResolver,
+	out *announcements,
+) (ctrl.Result, bool, error) {
 	now := c.clock.Now()
-	if missed := missedStartingDeadline(chb, now, validatedMessage(chb)); missed != nil {
+	validatedMessage := ""
+	if validated := apiMeta.FindStatusCondition(chb.Status.Conditions, api.BackupConditionValidated); validated != nil {
+		validatedMessage = validated.Message
+	}
+	if missed := missedStartingDeadline(chb, now, validatedMessage); missed != nil {
 		op.refuse(missed.reason, missed.message)
 		out.add(c.refused(chb, missed))
 		return ctrl.Result{}, false, nil
@@ -167,7 +170,7 @@ func (c *BackupController) validate(ctx context.Context, chb *api.ClickHouseBack
 	}
 	var target *backupTarget
 	if wait == nil {
-		target, wait, err = c.resolveTarget(ctx, chb.GetNamespace(), chb.TargetInstallation(), chb.TargetCluster(), true)
+		target, wait, err = targets.forCluster(chb.TargetCluster())
 		if err != nil {
 			return ctrl.Result{}, false, err
 		}
@@ -198,7 +201,7 @@ func (c *BackupController) validate(ctx context.Context, chb *api.ClickHouseBack
 		chb.Status.BackupName = name
 	}
 	op.pin(target.topology.ClusterNames())
-	retainRequestedClusters(chb.GetNamespace(), chb.TargetInstallation(), target.chi)
+	retainRequestedClusters(target.chi)
 	if leftOut := leftOutWithoutStorage(target, chb.TargetCluster()); leftOut != "" {
 		out.add(c.warning(chb, a.EventActionReconcile, api.BackupReasonNoBackupStorage, "backup %s", leftOut))
 	}
@@ -218,14 +221,6 @@ func missedStartingDeadline(chb *api.ClickHouseBackup, now time.Time, waited str
 		message += ": " + waited
 	}
 	return &pending{reason: api.BackupReasonStartingDeadlineExceeded, message: message}
-}
-
-// validatedMessage returns what the Validated condition of a backup tells, empty without one.
-func validatedMessage(chb *api.ClickHouseBackup) string {
-	if validated := apiMeta.FindStatusCondition(chb.Status.Conditions, api.BackupConditionValidated); validated != nil {
-		return validated.Message
-	}
-	return ""
 }
 
 // refused announces a backup refused before it targeted any cluster.
@@ -375,36 +370,25 @@ func (c *BackupController) start(
 		return ctrl.Result{RequeueAfter: untilStartingDeadline(chb, now, wait.requeue)}, nil
 	}
 
-	retainRequestedClusters(chb.GetNamespace(), chb.TargetInstallation(), target.chi)
-	checked, err := c.backupSpec(ctx, chb, cluster.Name, targets)
+	retainRequestedClusters(target.chi)
+	spec, err := c.backupSpec(ctx, chb, cluster.Name, targets)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	if refusal := refusedPaths(checked); refusal != "" {
+	if refusal := refusedPaths(spec); refusal != "" {
 		failOn(cluster, api.BackupReasonStoragePathConflict, refusal)
 		out.add(c.failed(chb, cluster))
 		return ctrl.Result{}, nil
 	}
-	restoreInProgress := false
 	if chb.Spec.ScheduleRef != nil {
-		schedules := &ScheduleController{c.reconciler}
-		holder := &api.ClickHouseBackupSchedule{}
-		holder.Namespace = chb.GetNamespace()
-		holder.Spec.ClickHouseInstallation = chb.TargetInstallation()
-		holds, err := schedules.restoreHolds(ctx, c.Client, holder, target.chi, []string{cluster.Name})
+		holds, err := restoreHolds(ctx, c.Client, target.chi, []string{cluster.Name})
 		if err != nil {
 			return ctrl.Result{}, err
 		}
-		restoreInProgress = holds[cluster.Name] != nil
+		spec.RestoreInProgress = holds[cluster.Name] != nil
 	}
-	var spec *model.RunSpec
 	gate := c.accessRestoreGate(chb.GetNamespace(), chb.TargetInstallation(), cluster.Name)
 	run, wait, err := c.startRun(ctx, chb, chb.TargetInstallation(), key, gate, func() (*model.RunSpec, error) {
-		var err error
-		if spec, err = c.backupSpec(ctx, chb, cluster.Name, targets); err != nil {
-			return nil, err
-		}
-		spec.RestoreInProgress = restoreInProgress
 		return spec, nil
 	})
 	switch {
@@ -415,7 +399,9 @@ func (c *BackupController) start(
 		return ctrl.Result{RequeueAfter: untilStartingDeadline(chb, now, wait.requeue)}, nil
 	}
 	startOn(cluster, run, spec.BackupHosts, spec.ConfigSecret, now)
-	c.run(chb, cluster, out)
+	namespace, chiName, clusterName := chb.GetNamespace(), chb.TargetInstallation(), cluster.Name
+	out.add(c.info(chb, a.EventActionCreate, api.BackupReasonStarted, "backup %s of cluster %s started", chb.Status.BackupName, clusterName))
+	out.add(func() { metrics.BackupStarted(context.Background(), namespace, chiName, clusterName) })
 	return ctrl.Result{RequeueAfter: runningRequeueInterval}, nil
 }
 
@@ -453,7 +439,7 @@ func (c *BackupController) complete(chb *api.ClickHouseBackup, cluster *api.Oper
 	}
 	reason, message := api.BackupReasonCompleted, "the backup completed"
 	if outcome.noData != "" {
-		reason, message = api.BackupReasonCompletedWithoutData, fmt.Sprintf("the backup completed, but holds no data: %s", outcome.noData)
+		reason, message = api.BackupReasonCompletedWithoutData, completedWithoutDataMessage+outcome.noData
 	}
 	if completeOn(cluster, reason, message) {
 		out.add(c.completed(chb, cluster, outcome.noData))
@@ -485,21 +471,21 @@ func (c *BackupController) completed(chb *api.ClickHouseBackup, cluster *api.Ope
 	}
 }
 
-// succeeded records the completion of the backup on every cluster. It holds no data when it holds
-// none on any of them.
-func (c *BackupController) succeeded(chb *api.ClickHouseBackup, op *operation, outcome operationOutcome) {
+// backupCompletion returns the reason and the message of the Ready condition of a backup that completed on every
+// cluster. It holds no data when it holds none on any of them.
+func backupCompletion(completed []*api.OperationClusterStatus) (string, string) {
 	var withoutData, messages []string
-	for _, cluster := range outcome.completed {
+	for _, cluster := range completed {
 		if cluster.Reason == api.BackupReasonCompletedWithoutData {
 			withoutData = append(withoutData, cluster.Name)
 		}
-		messages = append(messages, clusterMessage(len(outcome.completed), cluster.Name, cluster.Message))
+		messages = append(messages, clusterMessage(len(completed), cluster.Name, cluster.Message))
 	}
 	reason := api.BackupReasonCompleted
-	if len(withoutData) == len(outcome.completed) {
+	if len(withoutData) == len(completed) {
 		reason = api.BackupReasonCompletedWithoutData
 	}
-	op.setCondition(api.BackupConditionReady, meta.ConditionTrue, reason, strings.Join(messages, "; "))
+	return reason, strings.Join(messages, "; ")
 }
 
 // shorterResult returns the result that comes back sooner.
@@ -508,12 +494,6 @@ func shorterResult(x, y ctrl.Result) ctrl.Result {
 		return ctrl.Result{Requeue: true}
 	}
 	return ctrl.Result{RequeueAfter: shorterDelay(x.RequeueAfter, y.RequeueAfter)}
-}
-
-func (c *BackupController) run(chb *api.ClickHouseBackup, cluster *api.OperationClusterStatus, out *announcements) {
-	namespace, chiName, clusterName := chb.GetNamespace(), chb.TargetInstallation(), cluster.Name
-	out.add(c.info(chb, a.EventActionCreate, api.BackupReasonStarted, "backup %s of cluster %s started", chb.Status.BackupName, clusterName))
-	out.add(func() { metrics.BackupStarted(context.Background(), namespace, chiName, clusterName) })
 }
 
 func refusedPaths(spec *model.RunSpec) string {

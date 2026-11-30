@@ -30,10 +30,6 @@ import (
 	"github.com/altinity/clickhouse-operator/pkg/util"
 )
 
-type leftCopies struct {
-	remote, local map[string]bool
-}
-
 func (o *orchestrator) backup(ctx context.Context) error {
 	if o.step() == "" {
 		if err := o.planBackup(ctx); err != nil {
@@ -156,7 +152,7 @@ func (o *orchestrator) planBackup(ctx context.Context) error {
 		}
 	}
 	series := map[string]map[string]string{}
-	left := leftCopies{remote: map[string]bool{}, local: map[string]bool{}}
+	leftRemote, leftLocal := map[string]bool{}, map[string]bool{}
 	for _, host := range hosts {
 		backup := o.backupNames[host]
 		rows, err := o.list(ctx, host, "remote")
@@ -171,7 +167,7 @@ func (o *orchestrator) planBackup(ctx context.Context) error {
 			}
 			switch {
 			case (row.Name == backup) && earlier:
-				left.remote[host] = true
+				leftRemote[host] = true
 			case row.Name == backup:
 				return fmt.Errorf("backup %s already exists in the storage of %s", backup, host)
 			case sameTime:
@@ -185,7 +181,7 @@ func (o *orchestrator) planBackup(ctx context.Context) error {
 			}
 		}
 		if earlier {
-			if left.local[host], err = o.listed(ctx, host, "local", backup); err != nil {
+			if leftLocal[host], err = o.listed(ctx, host, "local", backup); err != nil {
 				return fmt.Errorf("preflight failed on %s: %v", host, err)
 			}
 		}
@@ -212,26 +208,25 @@ func (o *orchestrator) planBackup(ctx context.Context) error {
 		}
 	}
 
-	if err := o.replaceLeft(ctx, hosts, left); err != nil {
+	if err := o.replaceLeft(ctx, hosts, leftLocal, leftRemote); err != nil {
 		return err
 	}
 
+	create := []string{commandCreateRemote + flags}
+	if spec.SchemaOnly {
+		create = append(create, "--schema")
+	}
+	if len(spec.Tables) > 0 {
+		create = append(create, "--tables="+strings.Join(spec.Tables, ","))
+	}
+	if len(spec.Partitions) > 0 {
+		create = append(create, "--partitions="+strings.Join(spec.Partitions, ","))
+	}
+	create = append(create, skipEnv(spec.SkipTables, spec.SkipTableEngines)...)
 	var statusHosts []api.BackupRunHost
 	var actions []api.BackupRunAction
 	for _, host := range hosts {
-		command := commandCreateRemote + flags
-		if spec.SchemaOnly {
-			command += " --schema"
-		}
-		if len(spec.Tables) > 0 {
-			command += " --tables=" + strings.Join(spec.Tables, ",")
-		}
-		if len(spec.Partitions) > 0 {
-			command += " --partitions=" + strings.Join(spec.Partitions, ",")
-		}
-		for _, flag := range skipEnv(spec.SkipTables, spec.SkipTableEngines) {
-			command += " " + flag
-		}
+		command := strings.Join(create, " ")
 		if bases[host] != "" {
 			command += " --diff-from-remote=" + bases[host]
 		}
@@ -239,8 +234,11 @@ func (o *orchestrator) planBackup(ctx context.Context) error {
 		statusHosts = append(statusHosts, api.BackupRunHost{Host: host, Backup: o.backupNames[host], Base: bases[host]})
 		actions = append(actions, api.BackupRunAction{Step: stepCreate, Host: host, Command: command})
 	}
-	o.setPlan(func(plan *api.BackupRunPlan) { plan.BackupName, plan.Key, plan.NamingPrefix = name, key, prefix })
 	o.update(func(status *api.BackupRunStatus) {
+		if status.Plan == nil {
+			status.Plan = &api.BackupRunPlan{}
+		}
+		status.Plan.BackupName, status.Plan.Key, status.Plan.NamingPrefix = name, key, prefix
 		status.Hosts = statusHosts
 		status.Actions = append(status.Actions, actions...)
 		status.Step = stepCreate
@@ -262,7 +260,7 @@ func (o *orchestrator) backupEntry(name, slot string) (incremental bool, keep in
 			incremental, keep = true, spec.Entries[winner].Keep
 		}
 	default:
-		winner, _ := model.WinnerEntry(spec.Entries, slot, spec.Naming.Tolerance())
+		winner := model.WinnerEntry(spec.Entries, slot, spec.Naming.Tolerance())
 		if winner < 0 {
 			o.log.Info("backup %s: the scheduled time %s belongs to no schedule entry, the backup is full", name, slot)
 			break
@@ -276,25 +274,23 @@ func (o *orchestrator) backupEntry(name, slot string) (incremental bool, keep in
 
 func (o *orchestrator) leftByEarlierRun(host, name string) bool {
 	return slices.ContainsFunc(o.spec.PreviousActions, func(action api.BackupRunAction) bool {
-		fields := strings.Fields(action.Command)
-		return (action.Step == stepCreate) && (action.Host == host) && (action.TimeFrom != "") && (len(fields) > 1) &&
-			(fields[len(fields)-1] == name)
+		return (action.Step == stepCreate) && (action.TimeFrom != "") && commandNames(action, host, "", name)
 	})
 }
 
 // clickhouse-backup refuses a name it already lists, and cannot resume a backup whose local state was deleted.
-func (o *orchestrator) replaceLeft(ctx context.Context, hosts []string, left leftCopies) error {
+func (o *orchestrator) replaceLeft(ctx context.Context, hosts []string, leftLocal, leftRemote map[string]bool) error {
 	deletedRemote := map[string]bool{}
 	for _, host := range hosts {
 		name := o.backupNames[host]
-		if left.local[host] {
+		if leftLocal[host] {
 			if err := o.deleteBackup(ctx, stepReplaceLocal, host, "local", name); err != nil {
 				return fmt.Errorf("%s: cannot delete the local copy of %s an earlier run of the backup left: %v", host, name, err)
 			}
 			o.eventf(core.EventTypeNormal, "OrchestratorRerunReplaced", "%s: the local copy of %s an earlier run of the backup left deleted", host, name)
 		}
 		shard := o.shardOf(host) + "|" + name
-		if !left.remote[host] || deletedRemote[shard] {
+		if !leftRemote[host] || deletedRemote[shard] {
 			continue
 		}
 		if err := o.deleteBackup(ctx, stepReplaceRemote, host, "remote", name); err != nil {
@@ -336,7 +332,7 @@ func (o *orchestrator) dropFailedBackup(ctx context.Context, hosts []string) {
 			o.log.Info("%s: no local copy of the failed backup %s to delete", host, name)
 			continue
 		}
-		if err := o.cleanup(ctx, stepDropFailed, host, name); err != nil {
+		if err := o.cleanup(ctx, stepDropFailed, host, "local", name); err != nil {
 			o.eventf(core.EventTypeWarning, "OrchestratorFailedBackupLeft", "%s: the local copy of the failed backup %s is left: %v; "+
 				"delete it by hand with %s", host, name, err, deleteByHand(name))
 			continue
@@ -530,7 +526,7 @@ func (o *orchestrator) retention(ctx context.Context) {
 		"and the backups made at once no older than the oldest of those", spec.Prefix)
 	o.bestEffort = true
 	defer func() { o.bestEffort = false }()
-	naming := spec.Naming
+	naming, prefix := spec.Naming, o.plan().NamingPrefix
 	sets, unlisted := o.listAll(ctx, spec.RetentionHosts, func(host, name string) (string, bool) {
 		return naming.SeriesKey(host, name, spec.Prefix)
 	}, func(key string) string {
@@ -552,11 +548,12 @@ func (o *orchestrator) retention(ctx context.Context) {
 		Previous: spec.Previous,
 		Now:      o.clock.Now(),
 	}
-	retention.Writing = o.writing(ctx, sets, retention.Made)
-	plan := retention.Plan(util.MapGetSortedKeys(sets.All), sets)
+	keys := util.MapGetSortedKeys(sets.All)
+	retention.Writing = o.writing(ctx, sets, keys, retention.Made, prefix)
+	plan := retention.Plan(sets)
 	nameOf := func(key string) string {
 		if naming.IsTemplate() {
-			if rendered, err := naming.FirstName(key, o.plan().NamingPrefix); err == nil {
+			if rendered, err := naming.FirstName(key, prefix); err == nil {
 				return rendered
 			}
 		}
@@ -617,7 +614,7 @@ func (o *orchestrator) retention(ctx context.Context) {
 			continue
 		}
 		for _, key := range obsolete {
-			name, err := naming.HostName(host, key, o.plan().NamingPrefix)
+			name, err := naming.HostName(host, key, prefix)
 			if (err != nil) || (findBackup(rows, name) == nil) {
 				continue
 			}
@@ -631,7 +628,7 @@ func (o *orchestrator) retention(ctx context.Context) {
 		}
 	}
 	var kept []string
-	for _, key := range util.MapGetSortedKeys(sets.All) {
+	for _, key := range keys {
 		if !slices.Contains(obsolete, key) || undeleted[key] {
 			kept = append(kept, key)
 		}
@@ -639,10 +636,10 @@ func (o *orchestrator) retention(ctx context.Context) {
 	o.outcome.series = storedBackups(sets, kept, nameOf)
 }
 
-// writing returns all keys if it cannot read the commands of a host.
-func (o *orchestrator) writing(ctx context.Context, sets model.BackupSets, made string) map[string]bool {
+// writing returns all keys if it cannot read the commands of a host. keys are the sorted keys of sets.All.
+func (o *orchestrator) writing(ctx context.Context, sets model.BackupSets, keys []string, made, prefix string) map[string]bool {
 	var incomplete []string
-	for _, key := range util.MapGetSortedKeys(sets.All) {
+	for _, key := range keys {
 		if !sets.Complete[key] && (sets.Sized[key] || sets.Broken[key]) && (key != made) {
 			incomplete = append(incomplete, key)
 		}
@@ -653,11 +650,7 @@ func (o *orchestrator) writing(ctx context.Context, sets model.BackupSets, made 
 	}
 	spec := o.spec
 	for _, host := range spec.RetentionHosts {
-		var rows []actionRow
-		err := o.retry(ctx, host, "read the commands in progress", func() (err error) {
-			rows, err = o.selectActions(ctx, host, "status = 'in progress'")
-			return err
-		})
+		rows, err := o.commandsInProgress(ctx, host)
 		if err != nil {
 			o.log.Warning("%s: retention leaves every incomplete backup, as system.backup_actions cannot tell whether a create_remote "+
 				"or an upload still writes one: %v", host, err)
@@ -667,7 +660,7 @@ func (o *orchestrator) writing(ctx context.Context, sets model.BackupSets, made 
 			return writing
 		}
 		for _, key := range incomplete {
-			name, err := spec.Naming.HostName(host, key, o.plan().NamingPrefix)
+			name, err := spec.Naming.HostName(host, key, prefix)
 			if err != nil {
 				continue
 			}
@@ -682,19 +675,10 @@ func (o *orchestrator) writing(ctx context.Context, sets model.BackupSets, made 
 
 func writes(command, name string) bool {
 	verb, _, _ := strings.Cut(strings.TrimSpace(command), " ")
-	return ((verb == strings.Fields(commandCreateRemote)[0]) || (verb == commandUpload)) && isCommandContainsBackupName(command, name)
+	return ((verb == commandCreate) || (verb == commandUpload)) && isCommandContainsBackupName(command, name)
 }
 
 func (o *orchestrator) listed(ctx context.Context, host, location, name string) (bool, error) {
 	rows, err := o.list(ctx, host, location)
 	return findBackup(rows, name) != nil, err
-}
-
-func baseOf(command string) string {
-	for _, field := range strings.Fields(command) {
-		if base, found := strings.CutPrefix(field, "--diff-from-remote="); found {
-			return base
-		}
-	}
-	return ""
 }

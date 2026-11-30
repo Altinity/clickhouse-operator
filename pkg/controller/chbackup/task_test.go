@@ -168,7 +168,7 @@ func TestTaskIDRerunsAFailedBackupUnderItsNameOnTheFailedClusters(t *testing.T) 
 	got := getBackup(t, c, "b1")
 	require.Equal(t, api.OperationPhaseFailed, got.Status.Phase)
 	ch.mu.Lock()
-	require.Equal(t, []backupRow{{Name: "manual", Location: "remote", Desc: "broken (can't stat metadata.json)"}},
+	require.Equal(t, []backupRow{{Name: "manual", Desc: "broken (can't stat metadata.json)"}},
 		ch.hosts["chi-demo-cold-0-0"].remote, "the failed upload left a broken remote copy")
 	delete(ch.fail, "chi-demo-cold-0-0|create_remote")
 	ch.mu.Unlock()
@@ -286,8 +286,8 @@ func TestTaskIDRerunsAFailedRestoreKeepingItsDownloads(t *testing.T) {
 // another installation refuses: its download resumes. A copy no run downloaded is refused all the same.
 func TestTaskIDRerunRestoreResumesTheDownloadsOfItsEarlierRuns(t *testing.T) {
 	ch := newFakeClickHouse("h0", "h1")
-	ch.hosts["h0"].local = []backupRow{{Name: "b1", Location: "local", Desc: "broken (can't stat metadata.json)"}}
-	ch.hosts["h1"].local = []backupRow{{Name: "b1", Location: "local"}}
+	ch.hosts["h0"].local = []backupRow{{Name: "b1", Desc: "broken (can't stat metadata.json)"}}
+	ch.hosts["h1"].local = []backupRow{{Name: "b1"}}
 	spec := restoreSpec("h0", "h1")
 	spec.PreviousActions = []api.BackupRunAction{{Step: stepDownload, Host: "h0", Command: "download --hardlink-exists-files --env=S3_PATH=other b1",
 		TimeFrom: "2026-11-12 00:00:01", Status: "error"}}
@@ -301,8 +301,8 @@ func TestTaskIDRerunRestoreResumesTheDownloadsOfItsEarlierRuns(t *testing.T) {
 // left refuses it as ever, before anything is deleted.
 func TestOrchestratorRerunReplacesOnlyWhatEarlierRunsLeft(t *testing.T) {
 	ch := newFakeClickHouse("h0", "h1")
-	ch.hosts["h0"].remote = []backupRow{{Name: "b1", Location: "remote", Desc: "broken (can't stat metadata.json)"}}
-	ch.hosts["h0"].local = []backupRow{{Name: "b1", Location: "local"}}
+	ch.hosts["h0"].remote = []backupRow{{Name: "b1", Desc: "broken (can't stat metadata.json)"}}
+	ch.hosts["h0"].local = []backupRow{{Name: "b1"}}
 	spec := backupSpec("b1", "h0", "h1")
 	spec.PreviousActions = []api.BackupRunAction{{Step: stepCreate, Host: "h0", Command: "create_remote --rbac b1", TimeFrom: "2026-11-12 00:00:01"}}
 	outcome, _, events := runOf(t, ch, spec, nil)
@@ -312,7 +312,7 @@ func TestOrchestratorRerunReplacesOnlyWhatEarlierRunsLeft(t *testing.T) {
 	require.Contains(t, reasonsOf(events), "OrchestratorRerunReplaced")
 
 	foreign := newFakeClickHouse("h0", "h1")
-	foreign.hosts["h1"].remote = []backupRow{{Name: "b1", Location: "remote"}}
+	foreign.hosts["h1"].remote = []backupRow{{Name: "b1"}}
 	outcome, _, _ = runOf(t, foreign, spec, nil)
 	require.True(t, outcome.failed)
 	require.Equal(t, "backup b1 already exists in the storage of h1", outcome.message)

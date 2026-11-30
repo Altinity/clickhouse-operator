@@ -34,19 +34,6 @@ import (
 // the env vars of the container it starts.
 const envVarReferencePrefix = "$("
 
-// The flag clickhouse-backup takes its configuration file from, which it prefers to the file
-// config.ClickHouseBackupEnvConfig names, by its name and its alias. Its command line parser takes either with one
-// dash or two, and the file after "=" or as the next argument.
-const (
-	configFlagName      = "config"
-	configFlagAlias     = "c"
-	commandFlagDash     = "-"
-	commandFlagValueSep = "="
-)
-
-// commandWordQuotes are the quotes a shell takes off a word of a command line it runs.
-const commandWordQuotes = `"'`
-
 // The operator reads these settings by env var name from the generated configuration Secret, not from a file.
 type sidecarSettings struct {
 	// sources lists the env vars that set each key, in kubelet order.
@@ -71,7 +58,7 @@ func newSidecarSettings(host *api.Host, containers interfaces.IContainerManager)
 	}
 	configSecret := managers.NewNameManager(managers.NameManagerTypeClickHouse).
 		Name(interfaces.NameBackupConfigSecret, host.GetCR(), host.GetCluster().GetName())
-	for _, key := range PathCheckKeys {
+	for _, key := range pathCheckKeys {
 		sources, unverifiable := sidecarSettingSources(configSecret, sidecar.Env, key)
 		if unverifiable != "" {
 			return settings.cannotVerify(unverifiable)
@@ -88,18 +75,23 @@ func newSidecarSettings(host *api.Host, containers interfaces.IContainerManager)
 // dashes counts as well, wherever a wrapper puts it. A command line that only looks so, as a flag of another
 // command does, counts all the same: the settings of the sidecar are then taken as unknown, never wrongly as
 // known.
+//
+// clickhouse-backup takes its configuration file, which it prefers to the file config.ClickHouseBackupEnvConfig
+// names, from the flag config or its alias c. Its command line parser takes either with one dash or two, and the
+// file after "=" or as the next argument.
 func namesConfigFile(args []string) bool {
 	for _, arg := range args {
-		if strings.Contains(arg, commandFlagDash+commandFlagDash+configFlagName) {
+		if strings.Contains(arg, "--config") {
 			return true
 		}
 		for _, word := range strings.Fields(arg) {
-			word = strings.Trim(word, commandWordQuotes)
-			if !strings.HasPrefix(word, commandFlagDash) {
+			// the quotes a shell takes off a word of a command line it runs
+			word = strings.Trim(word, `"'`)
+			if !strings.HasPrefix(word, "-") {
 				continue
 			}
-			name, _, _ := strings.Cut(strings.TrimLeft(word, commandFlagDash), commandFlagValueSep)
-			if (name == configFlagName) || (name == configFlagAlias) {
+			name, _, _ := strings.Cut(strings.TrimLeft(word, "-"), "=")
+			if (name == "config") || (name == "c") {
 				return true
 			}
 		}

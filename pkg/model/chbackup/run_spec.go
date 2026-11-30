@@ -26,7 +26,6 @@ import (
 // The operator builds it again on resume.
 type RunSpec struct {
 	Operation    api.BackupRunOperation
-	Cluster      string
 	ConfigSecret string
 	Naming       BackupNaming
 	// PathCheck is nil when the run checks no path
@@ -81,30 +80,24 @@ type RunSpec struct {
 
 // CheckPaths sets the check that the run does not use the storage path of another cluster.
 func (spec *RunSpec) CheckPaths(topology *Topology, selection api.ReplicaSelection, resolve SettingResolver) error {
-	check, err := topology.PathCheck(spec.Operation, selection, resolve)
+	check, err := topology.pathCheck(spec.Operation, selection, resolve)
 	if err != nil {
 		return err
 	}
 	if spec.Operation == api.BackupRunOperationRestore {
 		check.ValidateTopology = spec.ValidateTopology
 	} else {
-		check.ConfigOverrides = spec.PathCheckOverrides()
+		if len(spec.ConfigOverrides) > 0 {
+			check.ConfigOverrides = append(check.ConfigOverrides, spec.ConfigOverrides)
+		}
+		for _, entry := range spec.Entries {
+			if len(entry.ConfigOverrides) > 0 {
+				check.ConfigOverrides = append(check.ConfigOverrides, entry.ConfigOverrides)
+			}
+		}
 	}
 	spec.PathCheck = check
 	return nil
-}
-
-func (spec *RunSpec) PathCheckOverrides() [][]string {
-	var overrides [][]string
-	if len(spec.ConfigOverrides) > 0 {
-		overrides = append(overrides, spec.ConfigOverrides)
-	}
-	for _, entry := range spec.Entries {
-		if len(entry.ConfigOverrides) > 0 {
-			overrides = append(overrides, entry.ConfigOverrides)
-		}
-	}
-	return overrides
 }
 
 func BackupRunSpec(chb *api.ClickHouseBackup, topology *Topology) *RunSpec {
@@ -114,7 +107,7 @@ func BackupRunSpec(chb *api.ClickHouseBackup, topology *Topology) *RunSpec {
 	spec.DiffFromRemote = chb.Spec.DiffFromRemote
 	spec.ConfigOverrides = api.ConfigOverrides(chb.Spec.ConfigOverrides)
 	spec.backupHosts(options, topology)
-	spec.Timeouts = RunTimeouts(chb.Spec.Timeouts, chb.Status.Schedule.GetTimeouts())
+	spec.Timeouts = runTimeouts(chb.Spec.Timeouts, chb.Status.Schedule.GetTimeouts())
 	// With scheduleRef, use the schedule increments and retention, but a name outside the schedule series
 	if record := chb.Status.Schedule; (chb.Spec.ScheduleRef != nil) && (record != nil) && (len(record.Schedules) > 0) &&
 		(record.BackupNamePrefix != "") {
@@ -132,7 +125,6 @@ func BackupRunSpec(chb *api.ClickHouseBackup, topology *Topology) *RunSpec {
 func newRunSpec(operation api.BackupRunOperation, topology *Topology, deadline int64) *RunSpec {
 	return &RunSpec{
 		Operation:    operation,
-		Cluster:      topology.Cluster(),
 		ConfigSecret: topology.ConfigSecret(),
 		Naming:       topology.BackupNaming(),
 		Deadline:     time.Duration(deadline) * time.Second,
@@ -156,7 +148,7 @@ func (spec *RunSpec) backupHosts(options *api.BackupOptions, topology *Topology)
 }
 
 // The first value set wins.
-func RunTimeouts(timeouts ...*api.BackupTimeouts) *api.BackupTimeouts {
+func runTimeouts(timeouts ...*api.BackupTimeouts) *api.BackupTimeouts {
 	return (*api.BackupTimeouts)(nil).MergeFrom(append(timeouts, operatorTimeouts())...)
 }
 
@@ -172,7 +164,7 @@ func ScheduledRunSpec(chbs *api.ClickHouseBackupSchedule, topology *Topology, sl
 	spec := newRunSpec(api.BackupRunOperationBackup, topology, options.GetActiveDeadlineSeconds())
 	spec.Prefix = BackupNamePrefix(chbs)
 	spec.Slot = slot
-	spec.Timeouts = RunTimeouts(chbs.Spec.Timeouts)
+	spec.Timeouts = runTimeouts(chbs.Spec.Timeouts)
 	spec.Entries = SlotEntries(chbs.Spec.Schedules, chbs.Spec.Time, chbs.Spec.TimeZone)
 	spec.TimeZone = chbs.Spec.TimeZone
 	spec.KeepBackups = slices.Clone(chbs.Spec.Retention.GetKeepBackups())
@@ -202,13 +194,6 @@ func RestoreRunSpec(chr *api.ClickHouseRestore, topology *Topology) *RunSpec {
 	spec.ResumeDownload = chr.Spec.IsResumeDownload()
 	spec.SourceInstallation = chr.Spec.SourceInstallation
 	spec.SourceNamespace = chr.Spec.SourceNamespace
-	spec.Timeouts = RunTimeouts(chr.Spec.Timeouts)
+	spec.Timeouts = runTimeouts(chr.Spec.Timeouts)
 	return spec
-}
-
-func (spec *RunSpec) Hosts() []string {
-	if spec.Operation == api.BackupRunOperationBackup {
-		return spec.BackupHosts
-	}
-	return spec.SchemaHosts
 }

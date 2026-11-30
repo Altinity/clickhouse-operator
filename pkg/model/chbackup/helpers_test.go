@@ -15,12 +15,9 @@
 package chbackup
 
 import (
-	"testing"
 	"time"
 
-	"github.com/stretchr/testify/require"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
-	apiMachinery "k8s.io/apimachinery/pkg/runtime"
 
 	api "github.com/altinity/clickhouse-operator/pkg/apis/clickhouse.altinity.com/v1"
 )
@@ -38,13 +35,6 @@ func testTopology() *Topology {
 
 func testInstallation() *api.ClickHouseInstallation {
 	return newCHI("demo")
-}
-
-func testScheme(t *testing.T) *apiMachinery.Scheme {
-	t.Helper()
-	scheme := apiMachinery.NewScheme()
-	require.NoError(t, api.AddToScheme(scheme))
-	return scheme
 }
 
 func testBackup(name string) *api.ClickHouseBackup {

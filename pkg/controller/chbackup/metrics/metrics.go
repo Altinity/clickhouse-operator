@@ -43,8 +43,6 @@ type instruments struct {
 	restoresCompleted metric.Int64Counter
 	restoresFailed    metric.Int64Counter
 	backupDuration    metric.Float64Histogram
-	lastSuccess       metric.Int64ObservableGauge
-	lastFailure       metric.Int64ObservableGauge
 }
 
 // latestKey identifies a series of a last-outcome gauge.
@@ -125,13 +123,13 @@ func create(meter metric.Meter) *instruments {
 		metric.WithDescription("duration of backups completed successfully"),
 		metric.WithUnit("s"),
 	)
-	i.lastSuccess, _ = meter.Int64ObservableGauge(
+	_, _ = meter.Int64ObservableGauge(
 		lastSuccessName,
 		metric.WithDescription("unix timestamp of the last backup completed successfully"),
 		metric.WithUnit("s"),
 		metric.WithInt64Callback(observeLatest(lastSuccessName)),
 	)
-	i.lastFailure, _ = meter.Int64ObservableGauge(
+	_, _ = meter.Int64ObservableGauge(
 		lastFailureName,
 		metric.WithDescription("unix timestamp of the last backup failed"),
 		metric.WithUnit("s"),
@@ -175,13 +173,13 @@ func recordLatest(name, namespace, chi, cluster string, at time.Time) {
 // BackupSucceededAt sets the time of the last successful backup of a cluster of an installation,
 // unless a later one is set. The controllers call it with what the status of every backup and
 // schedule they reconcile records, so the gauge is back after an operator restart.
-func BackupSucceededAt(_ context.Context, namespace, chi, cluster string, at time.Time) {
+func BackupSucceededAt(namespace, chi, cluster string, at time.Time) {
 	recordLatest(lastSuccessName, namespace, chi, cluster, at)
 }
 
 // BackupFailedAt sets the time of the last failed backup of a cluster of an installation, unless a
 // later one is set, as BackupSucceededAt does for successful ones.
-func BackupFailedAt(_ context.Context, namespace, chi, cluster string, at time.Time) {
+func BackupFailedAt(namespace, chi, cluster string, at time.Time) {
 	recordLatest(lastFailureName, namespace, chi, cluster, at)
 }
 

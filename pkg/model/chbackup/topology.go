@@ -23,7 +23,6 @@ import (
 	"strings"
 
 	core "k8s.io/api/core/v1"
-	"k8s.io/utils/ptr"
 
 	api "github.com/altinity/clickhouse-operator/pkg/apis/clickhouse.altinity.com/v1"
 	"github.com/altinity/clickhouse-operator/pkg/chop"
@@ -165,8 +164,7 @@ func indexTemplates[T any, PT interface {
 	}
 }
 
-// newTopologyCluster resolves the hosts of a cluster of a normalized installation, whose own settings,
-// the server settings at the installation level, are given.
+// newTopologyCluster resolves the hosts of a cluster of a normalized installation.
 func newTopologyCluster(
 	c *api.Cluster,
 	namer interfaces.INameManager,
@@ -190,7 +188,7 @@ func newTopologyCluster(
 			shard.hosts = append(shard.hosts, service)
 			shard.macros = append(shard.macros, map[string]string{
 				MacroReplica:         namer.Name(interfaces.NamePodHostname, host),
-				MacroAllShardedShard: strconv.Itoa(host.Runtime.Address.CHIScopeIndex),
+				macroAllShardedShard: strconv.Itoa(host.Runtime.Address.CHIScopeIndex),
 			})
 			endpoint := HostEndpoint{
 				Address: namer.Name(interfaces.NameFQDN, host),
@@ -252,14 +250,14 @@ func (t *Topology) restrict(cluster string) (*Topology, error) {
 		return nil, fmt.Errorf("%w: %s", ErrNoBackupStorage, strings.Join(t.withoutStorage, ", "))
 	case len(restricted.clusters) == 0:
 		return nil, ErrBackupDisabled
-	case len(restricted.allReplicas()) == 0:
+	case len(restricted.AllReplicas()) == 0:
 		return nil, ErrNoTargetHosts
 	}
 	return restricted, nil
 }
 
-// allReplicas returns every host of every shard.
-func (t *Topology) allReplicas() []string {
+// AllReplicas returns every host of every shard.
+func (t *Topology) AllReplicas() []string {
 	if t == nil {
 		return nil
 	}
@@ -349,42 +347,24 @@ func (t *Topology) ClusterNamings() map[string]string {
 	return namings
 }
 
-func (t *Topology) Installation() string {
-	if t == nil {
-		return ""
-	}
-	return t.installation
-}
-
-func (t *Topology) Namespace() string {
-	if t == nil {
-		return ""
-	}
-	return t.namespace
-}
-
 // An operation targets one cluster, the first.
 func (t *Topology) cluster() string {
-	if (t == nil) || (len(t.clusters) == 0) {
+	if len(t.clusters) == 0 {
 		return ""
 	}
 	return t.clusters[0].name
 }
 
-func (t *Topology) Naming() string {
-	if (t == nil) || (len(t.clusters) == 0) {
+func (t *Topology) namingTemplate() string {
+	if len(t.clusters) == 0 {
 		return ""
 	}
 	return t.clusters[0].naming
 }
 
-func (t *Topology) FirstPerShard() []string {
-	return t.firstPerShard()
-}
-
-// firstPerShard returns the first host of every shard. Replicas of a shard hold the same
+// FirstPerShard returns the first host of every shard. Replicas of a shard hold the same
 // replicated data, so one host per shard is enough to back it up or restore it.
-func (t *Topology) firstPerShard() []string {
+func (t *Topology) FirstPerShard() []string {
 	if t == nil {
 		return nil
 	}
@@ -397,37 +377,29 @@ func (t *Topology) firstPerShard() []string {
 	return hosts
 }
 
-func (t *Topology) AllReplicas() []string {
-	return t.allReplicas()
-}
-
+// Hosts returns the hosts a backup with the given replica selection targets.
 func (t *Topology) Hosts(selection api.ReplicaSelection) []string {
-	return t.hosts(selection)
-}
-
-// hosts returns the hosts a backup with the given replica selection targets.
-func (t *Topology) hosts(selection api.ReplicaSelection) []string {
 	if selection == api.ReplicaSelectionAllReplicas {
-		return t.allReplicas()
+		return t.AllReplicas()
 	}
-	return t.firstPerShard()
+	return t.FirstPerShard()
 }
 
-func (t *Topology) PathCheck(operation api.BackupRunOperation, selection api.ReplicaSelection, resolve SettingResolver) (*PathCheck, error) {
+func (t *Topology) pathCheck(operation api.BackupRunOperation, selection api.ReplicaSelection, resolve SettingResolver) (*PathCheck, error) {
 	check := &PathCheck{
 		Installation:          t.installation,
 		Namespace:             t.namespace,
 		Operation:             operation,
 		ReplicaSelection:      selection,
-		DefaultPath:           ptr.To(chop.Config().Backup.StoragePath),
-		DefaultObjectDiskPath: ptr.To(chop.Config().Backup.StorageObjectDiskPath),
-		NamingTemplate:        t.Naming(),
+		DefaultPath:           chop.Config().Backup.StoragePath,
+		DefaultObjectDiskPath: chop.Config().Backup.StorageObjectDiskPath,
+		NamingTemplate:        t.namingTemplate(),
 	}
 	for index, cluster := range t.enabled {
 		if cluster.name == t.cluster() {
 			check.Self = index
 		}
-		pathCluster := PathCluster{Name: cluster.name, Unverifiable: cluster.sidecar.unverifiable, Settings: map[string]*string{}}
+		pathCluster := PathCluster{Name: cluster.name, Unverifiable: cluster.sidecar.unverifiable, Settings: map[string]string{}}
 		for i, shard := range cluster.shards {
 			pathCluster.Shards = append(pathCluster.Shards, shard.name)
 			for j, host := range shard.hosts {
@@ -435,14 +407,14 @@ func (t *Topology) PathCheck(operation api.BackupRunOperation, selection api.Rep
 			}
 		}
 		if pathCluster.Unverifiable == "" {
-			for _, key := range PathCheckKeys {
+			for _, key := range pathCheckKeys {
 				for _, source := range cluster.sidecar.sources[key] {
 					value, set, err := resolve(source)
 					if err != nil {
 						return nil, err
 					}
 					if set {
-						pathCluster.Settings[key] = ptr.To(value)
+						pathCluster.Settings[key] = value
 					}
 				}
 			}
@@ -450,10 +422,6 @@ func (t *Topology) PathCheck(operation api.BackupRunOperation, selection api.Rep
 		check.Clusters = append(check.Clusters, pathCluster)
 	}
 	return check, nil
-}
-
-func (t *Topology) Cluster() string {
-	return t.cluster()
 }
 
 // A shard counts as backed up when any of its replicas made the backup.
@@ -485,10 +453,6 @@ func (t *Topology) Endpoint(host string) HostEndpoint {
 }
 
 func (t *Topology) ConfigSecret() string {
-	return t.configSecret()
-}
-
-func (t *Topology) configSecret() string {
 	if (t == nil) || (len(t.clusters) == 0) {
 		return ""
 	}
@@ -496,12 +460,8 @@ func (t *Topology) configSecret() string {
 }
 
 func (t *Topology) BackupHosts(selection api.ReplicaSelection) []string {
-	return t.backupHosts(selection)
-}
-
-func (t *Topology) backupHosts(selection api.ReplicaSelection) []string {
 	if selection == api.ReplicaSelectionAllReplicas {
-		return t.allReplicas()
+		return t.AllReplicas()
 	}
 	return t.preferredPerShard()
 }
@@ -525,9 +485,9 @@ func (t *Topology) preferredPerShard() []string {
 }
 
 func (t *Topology) BackupNaming() BackupNaming {
-	naming := BackupNaming{Template: t.Naming(), Cluster: t.cluster(), Installation: t.installation, Namespace: t.namespace,
+	naming := BackupNaming{Template: t.namingTemplate(), Cluster: t.cluster(), Installation: t.installation, Namespace: t.namespace,
 		ShardOf: map[string]int{}}
-	if (t == nil) || (len(t.clusters) == 0) {
+	if len(t.clusters) == 0 {
 		return naming
 	}
 	// system.clusters numbers the shards of the layout from 1, in layout order

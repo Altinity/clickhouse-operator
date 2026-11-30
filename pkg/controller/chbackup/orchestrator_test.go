@@ -189,7 +189,7 @@ func (f *fakeClickHouse) Push(_ context.Context, name, command string, receiveTi
 	if (host.hang != "") && strings.Contains(command, host.hang) {
 		row.Status = actionInProgress
 		if strings.HasPrefix(command, "create_remote") {
-			host.local = append(host.local, backupRow{Name: backup, Location: "local"})
+			host.local = append(host.local, backupRow{Name: backup})
 		}
 		host.actions = append(host.actions, row)
 		return nil
@@ -204,20 +204,25 @@ func (f *fakeClickHouse) Push(_ context.Context, name, command string, receiveTi
 	if (row.Status != actionSuccess) && f.leave {
 		switch {
 		case strings.HasPrefix(command, "create_remote"):
-			host.local = append(host.local, backupRow{Name: backup, Location: "local"})
-			host.remote = append(host.remote, backupRow{Name: backup, Location: "remote", Desc: "broken (can't stat metadata.json)"})
+			host.local = append(host.local, backupRow{Name: backup})
+			host.remote = append(host.remote, backupRow{Name: backup, Desc: "broken (can't stat metadata.json)"})
 		case strings.HasPrefix(command, "download"):
-			host.local = append(host.local, backupRow{Name: backup, Location: "local", Desc: "broken (can't stat metadata.json)"})
+			host.local = append(host.local, backupRow{Name: backup, Desc: "broken (can't stat metadata.json)"})
 		}
 	}
 	if row.Status == actionSuccess {
 		switch {
 		case strings.HasPrefix(command, "create_remote"):
-			required := baseOf(command)
-			host.remote = append(host.remote, backupRow{Name: backup, Location: "remote", Required: required, DataSize: 100, MetadataSize: 10,
+			required := ""
+			for _, field := range strings.Fields(command) {
+				if base, found := strings.CutPrefix(field, "--diff-from-remote="); found {
+					required = base
+				}
+			}
+			host.remote = append(host.remote, backupRow{Name: backup, Required: required, DataSize: 100, MetadataSize: 10,
 				Size: 110})
 		case strings.HasPrefix(command, "download"):
-			host.local = append(host.local, backupRow{Name: backup, Location: "local", DataSize: 100, MetadataSize: 10})
+			host.local = append(host.local, backupRow{Name: backup, DataSize: 100, MetadataSize: 10})
 		case strings.HasPrefix(command, "delete local"):
 			host.local = slices.DeleteFunc(host.local, func(row backupRow) bool { return row.Name == backup })
 		case strings.HasPrefix(command, "delete remote"):
@@ -358,7 +363,7 @@ func (f *fakeClickHouse) Query(ctx context.Context, host, query string) ([]map[s
 		rows, err := f.List(ctx, host, sqlValues(query)[0])
 		var out []map[string]any
 		for _, row := range rows {
-			out = append(out, map[string]any{"name": row.Name, "location": row.Location, "required": row.Required, "desc": row.Desc,
+			out = append(out, map[string]any{"name": row.Name, "required": row.Required, "desc": row.Desc,
 				"data_size": row.DataSize, "object_disk_size": row.ObjectDiskSize, "metadata_size": row.MetadataSize,
 				"rbac_size": row.RBACSize, "size": row.Size, "created_utc": row.Created})
 		}
@@ -444,7 +449,7 @@ func reasonsOf(events []postedEvent) []string {
 }
 
 func backupSpec(name string, hosts ...string) *model.RunSpec {
-	return &model.RunSpec{Operation: api.BackupRunOperationBackup, Cluster: "main", BackupName: name, BackupHosts: hosts,
+	return &model.RunSpec{Operation: api.BackupRunOperationBackup, BackupName: name, BackupHosts: hosts,
 		Naming: model.BackupNaming{}}
 }
 
@@ -595,7 +600,7 @@ func TestOrchestratorRetentionTakesBackupsBeforeAShardWasAddedComplete(t *testin
 func retentionOn(t *testing.T, ch *fakeClickHouse, made string, pins []api.BackupRetentionPin, hosts ...string) []postedEvent {
 	t.Helper()
 	var events []postedEvent
-	spec := &model.RunSpec{Operation: api.BackupRunOperationBackup, Cluster: "main", Prefix: "d", RetentionHosts: hosts,
+	spec := &model.RunSpec{Operation: api.BackupRunOperationBackup, Prefix: "d", RetentionHosts: hosts,
 		Entries: []model.SlotEntry{{Period: api.BackupPeriodDaily, Hour: 2, Day: -1, Keep: 1}}, KeepBackups: pins}
 	o := &orchestrator{spec: spec, ch: ch, mu: &sync.Mutex{}, status: &api.BackupRunStatus{Plan: &api.BackupRunPlan{Key: made}},
 		event: func(eventType, reason, message string) {
@@ -658,7 +663,7 @@ func TestOrchestratorRetentionOfIncompleteBackups(t *testing.T) {
 			status: &api.BackupRunStatus{}, event: func(string, string, string) {}, clock: clock.RealClock{}, poll: time.Millisecond,
 			bestEffort: true}
 		sets, _ := o.listAll(context.Background(), []string{"h0", "h1"}, func(_, name string) (string, bool) { return name, true }, nil)
-		return util.MapGetSortedKeys(o.writing(context.Background(), sets, "d-20261103020000"))
+		return util.MapGetSortedKeys(o.writing(context.Background(), sets, util.MapGetSortedKeys(sets.All), "d-20261103020000", ""))
 	}
 	ch = setUp()
 	require.Empty(t, written(ch))
@@ -789,7 +794,7 @@ func TestOrchestratorPrunesAfterAScheduledRun(t *testing.T) {
 		ch.hosts[host].remote = append(ch.hosts[host].remote, backupRow{Name: "other-20261101030000", DataSize: 1, MetadataSize: 1})
 	}
 	spec := &model.RunSpec{
-		Operation: api.BackupRunOperationBackup, Cluster: "main", Prefix: "nightly",
+		Operation: api.BackupRunOperationBackup, Prefix: "nightly",
 		Slot:           time.Date(2026, time.November, 12, 3, 0, 0, 0, time.UTC),
 		Entries:        model.SlotEntries([]api.BackupScheduleEntry{{Period: api.BackupPeriodDaily, Keep: 2}}, "03:00", ""),
 		BackupHosts:    []string{"h0", "h1"},
@@ -823,7 +828,7 @@ func TestOrchestratorRunsTheSlotOfASpringForwardGap(t *testing.T) {
 		ch.hosts["h0"].remote = append(ch.hosts["h0"].remote, backupRow{Name: name, DataSize: 1, MetadataSize: 1})
 	}
 	spec := &model.RunSpec{
-		Operation: api.BackupRunOperationBackup, Cluster: "main", Prefix: "nightly", TimeZone: "Europe/Berlin",
+		Operation: api.BackupRunOperationBackup, Prefix: "nightly", TimeZone: "Europe/Berlin",
 		Slot: time.Date(2026, time.March, 29, 1, 30, 0, 0, time.UTC),
 		Entries: model.SlotEntries([]api.BackupScheduleEntry{
 			{Period: api.BackupPeriodDaily, Keep: 2},
@@ -856,7 +861,7 @@ func TestOrchestratorMakesIncrementalBackups(t *testing.T) {
 		{Name: "nightly-20261111030000", Required: "nightly-20261110030000", DataSize: 1, MetadataSize: 1},
 	}
 	spec := &model.RunSpec{
-		Operation: api.BackupRunOperationBackup, Cluster: "main", Prefix: "nightly",
+		Operation: api.BackupRunOperationBackup, Prefix: "nightly",
 		Slot: time.Date(2026, time.November, 12, 3, 0, 0, 0, time.UTC),
 		Entries: model.SlotEntries([]api.BackupScheduleEntry{{Period: api.BackupPeriodDaily, Keep: 3,
 			Incremental: types.NewStringBool(true)}}, "03:00", ""),
@@ -874,7 +879,7 @@ func TestOrchestratorMakesIncrementalBackups(t *testing.T) {
 func TestOrchestratorNamesTheBackupOfEveryShard(t *testing.T) {
 	ch := newFakeClickHouse("h0", "h1")
 	spec := &model.RunSpec{
-		Operation: api.BackupRunOperationBackup, Cluster: "main", Prefix: "nightly",
+		Operation: api.BackupRunOperationBackup, Prefix: "nightly",
 		Slot:        time.Date(2026, time.November, 12, 3, 0, 0, 0, time.UTC),
 		Naming:      model.BackupNaming{Template: api.BackupNamingShardTime, Cluster: "main", Shards: []string{"0", "1"}, ShardOf: map[string]int{"h0": 0, "h1": 1}},
 		Entries:     model.SlotEntries([]api.BackupScheduleEntry{{Period: api.BackupPeriodDaily, Keep: 2}}, "03:00", ""),
@@ -887,7 +892,7 @@ func TestOrchestratorNamesTheBackupOfEveryShard(t *testing.T) {
 }
 
 func restoreSpec(hosts ...string) *model.RunSpec {
-	return &model.RunSpec{Operation: api.BackupRunOperationRestore, Cluster: "main", BackupName: "b1", SchemaHosts: hosts,
+	return &model.RunSpec{Operation: api.BackupRunOperationRestore, BackupName: "b1", SchemaHosts: hosts,
 		DataHosts: hosts[:1], ValidateTopology: true, ReplicatedCopyToDetached: true, ResumeDownload: true}
 }
 
@@ -1029,7 +1034,7 @@ func TestOrchestratorRestoresABackupNamedWithAPrefix(t *testing.T) {
 	ch := newFakeClickHouse("h0", "h1")
 	ch.hosts["h0"].remote = []backupRow{{Name: "nightly-shard1-20261112030000", DataSize: 1, MetadataSize: 1}}
 	ch.hosts["h1"].remote = []backupRow{{Name: "nightly-shard2-20261112030000", DataSize: 1, MetadataSize: 1}}
-	spec := &model.RunSpec{Operation: api.BackupRunOperationRestore, Cluster: "main", BackupName: "nightly-shard1-20261112030000",
+	spec := &model.RunSpec{Operation: api.BackupRunOperationRestore, BackupName: "nightly-shard1-20261112030000",
 		SchemaHosts: []string{"h0", "h1"}, DataHosts: []string{"h0", "h1"},
 		Naming: model.BackupNaming{Template: "{prefix}-shard{shardNum}-{YYYYMMDDHHIISS}", Cluster: "main", Shards: []string{"0", "1"}, ShardOf: map[string]int{"h0": 0, "h1": 1}}}
 	outcome, _, _ := runOf(t, ch, spec, nil)
@@ -1058,7 +1063,7 @@ func TestOrchestratorListsTheSeriesRetentionKeeps(t *testing.T) {
 	}
 	ch.fail["h1|delete remote nightly-20261109030000"] = "access denied"
 	spec := &model.RunSpec{
-		Operation: api.BackupRunOperationBackup, Cluster: "main", Prefix: "nightly",
+		Operation: api.BackupRunOperationBackup, Prefix: "nightly",
 		Slot:           time.Date(2026, time.November, 12, 3, 0, 0, 0, time.UTC),
 		Entries:        model.SlotEntries([]api.BackupScheduleEntry{{Period: api.BackupPeriodDaily, Keep: 2}}, "03:00", ""),
 		BackupHosts:    []string{"h0", "h1"},

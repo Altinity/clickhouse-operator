@@ -28,13 +28,13 @@ import (
 
 // An embedded backup writes its data to a different location than a clickhouse-backup upload.
 const (
-	SettingUseEmbeddedBackupRestore = "CLICKHOUSE_USE_EMBEDDED_BACKUP_RESTORE"
-	SettingEmbeddedBackupDisk       = "CLICKHOUSE_EMBEDDED_BACKUP_DISK"
+	settingUseEmbeddedBackupRestore = "CLICKHOUSE_USE_EMBEDDED_BACKUP_RESTORE"
+	settingEmbeddedBackupDisk       = "CLICKHOUSE_EMBEDDED_BACKUP_DISK"
 )
 
 // None of them is a credential. S3_REGION is left out: bucket names are global, so same-name buckets in two
 // AWS partitions count as one storage, and the check refuses rather than misses a shared path.
-var PathCheckKeys = []string{
+var pathCheckKeys = []string{
 	"REMOTE_STORAGE",
 	"S3_BUCKET", "S3_ENDPOINT", "S3_PATH", "S3_OBJECT_DISK_PATH",
 	"GCS_BUCKET", "GCS_ENDPOINT", "GCS_PATH", "GCS_OBJECT_DISK_PATH",
@@ -42,14 +42,14 @@ var PathCheckKeys = []string{
 	"COS_URL", "COS_PATH", "COS_OBJECT_DISK_PATH",
 	"FTP_ADDRESS", "FTP_PATH", "FTP_OBJECT_DISK_PATH",
 	"SFTP_ADDRESS", "SFTP_PORT", "SFTP_PATH", "SFTP_OBJECT_DISK_PATH",
-	SettingUseEmbeddedBackupRestore, SettingEmbeddedBackupDisk,
+	settingUseEmbeddedBackupRestore, settingEmbeddedBackupDisk,
 }
 
 var storagePrefixes = map[string]string{"s3": "S3", "gcs": "GCS", "azblob": "AZBLOB", "cos": "COS", "ftp": "FTP", "sftp": "SFTP"}
 
 const (
 	MacroReplica         = "replica"
-	MacroAllShardedShard = config.AllShardsOneReplicaClusterName + "-shard"
+	macroAllShardedShard = config.AllShardsOneReplicaClusterName + "-shard"
 )
 
 type PathHost struct {
@@ -64,8 +64,8 @@ type PathCluster struct {
 	// Hosts are in shard order, then replica order.
 	Hosts        []PathHost
 	Unverifiable string
-	// A nil value means unset.
-	Settings map[string]*string
+	// A missing key means unset.
+	Settings map[string]string
 }
 
 type PathCheck struct {
@@ -78,9 +78,9 @@ type PathCheck struct {
 	// ReplicaSelection is empty for a restore.
 	ReplicaSelection api.ReplicaSelection
 	ValidateTopology bool
-	// Nil means the storage root.
-	DefaultPath           *string
-	DefaultObjectDiskPath *string
+	// Empty means the storage root.
+	DefaultPath           string
+	DefaultObjectDiskPath string
 	NamingTemplate        string
 	// One KEY=VALUE list per possible run. A run without overrides is always checked too.
 	ConfigOverrides [][]string
@@ -122,20 +122,11 @@ type pathLocation struct {
 var storageRoots = map[string]string{"s3": "S3_BUCKET", "gcs": "GCS_BUCKET", "azblob": "AZBLOB_CONTAINER", "cos": "COS_URL",
 	"ftp": "FTP_ADDRESS", "sftp": "SFTP_ADDRESS"}
 
-// ExpandMacros keeps {replica}, and returns the first unknown macro or "".
-func ExpandMacros(template, installation, namespace, cluster, shard string) (string, string) {
-	return expandMacros(template, map[string]string{"installation": installation, "namespace": namespace, "cluster": cluster,
-		"shard": shard}, MacroReplica)
-}
-
 // As clickhouse-backup does, expand system.macros in paths and leave other macros as they are.
-func expandMacros(template string, values map[string]string, keep ...string) (string, string) {
+func expandMacros(template string, values map[string]string) (string, string) {
 	unknown := ""
 	expanded := macroRegexp.ReplaceAllStringFunc(template, func(macro string) string {
 		name := macro[1 : len(macro)-1]
-		if slices.Contains(keep, name) {
-			return macro
-		}
 		if value, known := values[name]; known {
 			return value
 		}
@@ -200,22 +191,29 @@ func (c PathCheck) Check() (PathCheckResult, error) {
 			result.Advice = append(result.Advice, fmt.Sprintf("cluster %s is left out of the storage path check: %s", name, what))
 			continue
 		}
-		identity := []string{storage}
-		for _, key := range PathCheckKeys {
+		identities := []string{storage}
+		for _, key := range pathCheckKeys {
 			if strings.HasPrefix(key, prefix+"_") && (key != prefix+"_PATH") && (key != prefix+"_OBJECT_DISK_PATH") {
 				value, set := setting(cluster, key)
 				if !set {
 					value = identityDefault(key)
 				}
-				identity = append(identity, normalizeIdentity(key, value))
+				identities = append(identities, normalizeIdentity(key, value))
 			}
 		}
-		value, set := setting(cluster, prefix+"_PATH")
-		template := CleanPath(trimPath(storage, orDefault(value, set, c.DefaultPath)))
-		value, set = setting(cluster, prefix+"_OBJECT_DISK_PATH")
-		object := trimPath(storage, orDefault(value, set, c.DefaultObjectDiskPath))
+		identity := strings.Join(identities, "\x00")
+		template, set := setting(cluster, prefix+"_PATH")
+		if !set {
+			template = c.DefaultPath
+		}
+		template = cleanPath(trimPath(storage, template))
+		object, set := setting(cluster, prefix+"_OBJECT_DISK_PATH")
+		if !set {
+			object = c.DefaultObjectDiskPath
+		}
+		object = trimPath(storage, object)
 		if object != "" {
-			if object = CleanPath(object); object == "" {
+			if object = cleanPath(object); object == "" {
 				object = "."
 			}
 		}
@@ -239,12 +237,16 @@ func (c PathCheck) Check() (PathCheckResult, error) {
 		if (object != "") || straight {
 			paths = append(paths, struct{ what, value string }{"object disk path", object})
 		}
-		hosts := hostsOf(cluster)
+		// Each host expands the paths with its own macros and those of the installation and of its cluster
+		hosts := slices.Clone(cluster.Hosts)
+		for i := range hosts {
+			hosts[i].Macros = c.hostMacros(cluster, hosts[i])
+		}
 		var checked []struct{ what, value string }
 		for _, p := range paths {
 			unknownMacro := ""
 			for _, host := range hosts {
-				if _, macro := expandMacros(p.value, c.hostMacros(cluster, host)); macro != "" {
+				if _, macro := expandMacros(p.value, host.Macros); macro != "" {
 					unknownMacro = macro
 					break
 				}
@@ -276,8 +278,8 @@ func (c PathCheck) Check() (PathCheckResult, error) {
 			for _, p := range checked {
 				seen := map[string]bool{}
 				for _, host := range writer.hosts {
-					expanded, _ := expandMacros(p.value, c.hostMacros(cluster, host))
-					path := CleanPath(expanded)
+					expanded, _ := expandMacros(p.value, host.Macros)
+					path := cleanPath(expanded)
 					if path == "" {
 						path = "."
 					}
@@ -285,7 +287,7 @@ func (c PathCheck) Check() (PathCheckResult, error) {
 						continue
 					}
 					seen[path] = true
-					location := pathLocation{strings.Join(identity, "\x00"), p.what, path}
+					location := pathLocation{identity, p.what, path}
 					for _, owner := range owners[location] {
 						switch {
 						case (owner.cluster == index) && (owner.index == writer.index):
@@ -297,7 +299,7 @@ func (c PathCheck) Check() (PathCheckResult, error) {
 							shared = true
 							continue
 						}
-						return result, c.sharedLocation(p.what, path, storageRoot(storage, cluster), writer, owner, straight)
+						return result, sharedLocation(p.what, path, storageRoot(storage, cluster), writer, owner, straight)
 					}
 					owners[location] = append(owners[location], writer)
 				}
@@ -317,10 +319,8 @@ func (c PathCheck) Check() (PathCheckResult, error) {
 }
 
 func setting(cluster PathCluster, key string) (string, bool) {
-	if value := cluster.Settings[key]; value != nil {
-		return *value, true
-	}
-	return "", false
+	value, set := cluster.Settings[key]
+	return value, set
 }
 
 func identityDefault(key string) string {
@@ -367,8 +367,8 @@ func normalizeEndpoint(endpoint string) string {
 	return u.String()
 }
 
-// CleanPath works like path.Clean, but a relative path keeps its leading "..".
-func CleanPath(path string) string {
+// cleanPath works like path.Clean, but a relative path keeps its leading "..".
+func cleanPath(path string) string {
 	rooted := ""
 	if strings.HasPrefix(path, "/") {
 		rooted = "/"
@@ -402,16 +402,6 @@ func trimPath(storage, value string) string {
 	return value
 }
 
-func orDefault(value string, set bool, def *string) string {
-	if set {
-		return value
-	}
-	if def != nil {
-		return *def
-	}
-	return ""
-}
-
 func (c PathCheck) embeddedModes(cluster PathCluster, self bool) []embeddedMode {
 	variants := [][]string{nil}
 	if self {
@@ -419,14 +409,14 @@ func (c PathCheck) embeddedModes(cluster PathCluster, self bool) []embeddedMode 
 	}
 	var modes []embeddedMode
 	for _, overrides := range variants {
-		use, _ := setting(cluster, SettingUseEmbeddedBackupRestore)
-		disk, _ := setting(cluster, SettingEmbeddedBackupDisk)
+		use, _ := setting(cluster, settingUseEmbeddedBackupRestore)
+		disk, _ := setting(cluster, settingEmbeddedBackupDisk)
 		for _, override := range api.ConfigOverrides(overrides) {
 			key, value, _ := strings.Cut(override, "=")
 			switch key {
-			case SettingUseEmbeddedBackupRestore:
+			case settingUseEmbeddedBackupRestore:
 				use = value
-			case SettingEmbeddedBackupDisk:
+			case settingEmbeddedBackupDisk:
 				disk = value
 			}
 		}
@@ -446,23 +436,9 @@ func (c PathCheck) embeddedModes(cluster PathCluster, self bool) []embeddedMode 
 	return modes
 }
 
-// With no hosts listed, it returns one host per shard.
-func hostsOf(cluster PathCluster) []PathHost {
-	if len(cluster.Hosts) > 0 {
-		return cluster.Hosts
-	}
-	var hosts []PathHost
-	for i, shard := range cluster.Shards {
-		hosts = append(hosts, PathHost{Name: shard, Shard: i})
-	}
-	return hosts
-}
-
 func (c PathCheck) hostMacros(cluster PathCluster, host PathHost) map[string]string {
-	macros := map[string]string{"installation": c.Installation, "namespace": c.Namespace, "cluster": cluster.Name}
-	if (host.Shard >= 0) && (host.Shard < len(cluster.Shards)) {
-		macros["shard"] = cluster.Shards[host.Shard]
-	}
+	macros := map[string]string{"installation": c.Installation, "namespace": c.Namespace, "cluster": cluster.Name,
+		"shard": cluster.Shards[host.Shard]}
 	for name, value := range host.Macros {
 		macros[name] = value
 	}
@@ -471,15 +447,9 @@ func (c PathCheck) hostMacros(cluster PathCluster, host PathHost) map[string]str
 
 func (c PathCheck) writersOf(index int, everyReplica bool, hosts []PathHost) []pathWriter {
 	cluster := c.Clusters[index]
-	shardName := func(host PathHost) string {
-		if (host.Shard >= 0) && (host.Shard < len(cluster.Shards)) {
-			return cluster.Shards[host.Shard]
-		}
-		return ""
-	}
 	nameOf := func(host PathHost) string {
 		if (index == c.Self) && (c.NamingTemplate != "") {
-			return shardName(host)
+			return cluster.Shards[host.Shard]
 		}
 		return ""
 	}
@@ -490,9 +460,10 @@ func (c PathCheck) writersOf(index int, everyReplica bool, hosts []PathHost) []p
 			if value := host.Macros[MacroReplica]; value != "" {
 				replica = value
 			}
+			shard := cluster.Shards[host.Shard]
 			writers = append(writers, pathWriter{cluster: index, index: i, name: nameOf(host), hosts: []PathHost{host},
-				what:    fmt.Sprintf("replica %s of shard %s of cluster %s", replica, shardName(host), cluster.Name),
-				replica: replica, shard: shardName(host), clusterName: cluster.Name})
+				what:    fmt.Sprintf("replica %s of shard %s of cluster %s", replica, shard, cluster.Name),
+				replica: replica, shard: shard, clusterName: cluster.Name})
 		}
 		return writers
 	}
@@ -502,9 +473,10 @@ func (c PathCheck) writersOf(index int, everyReplica bool, hosts []PathHost) []p
 		if !found {
 			at = len(writers)
 			byShard[host.Shard] = at
+			shard := cluster.Shards[host.Shard]
 			writers = append(writers, pathWriter{cluster: index, index: at, name: nameOf(host),
-				what:  fmt.Sprintf("shard %s of cluster %s", shardName(host), cluster.Name),
-				shard: shardName(host), clusterName: cluster.Name})
+				what:  fmt.Sprintf("shard %s of cluster %s", shard, cluster.Name),
+				shard: shard, clusterName: cluster.Name})
 		}
 		writers[at].hosts = append(writers[at].hosts, host)
 	}
@@ -535,22 +507,19 @@ func embeddedDiskAdvice(cluster string, modes []embeddedMode, writers []pathWrit
 	return advice
 }
 
-func (c PathCheck) sharedLocation(what, path, root string, writer, owner pathWriter, straight bool) error {
+func sharedLocation(what, path, root string, writer, owner pathWriter, straight bool) error {
 	writers := fmt.Sprintf("%s and %s", owner.what, writer.what)
-	writes := "write their backups"
+	writes := "write a backup of one name"
 	hint := fmt.Sprintf("give every shard of every cluster %s of its own, e.g. with {cluster} and {shard}", article(what))
 	switch {
 	case (owner.clusterName != writer.clusterName):
+		writes = "write their backups"
 	case (owner.replica != "") && (writer.replica != "") && (owner.shard == writer.shard):
 		writers = fmt.Sprintf("replicas %s and %s of shard %s of cluster %s", owner.replica, writer.replica, writer.shard,
 			writer.clusterName)
-		writes = "write a backup of one name"
 		hint = fmt.Sprintf("give every replica %s of its own, e.g. with {replica}", article(what))
 	case (owner.replica == "") && (writer.replica == ""):
 		writers = fmt.Sprintf("shards %s and %s of cluster %s", owner.shard, writer.shard, writer.clusterName)
-		writes = "write a backup of one name"
-	default:
-		writes = "write a backup of one name"
 	}
 	if (what == "object disk path") && straight {
 		hint += ", the more so as embedded backups without a backup disk are written there whole"

@@ -129,30 +129,17 @@ func (p *pending) refusesOneOff() bool {
 	return false
 }
 
-// resolveTarget reads the installation and resolves the hosts an operation on cluster targets, ""
-// standing for every backup-enabled cluster. The hosts come from the normalized state of the last
-// completed reconcile, never from the raw spec: templates, explicit layouts and generated names are
-// all applied there. requireReady is as for readInstallation.
-func (r *reconciler) resolveTarget(
-	ctx context.Context,
-	namespace string,
-	chiName string,
-	cluster string,
-	requireReady bool,
-) (*backupTarget, *pending, error) {
-	chi, wait, err := r.readInstallation(ctx, namespace, chiName, requireReady)
-	if (err != nil) || (wait != nil) {
-		return nil, wait, err
-	}
-	return newTarget(chi, cluster)
-}
-
 // newTarget resolves the hosts an operation on cluster of an installation read by readInstallation
-// targets, "" standing for every backup-enabled cluster.
+// targets, "" standing for every backup-enabled cluster. The hosts come from the normalized state of the
+// last completed reconcile, never from the raw spec: templates, explicit layouts and generated names are
+// all applied there.
 func newTarget(chi *api.ClickHouseInstallation, cluster string) (*backupTarget, *pending, error) {
 	topology, err := model.NewTopology(chi.GetAncestorT(), cluster)
 	if err != nil {
-		return nil, topologyPending(chi.GetName(), err), ignoreTopologyError(err)
+		if wait := topologyPending(chi.GetName(), err); wait != nil {
+			return nil, wait, nil
+		}
+		return nil, nil, err
 	}
 	return &backupTarget{chi: chi, topology: topology}, nil, nil
 }
@@ -182,15 +169,6 @@ func topologyPending(chiName string, err error) *pending {
 		message: message,
 		requeue: targetRequeueInterval,
 	}
-}
-
-// ignoreTopologyError returns the error of a topology that tells nothing about the target, nil for
-// one that topologyPending explains.
-func ignoreTopologyError(err error) error {
-	if topologyPending("", err) != nil {
-		return nil
-	}
-	return err
 }
 
 // leftOutWithoutStorage tells which clusters an operation of every cluster of the installation leaves out

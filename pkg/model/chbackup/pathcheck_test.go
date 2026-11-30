@@ -21,7 +21,6 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
-	"k8s.io/utils/ptr"
 
 	api "github.com/altinity/clickhouse-operator/pkg/apis/clickhouse.altinity.com/v1"
 	"github.com/altinity/clickhouse-operator/pkg/chop"
@@ -30,7 +29,7 @@ import (
 // testPathNamespace is the namespace of the installation of the tests of the storage path check
 const testPathNamespace = "demo-ns"
 
-// Keys of the cases of the storage path check besides PathCheckKeys
+// Keys of the cases of the storage path check besides pathCheckKeys
 const (
 	pathEnvUnverifiable     = "UNVERIFIABLE"
 	envDefaultPath          = "DEFAULT_PATH"
@@ -41,7 +40,7 @@ const (
 	operationRestore   = api.BackupRunOperationRestore
 )
 
-// pathCluster is a cluster of a case of the storage path check: settings are of PathCheckKeys, or UNVERIFIABLE; every
+// pathCluster is a cluster of a case of the storage path check: settings are of pathCheckKeys, or UNVERIFIABLE; every
 // shard has replicas hosts, 2 when unset
 type pathCluster struct {
 	name     string
@@ -65,8 +64,8 @@ func pathCheckOf(operation api.BackupRunOperation, env map[string]string, cluste
 		Installation:          "demo",
 		Namespace:             testPathNamespace,
 		Operation:             operation,
-		DefaultPath:           ptr.To(chop.Config().Backup.StoragePath),
-		DefaultObjectDiskPath: ptr.To(chop.Config().Backup.StorageObjectDiskPath),
+		DefaultPath:           chop.Config().Backup.StoragePath,
+		DefaultObjectDiskPath: chop.Config().Backup.StorageObjectDiskPath,
 	}
 	if operation == api.BackupRunOperationBackup {
 		check.ReplicaSelection = api.ReplicaSelectionFirstPerShard
@@ -77,7 +76,7 @@ func pathCheckOf(operation api.BackupRunOperation, env map[string]string, cluste
 		check.ReplicaSelection = api.ReplicaSelection(selection)
 	}
 	if def, set := env[envDefaultPath]; set {
-		check.DefaultPath = ptr.To(def)
+		check.DefaultPath = def
 	}
 	check.NamingTemplate = env[envNamingTemplate]
 	if overrides, set := env[envConfigOverrides]; set {
@@ -86,7 +85,7 @@ func pathCheckOf(operation api.BackupRunOperation, env map[string]string, cluste
 		}
 	}
 	for _, c := range clusters {
-		cluster := PathCluster{Name: c.name, Shards: strings.Fields(c.shards), Settings: map[string]*string{}}
+		cluster := PathCluster{Name: c.name, Shards: strings.Fields(c.shards), Settings: map[string]string{}}
 		replicas := c.replicas
 		if replicas == 0 {
 			replicas = 2
@@ -96,7 +95,7 @@ func pathCheckOf(operation api.BackupRunOperation, env map[string]string, cluste
 				// The host name of the pod of a host, chi-<installation>-<cluster>-<shard>-<replica>-0
 				name := fmt.Sprintf("chi-demo-%s-%s-%d", c.name, shard, r)
 				cluster.Hosts = append(cluster.Hosts, PathHost{Name: name, Shard: i, Macros: map[string]string{
-					MacroReplica: name + "-0", MacroAllShardedShard: strconv.Itoa(len(check.Clusters)*100 + i*replicas + r)}})
+					MacroReplica: name + "-0", macroAllShardedShard: strconv.Itoa(len(check.Clusters)*100 + i*replicas + r)}})
 			}
 		}
 		for key, value := range c.settings {
@@ -104,7 +103,7 @@ func pathCheckOf(operation api.BackupRunOperation, env map[string]string, cluste
 				cluster.Unverifiable = value
 				continue
 			}
-			cluster.Settings[key] = ptr.To(value)
+			cluster.Settings[key] = value
 		}
 		check.Clusters = append(check.Clusters, cluster)
 	}
@@ -322,7 +321,7 @@ func TestStoragePathCheck(t *testing.T) {
 		// storage when that is empty, as CAS disks are backed up
 		"an embedded backup of every replica at the root of the storage": {
 			clusters: []pathCluster{{name: "a", shards: "0", settings: s3("S3_PATH", "backup/{replica}", "S3_OBJECT_DISK_PATH", "",
-				SettingUseEmbeddedBackupRestore, "true")}},
+				settingUseEmbeddedBackupRestore, "true")}},
 			env: map[string]string{envPathReplicaSelection: string(api.ReplicaSelectionAllReplicas)},
 			refused: "object disk path 's3://backups/' is not unique: replicas chi-demo-a-0-0-0 and chi-demo-a-0-1-0 of shard 0 of " +
 				"cluster a both write a backup of one name there; give every replica an object disk path of its own, e.g. with " +
@@ -331,24 +330,24 @@ func TestStoragePathCheck(t *testing.T) {
 		"an embedded backup of every replica by a config override": {
 			clusters: []pathCluster{{name: "a", shards: "0", settings: s3("S3_PATH", "backup/{replica}", "S3_OBJECT_DISK_PATH", "")}},
 			env: map[string]string{envPathReplicaSelection: string(api.ReplicaSelectionAllReplicas),
-				envConfigOverrides: "S3_STORAGE_CLASS=GLACIER|--env=" + SettingUseEmbeddedBackupRestore + "=1"},
+				envConfigOverrides: "S3_STORAGE_CLASS=GLACIER|--env=" + settingUseEmbeddedBackupRestore + "=1"},
 			refused: "object disk path 's3://backups/' is not unique: replicas chi-demo-a-0-0-0 and chi-demo-a-0-1-0 of shard 0 of cluster a both write a backup of one name there",
 		},
 		"an embedded backup of every replica at paths of their own": {
 			clusters: []pathCluster{{name: "a", shards: "0", settings: s3("S3_PATH", "backup/{replica}", "S3_OBJECT_DISK_PATH", "od/{replica}",
-				SettingUseEmbeddedBackupRestore, "true")}},
+				settingUseEmbeddedBackupRestore, "true")}},
 			env: map[string]string{envPathReplicaSelection: string(api.ReplicaSelectionAllReplicas)},
 			log: "storage path check: every replica of cluster a has a path of its own",
 		},
 		"an embedded backup of every replica on a backup disk": {
 			clusters: []pathCluster{{name: "a", shards: "0", settings: s3("S3_PATH", "backup/{replica}", "S3_OBJECT_DISK_PATH", "od/{replica}",
-				SettingUseEmbeddedBackupRestore, "true", SettingEmbeddedBackupDisk, "backups")}},
+				settingUseEmbeddedBackupRestore, "true", settingEmbeddedBackupDisk, "backups")}},
 			env: map[string]string{envPathReplicaSelection: string(api.ReplicaSelectionAllReplicas)},
 			warned: "embedded backups of cluster a are made first on the backup disk backups, as BACKUP ... TO Disk('backups', " +
 				"'<backup name>'), where the storage path check cannot see: 2 hosts make a backup of one name there at once",
 		},
 		"an embedded backup of the first replica of each shard named apart on a backup disk": {
-			clusters: []pathCluster{{name: "a", shards: "0 1", settings: s3(SettingUseEmbeddedBackupRestore, "true", SettingEmbeddedBackupDisk, "backups")}},
+			clusters: []pathCluster{{name: "a", shards: "0 1", settings: s3(settingUseEmbeddedBackupRestore, "true", settingEmbeddedBackupDisk, "backups")}},
 			env:      map[string]string{envNamingTemplate: api.BackupNamingShardTime},
 		},
 		"two other clusters that share a path": {

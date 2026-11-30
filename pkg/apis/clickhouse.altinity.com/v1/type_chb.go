@@ -62,6 +62,25 @@ func (p OperationPhase) IsTerminal() bool {
 	return (p == OperationPhaseCompleted) || (p == OperationPhaseFailed) || (p == OperationPhaseAborted)
 }
 
+// OperationStatus is the status a backup and a restore share: how the operation runs on the clusters it targets.
+type OperationStatus struct {
+	Phase OperationPhase `json:"phase,omitempty" yaml:"phase,omitempty"`
+	// Clusters are the clusters the operation targets, resolved once it is validated, and its state on each.
+	// +listType=map
+	// +listMapKey=name
+	Clusters  []OperationClusterStatus `json:"clusters,omitempty" yaml:"clusters,omitempty"`
+	StartTime *meta.Time               `json:"startTime,omitempty" yaml:"startTime,omitempty"`
+	// CompletionTime is when the operation finished on every cluster.
+	CompletionTime *meta.Time `json:"completionTime,omitempty" yaml:"completionTime,omitempty"`
+	// DurationSeconds is the duration of the operation in seconds (completion - start).
+	DurationSeconds int64 `json:"durationSeconds,omitempty" yaml:"durationSeconds,omitempty"`
+	// Conditions represent the latest available observations of the operation state.
+	Conditions   []meta.Condition    `json:"conditions,omitempty" yaml:"conditions,omitempty"`
+	PreviousRuns []BackupPreviousRun `json:"previousRuns,omitempty" yaml:"previousRuns,omitempty"`
+
+	BackupTaskStatus `json:",inline" yaml:",inline"`
+}
+
 type OperationClusterStatus struct {
 	// Name is the name of the cluster.
 	Name  string         `json:"name" yaml:"name"`
@@ -601,34 +620,21 @@ func (spec *ClickHouseBackupSpec) Validate() error {
 
 // ClickHouseBackupStatus defines the observed state of a ClickHouseBackup.
 type ClickHouseBackupStatus struct {
-	Phase OperationPhase `json:"phase,omitempty" yaml:"phase,omitempty"`
+	OperationStatus `json:",inline" yaml:",inline"`
+
 	// BackupName is the resolved backup name.
 	BackupName string `json:"backupName,omitempty" yaml:"backupName,omitempty"`
 	// Schedule is what a backup that runs a schedule takes from it, recorded anew on every reconcile until the backup
 	// is validated and kept from then on.
 	Schedule *BackupScheduleRecord `json:"schedule,omitempty" yaml:"schedule,omitempty"`
-	// Clusters are the clusters the backup targets, resolved once it is validated, and its state on each.
-	// +listType=map
-	// +listMapKey=name
-	Clusters  []OperationClusterStatus `json:"clusters,omitempty" yaml:"clusters,omitempty"`
-	StartTime *meta.Time               `json:"startTime,omitempty" yaml:"startTime,omitempty"`
-	// CompletionTime is when the backup finished on every cluster.
-	CompletionTime *meta.Time `json:"completionTime,omitempty" yaml:"completionTime,omitempty"`
-	// DurationSeconds is the backup duration in seconds (completion - start).
-	DurationSeconds int64 `json:"durationSeconds,omitempty" yaml:"durationSeconds,omitempty"`
-	// Conditions represent the latest available observations of the backup state.
-	Conditions []meta.Condition `json:"conditions,omitempty" yaml:"conditions,omitempty"`
 	// RerunTime is the scheduled time set by the last spec.taskID rerun.
 	RerunTime *meta.Time `json:"rerunTime,omitempty" yaml:"rerunTime,omitempty"`
 	// PreviousBackupNames stay in the storage until retention or a manual delete removes them.
-	PreviousBackupNames []string            `json:"previousBackupNames,omitempty" yaml:"previousBackupNames,omitempty"`
-	PreviousRuns        []BackupPreviousRun `json:"previousRuns,omitempty" yaml:"previousRuns,omitempty"`
+	PreviousBackupNames []string `json:"previousBackupNames,omitempty" yaml:"previousBackupNames,omitempty"`
 	// Backups is the backup in the storage of each cluster, as the run listed it when it completed.
 	Backups []StoredBackup `json:"backups,omitempty" yaml:"backups,omitempty"`
 	// BackupsListTime is when a run last listed Backups.
 	BackupsListTime *meta.Time `json:"backupsListTime,omitempty" yaml:"backupsListTime,omitempty"`
-
-	BackupTaskStatus `json:",inline" yaml:",inline"`
 }
 
 // StoredBackupState tells whether every shard holds a backup.

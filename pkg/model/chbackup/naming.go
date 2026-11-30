@@ -15,6 +15,7 @@
 package chbackup
 
 import (
+	"cmp"
 	"fmt"
 	"strconv"
 	"strings"
@@ -23,8 +24,8 @@ import (
 	"github.com/altinity/clickhouse-operator/pkg/util"
 )
 
-// SlotTolerance is in seconds. A templated name uses the run start time, which can be later than the scheduled time.
-const SlotTolerance = 1800
+// slotTolerance is in seconds. A templated name uses the run start time, which can be later than the scheduled time.
+const slotTolerance = 1800
 
 // BackupNaming Without a template the key is the backup name, with one it is the tag (YYYYMMDDHHMMSS or YYYYMMDDTHHMMSS).
 type BackupNaming struct {
@@ -51,7 +52,7 @@ func (n BackupNaming) HostName(host, key, prefix string) (string, error) {
 	if !ok {
 		return "", fmt.Errorf("the shard of %s is unknown, whose backup the naming template names by its shard", host)
 	}
-	name, err := n.Render(shard, shardNum, key, prefix)
+	name, err := n.render(shard, shardNum, key, prefix)
 	if err != nil {
 		return "", fmt.Errorf("the naming template '%s' makes no valid backup name of the backup %s of %s: %w", n.Template, key, host, err)
 	}
@@ -70,7 +71,7 @@ func (n BackupNaming) shardOf(host string) (name string, num int, ok bool) {
 	return n.Shards[index], index + 1, true
 }
 
-func (n BackupNaming) Render(shard string, shardNum int, key, prefix string) (string, error) {
+func (n BackupNaming) render(shard string, shardNum int, key, prefix string) (string, error) {
 	return api.RenderBackupName(n.Template, n.values(shard, shardNum, prefix, key))
 }
 
@@ -85,7 +86,7 @@ func (n BackupNaming) Key(field, value, prefix string) (key, namingPrefix string
 		return value, prefix, nil
 	}
 	if api.BackupTagRegexp.MatchString(value) && api.BackupTagValid(strings.Replace(value, "T", "", 1)) {
-		if n.HoldsPrefix() && (prefix == "") {
+		if n.holdsPrefix() && (prefix == "") {
 			return "", "", fmt.Errorf("%s %s tells the time of the backup alone, while the naming template '%s' holds {prefix}: "+
 				"name the backup in full, as the name of the backup of any shard", field, value, n.Template)
 		}
@@ -99,7 +100,7 @@ func (n BackupNaming) Key(field, value, prefix string) (key, namingPrefix string
 	return parsed.Tag, parsed.Prefix, nil
 }
 
-func (n BackupNaming) HoldsPrefix() bool {
+func (n BackupNaming) holdsPrefix() bool {
 	return api.BackupNamingHolds(n.Template, api.BackupNamingPrefix)
 }
 
@@ -113,11 +114,10 @@ func (n BackupNaming) SeriesKey(host, name, prefix string) (string, bool) {
 		tag, ok := strings.CutPrefix(name, prefix+"-")
 		return name, ok && api.BackupTagRegexp.MatchString(tag)
 	}
-	if n.HoldsPrefix() && (prefix == "") {
-		return "", false
-	}
-	if !n.HoldsPrefix() {
+	if !n.holdsPrefix() {
 		prefix = ""
+	} else if prefix == "" {
+		return "", false
 	}
 	parsed, ok := n.Parse(name, prefix)
 	if !ok || !n.ofHost(parsed, host) {
@@ -150,8 +150,8 @@ func ResolveTemplateBackupName(chb *api.ClickHouseBackup, naming BackupNaming) (
 		tag = chb.Spec.BackupName
 	}
 	prefix := boundedName(chb.GetName(), "", api.BackupNamePrefixMaxLength)
-	if record := chb.Status.Schedule; (chb.Spec.ScheduleRef != nil) && (record != nil) && (record.BackupNamePrefix != "") {
-		prefix = record.BackupNamePrefix
+	if chb.Spec.ScheduleRef != nil {
+		prefix = cmp.Or(chb.Status.Schedule.GetBackupNamePrefix(), prefix)
 	}
 	name, err := naming.FirstName(tag, prefix)
 	if err != nil {
@@ -215,7 +215,7 @@ func (n BackupNaming) FirstName(key, prefix string) (string, error) {
 	if len(n.Shards) > 0 {
 		first = n.Shards[0]
 	}
-	return n.Render(first, 1, key, prefix)
+	return n.render(first, 1, key, prefix)
 }
 
 // KeyTime also reports whether the tag has a T.
@@ -258,7 +258,7 @@ func BackupNamePrefix(chbs *api.ClickHouseBackupSchedule) string {
 
 func (n BackupNaming) Tolerance() int {
 	if n.IsTemplate() {
-		return SlotTolerance
+		return slotTolerance
 	}
 	return 0
 }

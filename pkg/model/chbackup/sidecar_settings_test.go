@@ -44,20 +44,6 @@ var kubeEnvReferenceRegexp = regexp.MustCompile(`\$\(([A-Za-z_][A-Za-z0-9_]*)\)`
 
 // resolve returns the environment kubelet starts a container with: envFrom, then env in order. A value
 // refers to the variables set before it; an optional source without the key leaves the variable as it
-// receivedCommand returns a container command as kubelet hands it to the container: $(VAR_NAME) references to env
-// expanded and "$$" reduced to "$".
-func receivedCommand(command []string, env map[string]string) []string {
-	lookup := func(name string) (string, bool) {
-		value, ok := env[name]
-		return value, ok
-	}
-	var received []string
-	for _, arg := range command {
-		received = append(received, k8s.ExpandVariableReferences(arg, lookup))
-	}
-	return received
-}
-
 // was; a field of the pod resolves to podName.
 func (k kubeObjects) resolve(t *testing.T, container *core.Container, podName string) map[string]string {
 	t.Helper()
@@ -188,7 +174,7 @@ func runSidecars(t *testing.T, inMemory *api.ClickHouseInstallation, kube kubeOb
 		}
 		require.NotNil(t, file, "the sidecar has no configuration file")
 		settings := map[string]string{}
-		for _, key := range PathCheckKeys {
+		for _, key := range pathCheckKeys {
 			if value, set := env[key]; set {
 				settings[key] = value
 			} else if value, set := file[key]; set {
@@ -211,19 +197,15 @@ var providers = map[string]string{"s3": "S3", "gcs": "GCS", "azblob": "AZBLOB", 
 // checkSetting returns a setting of a cluster as the path check reads it, the defaults of the storage paths applied as
 // the sidecars apply them, and whether it is set.
 func checkSetting(check *PathCheck, cluster PathCluster, key string) (string, bool) {
-	if value := cluster.Settings[key]; value != nil {
-		return *value, true
+	if value, set := cluster.Settings[key]; set {
+		return value, true
 	}
-	storage := ""
-	if value := cluster.Settings["REMOTE_STORAGE"]; value != nil {
-		storage = *value
-	}
-	prefix := providers[storage]
-	for suffix, def := range map[string]*string{"_PATH": check.DefaultPath, "_OBJECT_DISK_PATH": check.DefaultObjectDiskPath} {
-		if (prefix == "") || (key != prefix+suffix) || (def == nil) {
+	prefix := providers[cluster.Settings["REMOTE_STORAGE"]]
+	for suffix, def := range map[string]string{"_PATH": check.DefaultPath, "_OBJECT_DISK_PATH": check.DefaultObjectDiskPath} {
+		if (prefix == "") || (key != prefix+suffix) {
 			continue
 		}
-		return *def, *def != ""
+		return def, def != ""
 	}
 	return "", false
 }
@@ -552,7 +534,7 @@ func TestPathCheckSeesTheSettingsTheSidecarsRunWith(t *testing.T) {
 			require.Equal(t, []string{"hot", "cold", "warm"}, topology.ClusterNames())
 			target, err := topology.ForCluster("hot")
 			require.NoError(t, err)
-			check, err := target.PathCheck(api.BackupRunOperationBackup, "", kube.resolver())
+			check, err := target.pathCheck(api.BackupRunOperationBackup, "", kube.resolver())
 			require.NoError(t, err)
 
 			for _, sidecar := range runSidecars(t, inMemory, kube) {
@@ -565,7 +547,7 @@ func TestPathCheckSeesTheSettingsTheSidecarsRunWith(t *testing.T) {
 					continue
 				}
 				require.Empty(t, cluster.Unverifiable, sidecar.service)
-				for _, key := range PathCheckKeys {
+				for _, key := range pathCheckKeys {
 					value, set := checkSetting(check, cluster, key)
 					sidecarValue, sidecarSet := sidecar.settings[key]
 					require.Equal(t, sidecarSet, set, "%s: %s set", sidecar.service, key)
@@ -579,7 +561,7 @@ func TestPathCheckSeesTheSettingsTheSidecarsRunWith(t *testing.T) {
 // The configuration file Secret holds every setting the path check reads under its env var name, and nothing the
 // path check does not read
 func TestPathCheckKeysAreTheSettingsOfTheConfigFile(t *testing.T) {
-	require.ElementsMatch(t, PathCheckKeys, slices.Collect(maps.Keys(backupconfig.Settings)))
+	require.ElementsMatch(t, pathCheckKeys, slices.Collect(maps.Keys(backupconfig.Settings)))
 }
 
 // testBackupUsername is the ClickHouse username the backup Secrets of the tests set: the operator has none of its own

@@ -27,13 +27,14 @@ import (
 	"github.com/altinity/clickhouse-operator/pkg/chop"
 )
 
-// RecoveryPredicate passes events of installations in watched namespaces whose spec names a backup to
-// recover from and that have not been recovered yet. Of their updates it passes the ones that may
-// start the recovery: a completed reconcile, which the recovery waits for and which follows every
-// change of the spec, and a change of the annotation that records the recovery. The recovery
-// restores are watched as owned objects: a change of their status records the recovery.
+// RecoveryPredicate passes events of installations whose spec names a backup to recover from and that
+// have not been recovered yet. Of their updates it passes the ones that may start the recovery: a
+// completed reconcile, which the recovery waits for and which follows every change of the spec, and a
+// change of the annotation that records the recovery. The recovery restores are watched as owned
+// objects: a change of their status records the recovery. The recovery controller filters the
+// namespaces it watches with WatchedNamespacePredicate, as every backup controller does.
 func RecoveryPredicate() predicate.Predicate {
-	return predicate.And(WatchedNamespacePredicate(), predicate.Funcs{
+	return predicate.Funcs{
 		CreateFunc: func(e event.CreateEvent) bool {
 			return wantsRecovery(e.Object)
 		},
@@ -47,7 +48,7 @@ func RecoveryPredicate() predicate.Predicate {
 		GenericFunc: func(e event.GenericEvent) bool {
 			return wantsRecovery(e.Object)
 		},
-	})
+	}
 }
 
 // WatchedNamespacePredicate passes events of objects in the namespaces the operator watches.

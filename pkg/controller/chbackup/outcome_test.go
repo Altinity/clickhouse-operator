@@ -54,10 +54,10 @@ func captureOutcomes(t *testing.T) *outcomes {
 	t.Helper()
 	captured := &outcomes{}
 	savedSuccess, savedFailure, savedRetain := reportSuccess, reportFailure, retainClusters
-	reportSuccess = func(_ context.Context, namespace, chi, cluster string, at time.Time) {
+	reportSuccess = func(namespace, chi, cluster string, at time.Time) {
 		captured.successes = append(captured.successes, outcome{namespace: namespace, chi: chi, cluster: cluster, at: at.Unix()})
 	}
-	reportFailure = func(_ context.Context, namespace, chi, cluster string, at time.Time) {
+	reportFailure = func(namespace, chi, cluster string, at time.Time) {
 		captured.failures = append(captured.failures, outcome{namespace: namespace, chi: chi, cluster: cluster, at: at.Unix()})
 	}
 	retainClusters = func(namespace, chi string, clusters []string) {

@@ -23,7 +23,6 @@ import (
 	"time"
 
 	apiEquality "k8s.io/apimachinery/pkg/api/equality"
-	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	apiMachinery "k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -67,11 +66,11 @@ func (c *RestoreController) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	if deleting(cur) {
 		return c.finalize(ctx, cur)
 	}
-	reruns := (cur.Status.Phase != api.OperationPhaseCompleted) && (newTaskID(cur.Spec.TaskID, &cur.Status.BackupTaskStatus) != "")
 	if cur.Status.Phase.IsTerminal() && (newTaskID(cur.Spec.TaskID, &cur.Status.BackupTaskStatus) == "") {
 		return ctrl.Result{}, nil
 	}
-	if !cur.Status.Phase.IsTerminal() || reruns {
+	// A completed restore is never rerun, so it needs no finalizer
+	if cur.Status.Phase != api.OperationPhaseCompleted {
 		if err := c.addFinalizer(ctx, cur, restoreFinalizer); err != nil {
 			return ignoreConflict(err)
 		}
@@ -95,13 +94,14 @@ func (c *RestoreController) Reconcile(ctx context.Context, req ctrl.Request) (ct
 }
 
 func (c *RestoreController) reconcile(ctx context.Context, chr *api.ClickHouseRestore, held bool, out *announcements) (ctrl.Result, error) {
-	op := newRestoreOperation(chr)
+	op := operation{&chr.Status.OperationStatus, chr.GetGeneration()}
+	targets := c.newTargetResolver(ctx, chr.GetNamespace(), chr.Spec.ClickHouseInstallation, true)
 	if !op.validated() {
 		if err := validateRestoreSpec(chr); err != nil {
 			op.wait(api.BackupConditionValidated, api.BackupReasonInvalidSpec, err.Error())
 			return ctrl.Result{}, nil
 		}
-		target, wait, err := c.resolveTarget(ctx, chr.GetNamespace(), chr.Spec.ClickHouseInstallation, chr.Spec.Cluster, true)
+		target, wait, err := targets.forCluster(chr.Spec.Cluster)
 		switch {
 		case err != nil:
 			return ctrl.Result{}, err
@@ -114,6 +114,7 @@ func (c *RestoreController) reconcile(ctx context.Context, chr *api.ClickHouseRe
 			return ctrl.Result{RequeueAfter: wait.requeue}, nil
 		}
 		// Runs start only after a reconcile sees the schedule hold recorded.
+		chr.Status.Cluster = chr.Spec.Cluster
 		op.pin(target.topology.ClusterNames())
 		if leftOut := leftOutWithoutStorage(target, chr.Spec.Cluster); leftOut != "" {
 			out.add(c.warning(chr, a.EventActionReconcile, api.BackupReasonNoBackupStorage, "restore of backup %s %s",
@@ -125,7 +126,6 @@ func (c *RestoreController) reconcile(ctx context.Context, chr *api.ClickHouseRe
 	if chr.Status.BackupName == "" {
 		chr.Status.BackupName = chr.Spec.BackupName
 	}
-	targets := c.newTargetResolver(ctx, chr.GetNamespace(), chr.Spec.ClickHouseInstallation, true)
 	var result ctrl.Result
 	for i := range chr.Status.Clusters {
 		cluster := &chr.Status.Clusters[i]
@@ -139,23 +139,18 @@ func (c *RestoreController) reconcile(ctx context.Context, chr *api.ClickHouseRe
 		result = shorterResult(result, clusterResult)
 	}
 
-	outcome := op.aggregate()
+	finished, partialFailure := op.concludeRun(restoreCompletion)
 	switch {
-	case !outcome.finished:
+	case !finished:
 		return result, nil
-	case !outcome.succeeded():
-		reason, message := failureOf(outcome)
-		op.setCondition(api.BackupConditionReady, meta.ConditionFalse, reason, message)
-		if reason == api.BackupReasonPartiallyCompleted {
-			if holdsSchedules(chr) {
-				message = fmt.Sprintf("%s; scheduled backups of %s stay suspended while this restore remains", message, restoredScope(chr))
-			}
-			out.add(c.warning(chr, a.EventActionReconcile, reason, "restore of backup %s %s", restoredBackupName(chr), message))
+	case partialFailure != "":
+		if holdsSchedules(chr) {
+			partialFailure = fmt.Sprintf("%s; scheduled backups of %s stay suspended while this restore remains", partialFailure,
+				restoredScope(chr))
 		}
-		return ctrl.Result{}, nil
+		out.add(c.warning(chr, a.EventActionReconcile, api.BackupReasonPartiallyCompleted, "restore of backup %s %s",
+			restoredBackupName(chr), partialFailure))
 	}
-	c.succeeded(op, outcome)
-	chr.Status.Phase = api.OperationPhaseCompleted
 	return ctrl.Result{}, nil
 }
 
@@ -237,9 +232,9 @@ func (c *RestoreController) start(
 		return ctrl.Result{RequeueAfter: wait.requeue}, nil
 	}
 	if !held {
-		waiting := schedulesNotHeld(chr.Spec.ClickHouseInstallation, cluster.Name)
-		waitOn(cluster, waiting.reason, waiting.message)
-		return ctrl.Result{RequeueAfter: waiting.requeue}, nil
+		waitOn(cluster, api.BackupReasonWaitingForSchedules, fmt.Sprintf("waiting for the backup schedules of cluster %s of "+
+			"ClickHouseInstallation %s to be held", cluster.Name, chr.Spec.ClickHouseInstallation))
+		return ctrl.Result{RequeueAfter: time.Second}, nil
 	}
 
 	var spec *model.RunSpec
@@ -257,16 +252,11 @@ func (c *RestoreController) start(
 		return ctrl.Result{RequeueAfter: wait.requeue}, nil
 	}
 	startOn(cluster, run, spec.SchemaHosts, spec.ConfigSecret, c.clock.Now())
-	c.run(chr, cluster, out)
+	namespace, chiName, clusterName := chr.GetNamespace(), chr.Spec.ClickHouseInstallation, cluster.Name
+	out.add(c.info(chr, a.EventActionCreate, api.BackupReasonStarted, "restore of backup %s on cluster %s started",
+		restoredBackupName(chr), clusterName))
+	out.add(func() { metrics.RestoreStarted(context.Background(), namespace, chiName, clusterName) })
 	return ctrl.Result{RequeueAfter: runningRequeueInterval}, nil
-}
-
-func schedulesNotHeld(chiName, cluster string) *pending {
-	return &pending{
-		reason:  api.BackupReasonWaitingForSchedules,
-		message: fmt.Sprintf("waiting for the backup schedules of cluster %s of ClickHouseInstallation %s to be held", cluster, chiName),
-		requeue: time.Second,
-	}
 }
 
 // The restore waits for a scheduled backup on the source cluster, because its retention could delete the backup.
@@ -276,7 +266,7 @@ func (c *RestoreController) runGate(chr *api.ClickHouseRestore, cluster string) 
 	if source == "" {
 		return nil
 	}
-	return &startGate{sources: operationLockKeys(namespace, source, cluster), check: func(ctx context.Context) (*pending, error) {
+	return &startGate{sources: []string{lockKey(namespace, source, cluster)}, check: func(ctx context.Context) (*pending, error) {
 		running, err := c.scheduledRunActive(ctx, namespace, source, cluster)
 		if (err != nil) || !running {
 			return nil, err
@@ -322,7 +312,7 @@ func (c *RestoreController) failed(chr *api.ClickHouseRestore, cluster *api.Oper
 func (c *RestoreController) completed(chr *api.ClickHouseRestore, cluster *api.OperationClusterStatus) func() {
 	namespace, chiName, clusterName := chr.GetNamespace(), chr.Spec.ClickHouseInstallation, cluster.Name
 	duration := int64(0)
-	if (cluster.StartTime != nil) && (cluster.CompletionTime != nil) {
+	if cluster.StartTime != nil {
 		duration = int64(cluster.CompletionTime.Sub(cluster.StartTime.Time).Seconds())
 	}
 	announce := c.info(chr, a.EventActionReconcile, api.BackupReasonCompleted, "restore of backup %s on cluster %s completed in %ds",
@@ -356,18 +346,18 @@ func restoredBackupName(chr *api.ClickHouseRestore) string {
 	return cmp.Or(chr.Status.BackupName, chr.Spec.BackupName)
 }
 
-// succeeded records the completion of the restore on every cluster. A restore that left access
-// entities unrestored on a cluster says so.
-func (c *RestoreController) succeeded(op *operation, outcome operationOutcome) {
+// restoreCompletion returns the reason and the message of the Ready condition of a restore that completed on every
+// cluster. A restore that left access entities unrestored on a cluster says so.
+func restoreCompletion(completed []*api.OperationClusterStatus) (string, string) {
 	reason := api.BackupReasonCompleted
 	var messages []string
-	for _, cluster := range outcome.completed {
+	for _, cluster := range completed {
 		if cluster.Reason == api.BackupReasonRBACNotRestored {
 			reason = api.BackupReasonRBACNotRestored
 		}
-		messages = append(messages, clusterMessage(len(outcome.completed), cluster.Name, cluster.Message))
+		messages = append(messages, clusterMessage(len(completed), cluster.Name, cluster.Message))
 	}
-	op.setCondition(api.BackupConditionReady, meta.ConditionTrue, reason, strings.Join(messages, "; "))
+	return reason, strings.Join(messages, "; ")
 }
 
 // A failed restore can leave a cluster partly restored, so it holds the schedules until it is deleted.
@@ -390,13 +380,6 @@ func holdsSchedules(chr *api.ClickHouseRestore) bool {
 
 func mayHaveChanged(cluster api.OperationClusterStatus) bool {
 	return failedPhase(cluster.Phase) && (cluster.Run != nil) && (cluster.Reason != api.BackupReasonFailedUnchanged)
-}
-
-func (c *RestoreController) run(chr *api.ClickHouseRestore, cluster *api.OperationClusterStatus, out *announcements) {
-	namespace, chiName, clusterName := chr.GetNamespace(), chr.Spec.ClickHouseInstallation, cluster.Name
-	out.add(c.info(chr, a.EventActionCreate, api.BackupReasonStarted, "restore of backup %s on cluster %s started",
-		restoredBackupName(chr), clusterName))
-	out.add(func() { metrics.RestoreStarted(context.Background(), namespace, chiName, clusterName) })
 }
 
 // A backup waits for an access-entity restore of its cluster, or it could capture half-restored access entities.

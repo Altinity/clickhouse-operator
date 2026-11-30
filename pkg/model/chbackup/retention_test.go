@@ -108,7 +108,7 @@ func TestSlotMatches(t *testing.T) {
 		{"period=monthly day=15 time=00:00 keep=1", "20260228000000", false},
 	} {
 		entry := slotEntriesOf(t, tc.entry, "")[0]
-		require.Equal(t, tc.match, SlotMatches(entry, tc.tag, 0), "%s at %s", tc.entry, tc.tag)
+		require.Equal(t, tc.match, slotMatches(entry, tc.tag, 0), "%s at %s", tc.entry, tc.tag)
 	}
 }
 
@@ -120,11 +120,11 @@ func TestSlotTolerance(t *testing.T) {
 		"20261112020000": true, "20261112022959": true, "20261112023000": false, "20261112015959": false,
 		// Past midnight, of a scheduled time at 23:50
 	} {
-		require.Equal(t, match, SlotMatches(daily, tag, SlotTolerance), tag)
+		require.Equal(t, match, slotMatches(daily, tag, slotTolerance), tag)
 	}
 	late := slotEntriesOf(t, "period=daily time=23:50 keep=1", "")[0]
-	require.True(t, SlotMatches(late, "20261113001959", SlotTolerance), "a run past midnight counts for the scheduled time of the day before")
-	require.False(t, SlotMatches(late, "20261113002000", SlotTolerance))
+	require.True(t, slotMatches(late, "20261113001959", slotTolerance), "a run past midnight counts for the scheduled time of the day before")
+	require.False(t, slotMatches(late, "20261113002000", slotTolerance))
 }
 
 // The heaviest entry of a scheduled time wins: minute < hour < 6hours < daily < weekly < monthly; the operator agrees.
@@ -135,10 +135,12 @@ func TestWinnerEntry(t *testing.T) {
 		"20261112071700": "minute 0", "20261112073000": "hour 0 1", "20261112003000": "6hours 0 1 2",
 		"20261112063000": "daily 0 1 2 3", "20261122063000": "weekly 0 1 2 3 4", "20261215063000": "monthly 0 1 2 3 5",
 	} {
-		winner, matched := WinnerEntry(SlotEntries(entries, at, ""), tag, 0)
-		got := string(entries[winner].Period)
-		for _, i := range matched {
-			got += " " + strconv.Itoa(i)
+		slots := SlotEntries(entries, at, "")
+		got := string(entries[WinnerEntry(slots, tag, 0)].Period)
+		for i, slot := range slots {
+			if slotMatches(slot, tag, 0) {
+				got += " " + strconv.Itoa(i)
+			}
 		}
 		require.Equal(t, want, got, tag)
 	}
@@ -171,7 +173,7 @@ func retentionOf(t *testing.T, schedules, made string, names, incomplete, empty,
 	}
 	retention := Retention{Prefix: "d", Entries: slotEntriesOf(t, schedules, ""), Made: made,
 		Pinned: PinnedKeys(BackupNaming{}, "d", pins), Previous: previous}
-	plan := retention.Plan(names, sets)
+	plan := retention.Plan(sets)
 	return plan.Obsolete, heldNames(plan), plan.Keep
 }
 
@@ -438,7 +440,7 @@ func TestRetentionOfTemplateNamedBackups(t *testing.T) {
 	}
 	retention := Retention{Naming: naming, Prefix: "nightly", Entries: slotEntriesOf(t, "period=daily time=02:00 keep=3", ""),
 		Pinned: PinnedKeys(naming, "nightly", []api.BackupRetentionPin{{Name: "shard2-20261111143000"}})}
-	require.Equal(t, []string{"20261109021733", "20261108020412"}, retention.Plan(keys, sets).Obsolete)
+	require.Equal(t, []string{"20261109021733", "20261108020412"}, retention.Plan(sets).Obsolete)
 }
 
 // An incremental backup is made from the newest backup of the series every host holds, until the chain of incremental
@@ -484,8 +486,8 @@ func TestIncrementalBase(t *testing.T) {
 func TestNaming(t *testing.T) {
 	naming := BackupNaming{Template: "{cluster}-{prefix}-shard{shardNum}-{YYYYMMDDHHIISS}", Cluster: "main",
 		Shards: []string{"0", "1"}, ShardOf: map[string]int{"h0": 0, "h1": 1}}
-	require.True(t, naming.HoldsPrefix())
-	require.Equal(t, SlotTolerance, naming.Tolerance())
+	require.True(t, naming.holdsPrefix())
+	require.Equal(t, slotTolerance, naming.Tolerance())
 	name, err := naming.HostName("h1", "20261112020000", "nightly")
 	require.NoError(t, err)
 	require.Equal(t, "main-nightly-shard2-20261112020000", name)
@@ -589,7 +591,7 @@ func planOf(t *testing.T, schedules string, names, incomplete []string, previous
 	}
 	retention := Retention{Prefix: "d", Entries: slotEntriesOf(t, schedules, ""), Pinned: PinnedKeys(BackupNaming{}, "d", pins),
 		Previous: previous, Now: now, Writing: writing}
-	return retention.Plan(names, sets)
+	return retention.Plan(sets)
 }
 
 // A backup held for a change expires as the schedule before the change would have deleted it: its time and keep
@@ -731,22 +733,23 @@ func TestSlotMatchesInTheSpringForwardGap(t *testing.T) {
 		"20260329033000": "weekly", "20260330023000": "daily", "20260328023000": "daily",
 		"20260329033059": "weekly", "20260329033100": "", "20260329043000": "", "20260330033000": "",
 	} {
-		winner, _ := WinnerEntry(berlin, tag, 0)
+		winner := WinnerEntry(berlin, tag, 0)
 		got := ""
 		if winner >= 0 {
 			got = string(berlin[winner].Period)
 		}
 		require.Equal(t, want, got, tag)
 	}
-	winner, matched := WinnerEntry(berlin, "20260329033000", 0)
+	winner := WinnerEntry(berlin, "20260329033000", 0)
 	require.Equal(t, api.BackupPeriodWeekly, berlin[winner].Period)
-	require.Equal(t, []int{0, 1}, matched, "the time is a scheduled time of both entries")
+	require.True(t, slotMatches(berlin[0], "20260329033000", 0) && slotMatches(berlin[1], "20260329033000", 0),
+		"the time is a scheduled time of both entries")
 	// In UTC the zone has no gap: the time is no scheduled time of the entries
-	winner, _ = WinnerEntry(SlotEntries(entries, at, ""), "20260329033000", 0)
+	winner = WinnerEntry(SlotEntries(entries, at, ""), "20260329033000", 0)
 	require.Equal(t, -1, winner)
 	// With the tolerance of a naming template, seconds after the scheduled time as it is
-	require.True(t, SlotMatches(berlin[0], "20260329034959", SlotTolerance))
-	require.False(t, SlotMatches(berlin[0], "20260329040000", SlotTolerance))
+	require.True(t, slotMatches(berlin[0], "20260329034959", slotTolerance))
+	require.False(t, slotMatches(berlin[0], "20260329040000", slotTolerance))
 
 	names := []string{"d-20260328023000", "d-20260329033000", "d-20260330023000", "d-20260331023000"}
 	sets := NewBackupSets()
@@ -754,7 +757,7 @@ func TestSlotMatchesInTheSpringForwardGap(t *testing.T) {
 		sets.All[name], sets.Complete[name], sets.Sized[name] = true, true, true
 	}
 	retention := Retention{Prefix: "d", Entries: berlin, Made: "d-20260331023000"}
-	plan := retention.Plan(names, sets)
+	plan := retention.Plan(sets)
 	// The daily entry keeps two, the weekly one the Sunday: the backup of the gap is the Sunday's
 	require.Equal(t, []string{"d-20260328023000"}, plan.Obsolete)
 	require.True(t, plan.Keep["d-20260329033000"], "the backup of the weekly scheduled time of the gap is kept")

@@ -97,7 +97,7 @@ func TestRunSpecsTargetTheHostsOfTheirOperation(t *testing.T) {
 	chb.Spec.ActiveDeadlineSeconds = ptrInt64(3600)
 	backup := BackupRunSpec(chb, topology)
 	require.Equal(t, api.BackupRunOperationBackup, backup.Operation)
-	require.Equal(t, "main", backup.Cluster)
+	require.Equal(t, "main", backup.Naming.Cluster)
 	require.Equal(t, []string{"chi-demo-main-0-1", "chi-demo-main-1-1"}, backup.BackupHosts)
 	require.Equal(t, []string{"chi-demo-main-0-0", "chi-demo-main-1-0"}, backup.FallbackHosts)
 	require.Equal(t, "manual", backup.BackupName)
@@ -105,7 +105,6 @@ func TestRunSpecsTargetTheHostsOfTheirOperation(t *testing.T) {
 	require.Equal(t, []string{"S3_STORAGE_CLASS=GLACIER"}, backup.ConfigOverrides)
 	require.Equal(t, time.Hour, backup.Deadline)
 	require.Empty(t, backup.Entries, "a one-off backup runs no retention")
-	require.Equal(t, backup.BackupHosts, backup.Hosts())
 
 	chb.Spec.ReplicaSelection = api.ReplicaSelectionAllReplicas
 	require.Equal(t, topology.AllReplicas(), BackupRunSpec(chb, topology).BackupHosts)

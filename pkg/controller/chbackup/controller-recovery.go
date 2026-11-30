@@ -126,12 +126,12 @@ func (c *RecoveryController) Reconcile(ctx context.Context, req ctrl.Request) (c
 	var result ctrl.Result
 	completed := 0
 	for i := range recoveries {
-		restore, clusterResult, err := c.recoverCluster(ctx, chi, &recoveries[i])
+		recovered, clusterResult, err := c.recoverCluster(ctx, chi, &recoveries[i])
 		if err != nil {
 			return ctrl.Result{}, err
 		}
 		result = shorterResult(result, clusterResult)
-		if (restore != nil) && (restore.Status.Phase == api.OperationPhaseCompleted) {
+		if recovered {
 			completed++
 		}
 	}
@@ -151,14 +151,14 @@ func (c *RecoveryController) forgetConflicts(chi kubeTypes.NamespacedName) {
 	})
 }
 
-// recoverCluster creates the restore that recovers a cluster while none exists, and returns the one
-// that does. A failed restore is warned about. The backup a restore restores is recorded in the
+// recoverCluster creates the restore that recovers a cluster while none exists, and reports whether the one
+// that does has completed. A failed restore is warned about. The backup a restore restores is recorded in the
 // recovery, as it may differ from the one the spec names by now.
 func (c *RecoveryController) recoverCluster(
 	ctx context.Context,
 	chi *api.ClickHouseInstallation,
 	recovery *model.ClusterRecovery,
-) (*api.ClickHouseRestore, ctrl.Result, error) {
+) (bool, ctrl.Result, error) {
 	restore := &api.ClickHouseRestore{}
 	key := kubeTypes.NamespacedName{Namespace: chi.GetNamespace(), Name: model.RecoveryRestoreName(chi, recovery.Cluster)}
 	err := c.getConfirmed(ctx, key, restore)
@@ -168,29 +168,29 @@ func (c *RecoveryController) recoverCluster(
 		stale, err := c.awaitsGarbageCollection(ctx, chi, restore)
 		switch {
 		case err != nil:
-			return nil, ctrl.Result{}, err
+			return false, ctrl.Result{}, err
 		case stale:
 			c.conflicts.Delete(conflictRecoveryKey(chi, recovery))
 			log.V(1).M(c.meta(chi)).F().Info("%s", staleOwnerMessage(api.ClickHouseRestoreCRDResourceKind, restore.GetName()))
-			return nil, ctrl.Result{RequeueAfter: pendingRequeueInterval}, nil
+			return false, ctrl.Result{RequeueAfter: pendingRequeueInterval}, nil
 		}
 		c.nameConflict(chi, recovery, restore)
-		return nil, ctrl.Result{RequeueAfter: targetRequeueInterval}, nil
+		return false, ctrl.Result{RequeueAfter: targetRequeueInterval}, nil
 	}
 	c.conflicts.Delete(conflictRecoveryKey(chi, recovery))
 	switch {
 	case apiErrors.IsNotFound(err):
 		result, err := c.startRecovery(ctx, chi, *recovery)
-		return nil, result, err
+		return false, result, err
 	case err != nil:
-		return nil, ctrl.Result{}, err
+		return false, ctrl.Result{}, err
 	}
 
 	recovery.BackupName = restoredBackupName(restore)
 	if failedPhase(restore.Status.Phase) {
 		c.recoveryFailed(chi, restore)
 	}
-	return restore, ctrl.Result{}, nil
+	return restore.Status.Phase == api.OperationPhaseCompleted, ctrl.Result{}, nil
 }
 
 // awaitsGarbageCollection treats a controller it may not read as live.

@@ -67,11 +67,8 @@ func (o *orchestrator) deleteUnfinished(ctx context.Context) error {
 }
 
 func (o *orchestrator) deleteFrom(ctx context.Context, host, name string, deletedRemote map[string]bool) (bool, error) {
-	var rows []actionRow
-	if err := o.retry(ctx, host, "read the commands in progress", func() (err error) {
-		rows, err = o.selectActions(ctx, host, "status = 'in progress'")
-		return err
-	}); err != nil {
+	rows, err := o.commandsInProgress(ctx, host)
+	if err != nil {
 		return true, err
 	}
 	for _, row := range rows {
@@ -89,7 +86,7 @@ func (o *orchestrator) deleteFrom(ctx context.Context, host, name string, delete
 		return true, err
 	}
 	if local {
-		if err := o.cleanup(ctx, stepDelete, host, name); err != nil {
+		if err := o.cleanup(ctx, stepDelete, host, "local", name); err != nil {
 			return false, err
 		}
 		o.eventf(core.EventTypeNormal, "OrchestratorDeletionDeleted", "%s: the local copy of the unfinished backup %s deleted", host, name)
@@ -104,13 +101,55 @@ func (o *orchestrator) deleteFrom(ctx context.Context, host, name string, delete
 		return true, err
 	}
 	if remote {
-		if err := o.cleanupCommand(ctx, stepDelete, host, commandDeleteRemote+" "+name); err != nil {
+		if err := o.cleanup(ctx, stepDelete, host, "remote", name); err != nil {
 			return false, err
 		}
 		o.eventf(core.EventTypeNormal, "OrchestratorDeletionDeleted", "%s: the remote copy of the unfinished backup %s deleted", host, name)
 	}
 	deletedRemote[shard] = true
 	return false, nil
+}
+
+// commandsInProgress reads the commands the sidecar runs.
+func (o *orchestrator) commandsInProgress(ctx context.Context, host string) ([]actionRow, error) {
+	var rows []actionRow
+	err := o.retry(ctx, host, "read the commands in progress", func() (err error) {
+		rows, err = o.selectActions(ctx, host, "status = "+quote(actionInProgress))
+		return err
+	})
+	return rows, err
+}
+
+func (o *orchestrator) kill(ctx context.Context, host, command string) error {
+	kill := killCommand(command)
+	timeFrom, err := o.selectNow(ctx, host)
+	if err != nil {
+		return fmt.Errorf("cannot read the time of ClickHouse: %s", describeQueryError(err))
+	}
+	pushErr := o.executeCommand(ctx, api.BackupRunAction{Step: stepKill, Host: host, Command: kill, TimeFrom: timeFrom})
+	polls := max(o.errorResponsesMax(), 1)
+	for attempt := range polls {
+		if (attempt > 0) && !o.sleep(ctx) {
+			return ctx.Err()
+		}
+		rows, err := o.selectActions(ctx, host, "status = "+quote(actionInProgress))
+		if err != nil {
+			continue
+		}
+		if !slices.ContainsFunc(rows, func(row actionRow) bool { return row.running() && (row.Command == command) }) {
+			o.eventf(core.EventTypeNormal, "OrchestratorDeletionKilled", "%s: %s killed", host, command)
+			return nil
+		}
+	}
+	if pushErr != nil {
+		return fmt.Errorf("%s: %s", kill, describeQueryError(pushErr))
+	}
+	return fmt.Errorf("%s still runs %d polls after it was killed", command, polls)
+}
+
+// The sidecar splits the command like a shell, so the target command is quoted.
+func killCommand(command string) string {
+	return commandKill + ` "` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(command) + `"`
 }
 
 func isCommandContainsBackupName(command, name string) bool {

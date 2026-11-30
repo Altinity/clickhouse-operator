@@ -146,8 +146,8 @@ func TestOrchestratorKeepsTheDownloadsOfAFailedRestore(t *testing.T) {
 // unless the status of this restore records that it downloaded that copy there, whose download it then resumes.
 func TestOrchestratorRefusesALocalCopyItDidNotDownload(t *testing.T) {
 	ch := newFakeClickHouse("h0", "h1")
-	ch.hosts["h0"].local = []backupRow{{Name: "b1", Location: "local", Desc: "broken (can't stat metadata.json)"}}
-	ch.hosts["h1"].local = []backupRow{{Name: "b1", Location: "local"}}
+	ch.hosts["h0"].local = []backupRow{{Name: "b1", Desc: "broken (can't stat metadata.json)"}}
+	ch.hosts["h1"].local = []backupRow{{Name: "b1"}}
 	o := testOrchestrator(t, ch, restoreSpec("h0", "h1"))
 	o.backupNames = map[string]string{"h0": "b1", "h1": "b1"}
 	err := o.refuseLocalCopy(context.Background(), "h0")

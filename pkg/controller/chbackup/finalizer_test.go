@@ -62,9 +62,9 @@ func finishHanging(ch *fakeClickHouse) {
 			backup := fields[len(fields)-1]
 			switch {
 			case strings.HasPrefix(row.Command, "create_remote"):
-				host.remote = append(host.remote, backupRow{Name: backup, Location: "remote", DataSize: 100, MetadataSize: 10})
+				host.remote = append(host.remote, backupRow{Name: backup, DataSize: 100, MetadataSize: 10})
 			case strings.HasPrefix(row.Command, "download"):
-				host.local = append(host.local, backupRow{Name: backup, Location: "local", DataSize: 100, MetadataSize: 10})
+				host.local = append(host.local, backupRow{Name: backup, DataSize: 100, MetadataSize: 10})
 			}
 		}
 	}
@@ -102,7 +102,7 @@ func TestDeletedRunningBackupIsKilledAndDeleted(t *testing.T) {
 	chb.Spec.BackupName = "manual"
 	c, _, reconcile := runningBackup(t, ch, chb, readyInstallation(t))
 	ch.mu.Lock()
-	ch.hosts["chi-demo-main-0-0"].remote = []backupRow{{Name: "manual", Location: "remote", Desc: "broken (can't stat metadata.json)"}}
+	ch.hosts["chi-demo-main-0-0"].remote = []backupRow{{Name: "manual", Desc: "broken (can't stat metadata.json)"}}
 	ch.mu.Unlock()
 
 	require.NoError(t, c.Delete(context.Background(), getBackup(t, c, "b1")))
@@ -127,8 +127,8 @@ func TestDeletedRefusedBackupDeletesNothing(t *testing.T) {
 	withSidecars(t, ch)
 	for _, host := range backupHosts {
 		ch.hosts[host] = &fakeHost{
-			remote: []backupRow{{Name: "manual", Location: "remote", DataSize: 100, MetadataSize: 10}},
-			local:  []backupRow{{Name: "manual", Location: "local", DataSize: 100, MetadataSize: 10}},
+			remote: []backupRow{{Name: "manual", DataSize: 100, MetadataSize: 10}},
+			local:  []backupRow{{Name: "manual", DataSize: 100, MetadataSize: 10}},
 		}
 	}
 	chb := newBackupCR("b1")
@@ -186,7 +186,7 @@ func TestDeletedBackupNeverKillsAnUnrelatedCommand(t *testing.T) {
 	other := "create_remote --rbac other"
 	ch.hosts["chi-demo-main-0-0"] = &fakeHost{
 		actions: []actionRow{{Command: other, Start: clickHouseTime("2026-11-11 00:00:00"), Status: actionInProgress}},
-		local:   []backupRow{{Name: "manual", Location: "local"}},
+		local:   []backupRow{{Name: "manual"}},
 	}
 	chb := newBackupCR("b1")
 	chb.Spec.BackupName = "manual"
@@ -418,7 +418,7 @@ func TestDeletionWaitingIsAnnouncedOnceItIsEmitted(t *testing.T) {
 	conflicts := 1
 	chbs := newScheduleCR("waiting")
 	chbs.UID = "waiting-announced-uid"
-	t.Cleanup(func() { deletions.forget(chbs) })
+	t.Cleanup(func() { forgetDeletionNotices(chbs) })
 	c := newClient(t, conflictingStatusUpdates(&conflicts), chbs)
 	controller := NewScheduleController(c, c, newScheme(t), nil)
 	waiting := func() func() {
@@ -430,7 +430,7 @@ func TestDeletionWaitingIsAnnouncedOnceItIsEmitted(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, result.Requeue, "the conflict requeues")
 	require.Empty(t, eventMessages(t, c, reasonDeletionWaitingForRun), "the dropped write announces nothing")
-	require.False(t, deletions.made(chbs, "waiting"))
+	require.False(t, deletionNoticeGiven(chbs, "waiting"))
 
 	_, err = controller.commitWaiting(context.Background(), chbs, false, ctrl.Result{}, nil, waiting())
 	require.NoError(t, err)

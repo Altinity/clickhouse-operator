@@ -258,7 +258,7 @@ func TestNextSlot(t *testing.T) {
 		"a time that is no time":       {entry(api.BackupPeriodDaily), "2:00", nil, utc(2026, 11, 12, 0, 0, 0), time.Time{}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			got := NextSlot(tc.entry, tc.at, tc.tz, tc.now)
+			got := nextSlot(tc.entry, tc.at, tc.tz, tc.now)
 			require.True(t, tc.want.Equal(got), "want %s, got %s", tc.want.UTC(), got.UTC())
 			if !got.IsZero() {
 				require.True(t, got.Equal(LatestSlot(tc.entry, tc.at, tc.tz, got)), "the next scheduled time is a scheduled time")
@@ -392,15 +392,15 @@ func TestSlotsSkipTheRepeatedWallClockTime(t *testing.T) {
 	// 2026-10-25 00:00Z is 02:00 CEST, 01:00Z is 02:00 CET, 02:00Z is 03:00 CET
 	hourly := entry(api.BackupPeriodHour)
 	require.True(t, utc(2026, 10, 25, 0, 30, 0).Equal(LatestSlot(hourly, "00:30", berlin, utc(2026, 10, 25, 1, 45, 0))), "the second 02:30 is no scheduled time")
-	require.True(t, utc(2026, 10, 25, 1, 30, 0).Equal(NextSlot(hourly, "00:30", berlin, utc(2026, 10, 25, 0, 45, 0)).Add(-time.Hour)),
+	require.True(t, utc(2026, 10, 25, 1, 30, 0).Equal(nextSlot(hourly, "00:30", berlin, utc(2026, 10, 25, 0, 45, 0)).Add(-time.Hour)),
 		"the scheduled time after the first 02:30 is 03:30")
 	minutely := entry(api.BackupPeriodMinute)
 	require.True(t, utc(2026, 10, 25, 0, 59, 0).Equal(LatestSlot(minutely, "", berlin, utc(2026, 10, 25, 1, 15, 0))))
-	require.True(t, utc(2026, 10, 25, 2, 0, 0).Equal(NextSlot(minutely, "", berlin, utc(2026, 10, 25, 0, 59, 30))))
+	require.True(t, utc(2026, 10, 25, 2, 0, 0).Equal(nextSlot(minutely, "", berlin, utc(2026, 10, 25, 0, 59, 30))))
 	daily := entry(api.BackupPeriodDaily)
 	// Go takes 02:30 of the repeated hour for its second occurrence: the scheduled time is the first
 	require.True(t, utc(2026, 10, 25, 0, 30, 0).Equal(LatestSlot(daily, "02:30", berlin, utc(2026, 10, 25, 1, 35, 0))))
-	require.True(t, utc(2026, 10, 26, 1, 30, 0).Equal(NextSlot(daily, "02:30", berlin, utc(2026, 10, 25, 0, 40, 0))), "it ran at 00:30Z, the next is tomorrow's")
+	require.True(t, utc(2026, 10, 26, 1, 30, 0).Equal(nextSlot(daily, "02:30", berlin, utc(2026, 10, 25, 0, 40, 0))), "it ran at 00:30Z, the next is tomorrow's")
 
 	for name, tc := range map[string]struct {
 		e  api.BackupScheduleEntry
@@ -408,7 +408,7 @@ func TestSlotsSkipTheRepeatedWallClockTime(t *testing.T) {
 	}{"minute": {minutely, ""}, "hour": {hourly, "00:30"}, "daily": {daily, "02:30"}} {
 		t.Run(name, func(t *testing.T) {
 			seen := map[string]bool{}
-			for slot := NextSlot(tc.e, tc.at, berlin, utc(2026, 10, 24, 21, 0, 0)); slot.Before(utc(2026, 10, 25, 4, 0, 0)); slot = NextSlot(tc.e, tc.at, berlin, slot) {
+			for slot := nextSlot(tc.e, tc.at, berlin, utc(2026, 10, 24, 21, 0, 0)); slot.Before(utc(2026, 10, 25, 4, 0, 0)); slot = nextSlot(tc.e, tc.at, berlin, slot) {
 				tag := SlotTag(slot, "Europe/Berlin")
 				require.False(t, seen[tag], "two scheduled times are named %s", tag)
 				seen[tag] = true

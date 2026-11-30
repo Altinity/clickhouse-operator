@@ -97,7 +97,7 @@ func TestOrchestratorWaitRetriesErrorsApartFromEmptyResponses(t *testing.T) {
 	action := pushed(t, ch, "h0", "restore --data=1 b1")
 	ch.hosts["h0"].actionErrors = 10
 	ch.hosts["h0"].actionError = errors.New("dial tcp 10.0.0.1:8123: connect: connection refused")
-	failures := o.wait(context.Background(), []*api.BackupRunAction{action}, nil)
+	failures := o.wait(context.Background(), []*api.BackupRunAction{action})
 	require.Empty(t, failures, "ten errors in a row with errorResponsesMax 1")
 	require.Equal(t, actionSuccess, action.Status)
 }
@@ -109,13 +109,13 @@ func TestOrchestratorWaitCountsEmptyResponses(t *testing.T) {
 	o := testOrchestrator(t, ch, withTimeouts(restoreSpec("h0"), api.BackupTimeouts{ErrorResponsesMax: ptr.To(int32(3))}))
 	action := pushed(t, ch, "h0", "restore --data=1 b1")
 	ch.hosts["h0"].emptyReads = 3
-	require.Empty(t, o.wait(context.Background(), []*api.BackupRunAction{action}, nil))
+	require.Empty(t, o.wait(context.Background(), []*api.BackupRunAction{action}))
 
 	ch = newFakeClickHouse("h0")
 	o = testOrchestrator(t, ch, withTimeouts(restoreSpec("h0"), api.BackupTimeouts{ErrorResponsesMax: ptr.To(int32(3))}))
 	action = pushed(t, ch, "h0", "restore --data=1 b1")
 	ch.hosts["h0"].emptyReads = 4
-	failures := o.wait(context.Background(), []*api.BackupRunAction{action}, nil)
+	failures := o.wait(context.Background(), []*api.BackupRunAction{action})
 	require.ErrorContains(t, failures["h0"], "the sidecar restarted during restore --data=1 b1, which it does not resume")
 }
 
@@ -129,7 +129,7 @@ func TestOrchestratorWaitFailsAnUnreachableHost(t *testing.T) {
 	ch.hosts["h0"].actionErrors = 1000
 	ch.hosts["h0"].actionError = fmt.Errorf("query: %w", &chdriver.Error{Code: 86,
 		Message: "Received error from remote server http://127.0.0.1:7171/backup/actions. HTTP status code: 502 Bad Gateway"})
-	failures := o.wait(context.Background(), []*api.BackupRunAction{action}, nil)
+	failures := o.wait(context.Background(), []*api.BackupRunAction{action})
 	require.ErrorContains(t, failures["h0"], "cannot read its row in system.backup_actions for 1s: ClickHouse error code 86, "+
 		"HTTP status code 502 from the sidecar")
 }

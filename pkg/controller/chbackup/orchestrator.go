@@ -40,7 +40,6 @@ import (
 	"github.com/altinity/clickhouse-operator/pkg/model/clickhouse"
 )
 
-// A command's row is its first row that started at or after the ClickHouse time read just before the insert.
 const (
 	pollInterval       = 5 * time.Second
 	busyBackoffMax     = 5 * time.Minute
@@ -48,7 +47,7 @@ const (
 	existenceAttempts  = 3
 	actionTimeout      = 12 * time.Hour
 	unreachableTimeout = 10 * time.Minute
-	// Long, because a isSyncCommand delete answers only when it is done.
+	// Long, because a synchronous delete (isSyncCommand) answers only when it is done.
 	httpReceiveTimeout = 4 * time.Hour
 	// A restart can lose a command's record. A row of an unrecorded command that started
 	// up to this long before the run start still belongs to the run.
@@ -59,7 +58,8 @@ const (
 )
 
 const (
-	commandCreateRemote = "create_remote --rbac"
+	commandCreate       = "create_remote"
+	commandCreateRemote = commandCreate + " --rbac"
 	commandDeleteLocal  = "delete local"
 	commandDeleteRemote = "delete remote"
 	commandDownload     = "download"
@@ -133,8 +133,6 @@ type restoreSource struct {
 	env string
 	// schemaCopies are the hosts where the preflight downloaded the schema to check the backup.
 	schemaCopies []string
-	// localChecked are the hosts checked to hold no local copy of the same name.
-	localChecked map[string]bool
 	// resumesDownload are the hosts that resume a download of an earlier run.
 	resumesDownload map[string]bool
 }
@@ -166,7 +164,6 @@ const (
 
 type backupRow struct {
 	Name           string
-	Location       string
 	Required       string
 	Desc           string
 	DataSize       uint64
@@ -192,7 +189,7 @@ var (
 // Such queries can list the remote storage, so the limit is long.
 const sidecarQueryTimeout = 10 * time.Minute
 
-// A isSyncCommand delete answers only when done, so its limit is the run HTTP receive timeout plus sidecarPushMargin.
+// A synchronous delete (isSyncCommand) answers only when done, so its limit is the run HTTP receive timeout plus sidecarPushMargin.
 const (
 	sidecarPushTimeout = 30 * time.Second
 	sidecarPushMargin  = 30 * time.Second
@@ -238,7 +235,7 @@ func (o *orchestrator) run(ctx context.Context) runOutcome {
 		err = fmt.Errorf("unknown operation %q", o.spec.Operation)
 	}
 	if err != nil {
-		if o.source.env != "" && len(o.source.schemaCopies) > 0 {
+		if len(o.source.schemaCopies) > 0 {
 			o.cleanupSourceCopies(context.WithoutCancel(ctx))
 		}
 		o.outcome.failed = true
@@ -339,12 +336,12 @@ func (o *orchestrator) submit(ctx context.Context, step api.BackupRunStep, host,
 	if o.resumed {
 		var row *actionRow
 		if err := o.retry(ctx, host, "read the actions of the sidecar", func() (err error) {
-			row, err = o.selectAction(ctx, host, command, o.adoptFrom())
+			row, err = o.selectAction(ctx, host, command, o.startedAt.Add(-resumeAdoptWindow).UTC().Format(clickHouseTimeLayout))
 			return err
 		}); err != nil {
 			return nil, err
 		}
-		if (row != nil) && o.adoptable(row) {
+		if (row != nil) && (row.running() || !row.Finish.Before(o.startedAt.Add(-clockSkew))) {
 			action := api.BackupRunAction{Step: step, Host: host, Command: command, TimeFrom: row.Start.Format(clickHouseTimeLayout), Status: row.Status, Error: row.Error}
 			o.recordStarted(action, mutates)
 			o.log.Info("%s: %s already started at %s", host, command, row.Start)
@@ -376,10 +373,8 @@ func (o *orchestrator) submit(ctx context.Context, step api.BackupRunStep, host,
 			return nil, err
 		}
 		action := api.BackupRunAction{Step: step, Host: host, Command: command, TimeFrom: timeFrom}
-		o.recordStarted(action, mutates)
-		o.log.Info("%s: %s", host, command)
-		o.eventf(core.EventTypeNormal, "OrchestratorCommand", "%s: %s", host, command)
-		pushErr := o.insertAction(ctx, host, command)
+		o.update(func(status *api.BackupRunStatus) { status.Mutated = status.Mutated || mutates })
+		pushErr := o.executeCommand(ctx, action)
 		if errors.Is(pushErr, errSidecarBusy) {
 			o.log.Info("%s: sidecar busy, queueing %s", host, command)
 			if !o.sleepFor(ctx, busyBackoff(o.poll, tries)) {
@@ -395,6 +390,16 @@ func (o *orchestrator) submit(ctx context.Context, step api.BackupRunStep, host,
 	}
 }
 
+// executeCommand records the action and inserts its command into system.backup_actions of its host.
+// It returns the error of the insert.
+func (o *orchestrator) executeCommand(ctx context.Context, action api.BackupRunAction) error {
+	o.record(action)
+	o.log.Info("%s: %s", action.Host, action.Command)
+	o.eventf(core.EventTypeNormal, "OrchestratorCommand", "%s: %s", action.Host, action.Command)
+	return o.insertAction(ctx, action.Host, action.Command)
+}
+
+// A command's row is its first row that started at or after the ClickHouse time read just before the insert.
 func (o *orchestrator) selectAction(ctx context.Context, host, command, timeFrom string) (*actionRow, error) {
 	rows, err := o.selectActions(ctx, host, "command = "+quote(command)+" AND start >= "+utcTime(timeFrom))
 	if (err != nil) || (len(rows) == 0) {
@@ -411,21 +416,13 @@ func utcTime(value string) string {
 	return "toDateTime(" + quote(value) + ", 'UTC')"
 }
 
-func (o *orchestrator) adoptFrom() string {
-	return o.startedAt.Add(-resumeAdoptWindow).UTC().Format(clickHouseTimeLayout)
-}
-
-func (o *orchestrator) adoptable(row *actionRow) bool {
-	return row.running() || !row.Finish.Before(o.startedAt.Add(-clockSkew))
-}
-
 func (o *orchestrator) recordStarted(action api.BackupRunAction, mutates bool) {
 	o.update(func(status *api.BackupRunStatus) { status.Mutated = status.Mutated || mutates })
 	o.record(action)
 }
 
 func (o *orchestrator) selectBusy(ctx context.Context, host string) (bool, error) {
-	rows, err := o.ch.Query(ctx, host, "SELECT count() AS n FROM system.backup_actions WHERE status = 'in progress'")
+	rows, err := o.ch.Query(ctx, host, "SELECT count() AS n FROM system.backup_actions WHERE status = "+quote(actionInProgress))
 	if (err != nil) || (len(rows) == 0) {
 		return false, err
 	}
@@ -548,7 +545,7 @@ func (o *orchestrator) findStarted(ctx context.Context, action api.BackupRunActi
 
 func (o *orchestrator) waitAll(ctx context.Context, step api.BackupRunStep, hosts []string, actions []*api.BackupRunAction,
 	failed, failures []string) ([]string, []string) {
-	results := o.wait(ctx, actions, o.backupNames)
+	results := o.wait(ctx, actions)
 	for _, host := range hosts {
 		if err := results[host]; err != nil {
 			failed, failures = append(failed, host), append(failures, err.Error())
@@ -561,7 +558,7 @@ func (o *orchestrator) waitAll(ctx context.Context, step api.BackupRunStep, host
 	return failed, failures
 }
 
-func (o *orchestrator) wait(ctx context.Context, actions []*api.BackupRunAction, names map[string]string) map[string]error {
+func (o *orchestrator) wait(ctx context.Context, actions []*api.BackupRunAction) map[string]error {
 	failures := map[string]error{}
 	empty := map[string]int{}
 	failing := map[string]time.Time{}
@@ -613,7 +610,7 @@ func (o *orchestrator) wait(ctx context.Context, actions []*api.BackupRunAction,
 					running = append(running, action)
 					continue
 				}
-				state, lostErr := o.findLost(ctx, action, names[action.Host])
+				state, lostErr := o.findLost(ctx, action, o.backupNames[action.Host])
 				switch state {
 				case lostRunning:
 					empty[action.Host] = 0
@@ -676,7 +673,7 @@ func (o *orchestrator) findLost(ctx context.Context, action *api.BackupRunAction
 	}
 	where := ""
 	switch {
-	case strings.HasPrefix(action.Command, "create_remote"):
+	case strings.HasPrefix(action.Command, commandCreate):
 		where = "remote"
 	case strings.HasPrefix(action.Command, commandDownload):
 		where = "local"
@@ -684,21 +681,14 @@ func (o *orchestrator) findLost(ctx context.Context, action *api.BackupRunAction
 		return lostFailed, fmt.Errorf("%s: the sidecar restarted during %s, which it does not resume: the %s is partially applied",
 			action.Host, action.Command, o.spec.Operation)
 	}
-	if usable, err := o.usable(ctx, action.Host, where, name); (err == nil) && usable {
-		o.log.Info("%s: %s completed before the sidecar restarted", action.Host, action.Command)
-		return lostDone, nil
+	if rows, err := o.list(ctx, action.Host, where); err == nil {
+		if row := findBackup(rows, name); (row != nil) && !row.broken() {
+			o.log.Info("%s: %s completed before the sidecar restarted", action.Host, action.Command)
+			return lostDone, nil
+		}
 	}
 	return lostFailed, fmt.Errorf("%s: the sidecar restarted during %s and resumed nothing, the outcome is unknown", action.Host,
 		action.Command)
-}
-
-func (o *orchestrator) usable(ctx context.Context, host, location, name string) (bool, error) {
-	rows, err := o.list(ctx, host, location)
-	if err != nil {
-		return false, err
-	}
-	row := findBackup(rows, name)
-	return (row != nil) && !row.broken(), nil
 }
 
 func (o *orchestrator) actionTimeout() time.Duration {
@@ -714,19 +704,19 @@ func (o *orchestrator) runOne(ctx context.Context, step api.BackupRunStep, host,
 }
 
 func (o *orchestrator) deleteBackup(ctx context.Context, step api.BackupRunStep, host, location, name string) error {
-	command := commandDeleteLocal + " " + name
+	return o.runOne(ctx, step, host, deleteCommand(location, name), location == "remote")
+}
+
+func deleteCommand(location, name string) string {
 	if location == "remote" {
-		command = commandDeleteRemote + " " + name
+		return commandDeleteRemote + " " + name
 	}
-	return o.runOne(ctx, step, host, command, location == "remote")
+	return commandDeleteLocal + " " + name
 }
 
-// cleanup is bounded, so the run always ends, even if ctx is never canceled.
-func (o *orchestrator) cleanup(ctx context.Context, step api.BackupRunStep, host, name string) error {
-	return o.cleanupCommand(ctx, step, host, commandDeleteLocal+" "+name)
-}
-
-func (o *orchestrator) cleanupCommand(ctx context.Context, step api.BackupRunStep, host, command string) error {
+// cleanup deletes a backup as deleteBackup does, but is bounded, so the run always ends, even if ctx is never canceled.
+func (o *orchestrator) cleanup(ctx context.Context, step api.BackupRunStep, host, location, name string) error {
+	command := deleteCommand(location, name)
 	busy, err := o.selectBusy(ctx, host)
 	switch {
 	case err != nil:
@@ -739,10 +729,7 @@ func (o *orchestrator) cleanupCommand(ctx context.Context, step api.BackupRunSte
 		return fmt.Errorf("cannot read the time of ClickHouse: %s", describeQueryError(err))
 	}
 	action := api.BackupRunAction{Step: step, Host: host, Command: command, TimeFrom: timeFrom}
-	o.record(action)
-	o.log.Info("%s: %s", host, command)
-	o.eventf(core.EventTypeNormal, "OrchestratorCommand", "%s: %s", host, command)
-	pushErr := o.insertAction(ctx, host, command)
+	pushErr := o.executeCommand(ctx, action)
 	if errors.Is(pushErr, errSidecarBusy) {
 		return errors.New("the sidecar runs another command")
 	}
@@ -821,41 +808,6 @@ func (o *orchestrator) errorResponsesMax() int {
 
 func (o *orchestrator) sleep(ctx context.Context) bool {
 	return o.sleepFor(ctx, o.poll)
-}
-
-func (o *orchestrator) kill(ctx context.Context, host, command string) error {
-	kill := killCommand(command)
-	timeFrom, err := o.selectNow(ctx, host)
-	if err != nil {
-		return fmt.Errorf("cannot read the time of ClickHouse: %s", describeQueryError(err))
-	}
-	o.record(api.BackupRunAction{Step: stepKill, Host: host, Command: kill, TimeFrom: timeFrom})
-	o.log.Info("%s: %s", host, kill)
-	o.eventf(core.EventTypeNormal, "OrchestratorCommand", "%s: %s", host, kill)
-	pushErr := o.insertAction(ctx, host, kill)
-	polls := max(o.errorResponsesMax(), 1)
-	for attempt := range polls {
-		if (attempt > 0) && !o.sleep(ctx) {
-			return ctx.Err()
-		}
-		rows, err := o.selectActions(ctx, host, "status = 'in progress'")
-		if err != nil {
-			continue
-		}
-		if !slices.ContainsFunc(rows, func(row actionRow) bool { return row.running() && (row.Command == command) }) {
-			o.eventf(core.EventTypeNormal, "OrchestratorDeletionKilled", "%s: %s killed", host, command)
-			return nil
-		}
-	}
-	if pushErr != nil {
-		return fmt.Errorf("%s: %s", kill, describeQueryError(pushErr))
-	}
-	return fmt.Errorf("%s still runs %d polls after it was killed", command, polls)
-}
-
-// The sidecar splits the command like a shell, so the target command is quoted.
-func killCommand(command string) string {
-	return commandKill + ` "` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(command) + `"`
 }
 
 func (o *orchestrator) selectActions(ctx context.Context, host, where string) ([]actionRow, error) {
@@ -963,8 +915,8 @@ func (o *orchestrator) retry(ctx context.Context, host, what string, f func() er
 	announced := false
 	for {
 		err := f()
-		if (err == nil) || errors.Is(err, errSidecarBusy) {
-			return err
+		if err == nil {
+			return nil
 		}
 		if (ctx.Err() != nil) || o.bestEffort || (o.clock.Since(since) >= o.unreachableTimeout()) {
 			return fmt.Errorf("%s: cannot %s: %w", host, what, err)
@@ -996,6 +948,13 @@ func (o *orchestrator) recorded(step api.BackupRunStep, host, command string) *a
 	return nil
 }
 
+// commandNames tells whether the action ran on the host a command whose last word is the backup name.
+// A verb that is not empty must be the first word of the command.
+func commandNames(action api.BackupRunAction, host, verb, name string) bool {
+	fields := strings.Fields(action.Command)
+	return (action.Host == host) && (len(fields) > 1) && ((verb == "") || (fields[0] == verb)) && (fields[len(fields)-1] == name)
+}
+
 func (o *orchestrator) list(ctx context.Context, host, location string) ([]backupRow, error) {
 	var rows []backupRow
 	err := o.retry(ctx, host, "list the "+location+" backups", func() (err error) {
@@ -1021,7 +980,7 @@ func (o *orchestrator) selectBackups(ctx context.Context, host, location string)
 			created = time.Time{}
 		}
 		backups = append(backups, backupRow{
-			Name: text(row["name"]), Location: text(row["location"]), Required: text(row["required"]), Desc: text(row["desc"]),
+			Name: text(row["name"]), Required: text(row["required"]), Desc: text(row["desc"]),
 			DataSize: number(row["data_size"]), ObjectDiskSize: number(row["object_disk_size"]),
 			MetadataSize: number(row["metadata_size"]), RBACSize: number(row["rbac_size"]), Size: number(row["size"]),
 			Created: created.UTC(),

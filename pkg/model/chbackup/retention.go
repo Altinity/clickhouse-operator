@@ -16,7 +16,7 @@ package chbackup
 
 import (
 	"cmp"
-	"sort"
+	"slices"
 	"time"
 
 	api "github.com/altinity/clickhouse-operator/pkg/apis/clickhouse.altinity.com/v1"
@@ -74,7 +74,7 @@ type Retention struct {
 	Writing map[string]bool
 }
 
-// Zero Until means no end.
+// Zero Expires means no end.
 type HeldKey struct {
 	Key     string
 	Expires time.Time
@@ -93,23 +93,18 @@ type keyed struct {
 	key, name string
 }
 
-func WinnerEntry(entries []SlotEntry, tag string, tolerance int) (int, []int) {
+func WinnerEntry(entries []SlotEntry, tag string, tolerance int) int {
 	winner, weight := -1, 0.0
-	var matched []int
 	for i, entry := range entries {
-		if !SlotMatches(entry, tag, tolerance) {
-			continue
-		}
-		matched = append(matched, i)
-		if entry.Period.Weight() > weight {
+		if slotMatches(entry, tag, tolerance) && (entry.Period.Weight() > weight) {
 			winner, weight = i, entry.Period.Weight()
 		}
 	}
-	return winner, matched
+	return winner
 }
 
 // The tag may be up to tolerance seconds after the scheduled time. For a scheduled time in a DST gap, see inGapSlot.
-func SlotMatches(entry SlotEntry, tag string, tolerance int) bool {
+func slotMatches(entry SlotEntry, tag string, tolerance int) bool {
 	if entry.Period == api.BackupPeriodMinute {
 		return true
 	}
@@ -145,19 +140,13 @@ func SlotMatches(entry SlotEntry, tag string, tolerance int) bool {
 	case api.BackupPeriodWeekly:
 		return int(t.Weekday()) == entry.Day
 	case api.BackupPeriodMonthly:
-		last := time.Date(t.Year(), t.Month()+1, 0, 0, 0, 0, 0, time.UTC).Day()
-		return t.Day() == min(entry.Day, last)
+		return t.Day() == min(entry.Day, lastDayOfMonth(t))
 	}
 	return false
 }
 
 func IncrementalEntry(entries []SlotEntry) int {
-	for i, entry := range entries {
-		if entry.Incremental {
-			return i
-		}
-	}
-	return -1
+	return slices.IndexFunc(entries, func(entry SlotEntry) bool { return entry.Incremental })
 }
 
 func NewBackupSets() BackupSets {
@@ -166,9 +155,9 @@ func NewBackupSets() BackupSets {
 }
 
 // A backup empty on every host is never deleted. An incomplete one is deleted only after a newer complete one exists.
-func (r Retention) Plan(names []string, sets BackupSets) RetentionPlan {
+func (r Retention) Plan(sets BackupSets) RetentionPlan {
 	var ordered, incomplete []keyed
-	for _, name := range names {
+	for name := range sets.All {
 		key, _ := r.Naming.KeyTime(name, r.Prefix)
 		if !api.BackupTagValid(key) {
 			continue
@@ -245,11 +234,8 @@ func (r Retention) Plan(names []string, sets BackupSets) RetentionPlan {
 }
 
 func sortNewestFirst(backups []keyed) {
-	sort.SliceStable(backups, func(i, j int) bool {
-		if backups[i].key != backups[j].key {
-			return backups[i].key > backups[j].key
-		}
-		return backups[i].name > backups[j].name
+	slices.SortFunc(backups, func(a, b keyed) int {
+		return cmp.Or(cmp.Compare(b.key, a.key), cmp.Compare(b.name, a.name))
 	})
 }
 
@@ -267,7 +253,7 @@ func (r Retention) rulesKept(entries []SlotEntry, ordered []keyed) map[string]in
 			continue
 		}
 		for j, entry := range entries {
-			if SlotMatches(entry, b.key, r.Naming.Tolerance()) {
+			if slotMatches(entry, b.key, r.Naming.Tolerance()) {
 				counts[j]++
 				if counts[j] <= entry.Keep {
 					if by, found := kept[b.name]; !found || (by < 0) || (entry.Period.Weight() > entries[by].Period.Weight()) {
@@ -425,9 +411,7 @@ func IncrementalBase(naming BackupNaming, prefix string, required map[string]map
 // A pin without until (zero time) wins over other pins of the same backup.
 func PinnedKeys(naming BackupNaming, prefix string, keepBackups []api.BackupRetentionPin) map[string]time.Time {
 	pinned := map[string]time.Time{}
-	if naming.HoldsPrefix() {
-		// the names carry the prefix of the series
-	} else {
+	if !naming.holdsPrefix() {
 		prefix = ""
 	}
 	pin := func(key string, until time.Time) {
@@ -464,9 +448,10 @@ func later(a, b time.Time) time.Time {
 // "" and an unknown zone mean UTC.
 func SlotEntries(entries []api.BackupScheduleEntry, scheduleTime, zone string) []SlotEntry {
 	location := loadZone(zone)
+	scheduledHour, scheduledMinute, _ := api.ParseScheduleTime(scheduleTime)
 	var resolved []SlotEntry
 	for _, entry := range entries {
-		hour, minute, _ := api.ParseScheduleTime(scheduleTime)
+		hour, minute := scheduledHour, scheduledMinute
 		if entry.Period == api.BackupPeriodMinute {
 			hour, minute = 0, 0
 		}

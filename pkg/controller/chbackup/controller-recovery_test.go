@@ -81,7 +81,7 @@ func (f *recoveryFixture) setRestorePhase(name string, phase api.OperationPhase)
 	restore.Status.Phase = phase
 	restore.Status.BackupName = restore.Spec.BackupName
 	restore.Status.Clusters = []api.OperationClusterStatus{{Name: restore.Spec.Cluster, Phase: phase, Run: &api.BackupRunStatus{Operation: api.BackupRunOperationRestore}}}
-	op := newRestoreOperation(restore)
+	op := operation{&restore.Status.OperationStatus, restore.GetGeneration()}
 	switch phase {
 	case api.OperationPhaseCompleted:
 		op.setCondition(api.BackupConditionReady, meta.ConditionTrue, api.BackupReasonCompleted, "the restore completed")
@@ -151,8 +151,10 @@ func TestRecoveryPredicate(t *testing.T) {
 	require.False(t, predicate.Update(event.UpdateEvent{ObjectOld: completed, ObjectNew: completed}),
 		"status chatter would repeat every warning about the recovery")
 
+	// The recovery controller filters its events by WatchedNamespacePredicate
+	require.True(t, WatchedNamespacePredicate().Create(event.CreateEvent{Object: asks}))
 	watchOnly(t, "elsewhere")
-	require.False(t, predicate.Create(event.CreateEvent{Object: asks}), "only watched namespaces")
+	require.False(t, WatchedNamespacePredicate().Create(event.CreateEvent{Object: asks}), "only watched namespaces")
 }
 
 // The recovery is recorded once its restore has completed, not when it is created: a restore that
@@ -293,7 +295,7 @@ func TestRecoveryWarnsAboutARestoreThatChangedNothing(t *testing.T) {
 	f.setRestorePhase("demo-main-recovery", api.OperationPhaseFailed)
 	restore := f.restore("demo-main-recovery")
 	restore.Status.Clusters[0].Reason = api.BackupReasonFailedUnchanged
-	op := newRestoreOperation(restore)
+	op := operation{&restore.Status.OperationStatus, restore.GetGeneration()}
 	op.setCondition(api.BackupConditionReady, meta.ConditionFalse, api.BackupReasonFailedUnchanged, "refusing")
 	require.NoError(t, f.client.Status().Update(context.Background(), restore))
 

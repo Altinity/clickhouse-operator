@@ -33,7 +33,7 @@ const (
 
 // copySpec is the spec of a restore of a shard of three replicas, h0 h1 h2, and of a shard of one, h3.
 func copySpec(copies bool) *model.RunSpec {
-	return &model.RunSpec{Operation: api.BackupRunOperationRestore, Cluster: "main", BackupName: "b1",
+	return &model.RunSpec{Operation: api.BackupRunOperationRestore, BackupName: "b1",
 		SchemaHosts: []string{"h0", "h1", "h2", "h3"}, DataHosts: []string{"h0", "h3"}, ValidateTopology: true,
 		ReplicatedCopyToDetached: copies, ResumeDownload: true}
 }
@@ -183,8 +183,8 @@ func TestRestoreResumesInTheMiddleOfTheCopyToDetached(t *testing.T) {
 // with the replicas copying the data, deletes it and downloads the backup whole.
 func TestRestoreDownloadsWholeTheSchemaCopiesOfAnEarlierRun(t *testing.T) {
 	ch := copySidecars()
-	ch.hosts["h0"].local = []backupRow{{Name: "b1", Location: "local", DataSize: 1, MetadataSize: 1}}
-	ch.hosts["h1"].local = []backupRow{{Name: "b1", Location: "local", MetadataSize: 1}}
+	ch.hosts["h0"].local = []backupRow{{Name: "b1", DataSize: 1, MetadataSize: 1}}
+	ch.hosts["h1"].local = []backupRow{{Name: "b1", MetadataSize: 1}}
 	spec := copySpec(true)
 	spec.PreviousActions = []api.BackupRunAction{
 		{Step: stepDownload, Host: "h0", Command: "download --hardlink-exists-files b1", TimeFrom: "2026-11-11 00:00:00"},

@@ -18,7 +18,6 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
-	"k8s.io/utils/ptr"
 
 	api "github.com/altinity/clickhouse-operator/pkg/apis/clickhouse.altinity.com/v1"
 	model "github.com/altinity/clickhouse-operator/pkg/model/chbackup"
@@ -42,9 +41,9 @@ func foreignRestoreSpec() *model.RunSpec {
 				{Name: "h0", Macros: map[string]string{model.MacroReplica: "h0"}},
 				{Name: "h1", Macros: map[string]string{model.MacroReplica: "h1"}},
 			},
-			Settings: map[string]*string{
-				"REMOTE_STORAGE": ptr.To("s3"), "S3_BUCKET": ptr.To("bucket"),
-				"S3_PATH": ptr.To("backups/{installation}/{cluster}"), "S3_OBJECT_DISK_PATH": ptr.To("objects/{installation}/{cluster}"),
+			Settings: map[string]string{
+				"REMOTE_STORAGE": "s3", "S3_BUCKET": "bucket",
+				"S3_PATH": "backups/{installation}/{cluster}", "S3_OBJECT_DISK_PATH": "objects/{installation}/{cluster}",
 			},
 		}},
 	}
@@ -67,7 +66,7 @@ func earlierDownloads(command string, hosts ...string) []api.BackupRunAction {
 // host its earlier run downloaded nothing on gets the copy of the schema as ever, deleted before the download.
 func TestRestoreRerunFromAnotherInstallationResumesItsDownload(t *testing.T) {
 	ch := newFakeClickHouse("h0", "h1")
-	ch.hosts["h0"].local = []backupRow{{Name: "b1", Location: "local", Desc: "broken (can't stat metadata.json)"}}
+	ch.hosts["h0"].local = []backupRow{{Name: "b1", Desc: "broken (can't stat metadata.json)"}}
 	spec := foreignRestoreSpec()
 	spec.PreviousActions = earlierDownloads(foreignDownload, "h0")
 	outcome, status, events := runOf(t, ch, spec, nil)
@@ -90,7 +89,7 @@ func TestRestoreRerunFromAnotherInstallationResumesItsDownload(t *testing.T) {
 
 	// A copy no run of the restore downloaded is refused as ever
 	foreign := newFakeClickHouse("h0", "h1")
-	foreign.hosts["h1"].local = []backupRow{{Name: "b1", Location: "local", Desc: "broken (can't stat metadata.json)"}}
+	foreign.hosts["h1"].local = []backupRow{{Name: "b1", Desc: "broken (can't stat metadata.json)"}}
 	outcome, _, _ = runOf(t, foreign, spec, nil)
 	require.True(t, outcome.failed)
 	require.Contains(t, outcome.message, "preflight failed: h1 holds a local copy of b1")
@@ -101,7 +100,7 @@ func TestRestoreRerunFromAnotherInstallationResumesItsDownload(t *testing.T) {
 // earlier run downloaded before its preflight, and downloads the backup again from scratch.
 func TestRestoreRerunFromAnotherInstallationStartsOver(t *testing.T) {
 	ch := newFakeClickHouse("h0", "h1")
-	ch.hosts["h0"].local = []backupRow{{Name: "b1", Location: "local", Desc: "broken (can't stat metadata.json)"}}
+	ch.hosts["h0"].local = []backupRow{{Name: "b1", Desc: "broken (can't stat metadata.json)"}}
 	spec := foreignRestoreSpec()
 	spec.ResumeDownload = false
 	spec.PreviousActions = earlierDownloads(foreignDownload, "h0")
@@ -129,8 +128,8 @@ func TestRestoreRerunStartsOverWithoutResumeDownload(t *testing.T) {
 		for _, host := range []string{"h0", "h1"} {
 			ch.hosts[host].remote = []backupRow{{Name: "b1", DataSize: 1, MetadataSize: 1}}
 		}
-		ch.hosts["h0"].local = []backupRow{{Name: "b1", Location: "local", Desc: "broken (can't stat metadata.json)"}}
-		ch.hosts["h1"].local = []backupRow{{Name: "b1", Location: "local", DataSize: 100, MetadataSize: 10}}
+		ch.hosts["h0"].local = []backupRow{{Name: "b1", Desc: "broken (can't stat metadata.json)"}}
+		ch.hosts["h1"].local = []backupRow{{Name: "b1", DataSize: 100, MetadataSize: 10}}
 		return ch
 	}
 	spec := restoreSpec("h0", "h1")

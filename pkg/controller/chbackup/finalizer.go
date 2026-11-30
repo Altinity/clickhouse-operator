@@ -42,20 +42,13 @@ const (
 
 const stoppingRequeueInterval = time.Second
 
-type deletionNotices struct {
-	announced sync.Map
-}
-
-var deletions = &deletionNotices{}
+// deletionNotices holds, by owner UID and step, the deletion steps announced, so each is announced once.
+var deletionNotices sync.Map
 
 type deletionLeft struct {
 	cluster string
 	hosts   []api.BackupRunHost
 	why     string
-}
-
-type deletionGivenUp struct {
-	why string
 }
 
 // The patch carries the read resourceVersion, so it never overwrites a concurrent finalizer change.
@@ -85,10 +78,10 @@ func (c *BackupController) finalize(ctx context.Context, chb *api.ClickHouseBack
 	if chb.Status.Phase == api.OperationPhaseCompleted {
 		c.info(chb, a.EventActionDelete, reasonDeletionRemoteBackupKept, "backup %s completed: its deletion keeps the remote "+
 			"backup, which the retention of its schedule or a delete by hand removes", name)()
-		return ctrl.Result{}, c.removeFinalizer(ctx, chb, backupFinalizer)
+		return ignoreConflict(c.removeFinalizer(ctx, chb, backupFinalizer))
 	}
 	if runs.stopOwner(kind, uid) {
-		if deletions.once(chb, "stopping") {
+		if firstDeletionNotice(chb, "stopping") {
 			c.info(chb, a.EventActionDelete, reasonDeletionStoppingRuns, "backup %s is deleted unfinished: its runs stop, then its "+
 				"commands are killed and what it left is deleted", name)()
 		}
@@ -111,15 +104,15 @@ func (c *BackupController) finalize(ctx context.Context, chb *api.ClickHouseBack
 		key := runKeyOf(chb, kind, cluster.Name, api.BackupRunOperationDelete)
 		run := runs.get(key)
 		if run == nil {
+			var givenUp string
 			var err error
-			run, err = c.startDeletion(ctx, chb, cluster.Name, key, hosts, targets)
-			var given *deletionGivenUp
+			run, givenUp, err = c.startDeletion(ctx, chb, cluster.Name, key, hosts, targets)
 			switch {
-			case errors.As(err, &given):
-				left = append(left, deletionLeft{cluster: cluster.Name, hosts: hosts, why: given.why})
-				continue
 			case err != nil:
 				return ctrl.Result{}, err
+			case givenUp != "":
+				left = append(left, deletionLeft{cluster: cluster.Name, hosts: hosts, why: givenUp})
+				continue
 			}
 		}
 		outcome, finished := run.finished()
@@ -143,11 +136,7 @@ func (c *BackupController) finalize(ctx context.Context, chb *api.ClickHouseBack
 				told = append(told, fmt.Sprintf("cluster %s: %s", l.cluster, l.why))
 				continue
 			}
-			var names []string
-			for _, host := range l.hosts {
-				names = append(names, host.Host+"="+host.Backup)
-			}
-			told = append(told, fmt.Sprintf("cluster %s, left on %s: %s", l.cluster, strings.Join(names, " "), l.why))
+			told = append(told, fmt.Sprintf("cluster %s, left on %s: %s", l.cluster, hostBackupPairs(l.hosts), l.why))
 		}
 		c.warning(chb, a.EventActionDelete, reasonDeletionLeftover, "backup %s is deleted unfinished, leaving what it made: %s; "+
 			"%s on each host", name, strings.Join(told, "; "), deleteBackupByHand(name))()
@@ -158,7 +147,7 @@ func (c *BackupController) finalize(ctx context.Context, chb *api.ClickHouseBack
 		c.info(chb, a.EventActionDelete, reasonDeletionCleanedUp, "backup %s is deleted unfinished: it sent no command to any sidecar",
 			name)()
 	}
-	return ctrl.Result{}, c.removeFinalizer(ctx, chb, backupFinalizer)
+	return ignoreConflict(c.removeFinalizer(ctx, chb, backupFinalizer))
 }
 
 func (r *reconciler) removeFinalizer(ctx context.Context, obj client.Object, finalizer string) error {
@@ -170,24 +159,41 @@ func (r *reconciler) removeFinalizer(ctx context.Context, obj client.Object, fin
 	if err := r.Patch(ctx, obj, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
 		return client.IgnoreNotFound(err)
 	}
-	deletions.forget(obj)
+	forgetDeletionNotices(obj)
 	runs.forgetOwner(r.kind, obj.GetUID())
 	return nil
 }
 
-func (d *deletionNotices) forget(obj client.Object) {
+// forgetDeletionNotices drops the deletion steps announced of an object that is gone.
+func forgetDeletionNotices(obj client.Object) {
 	prefix := string(obj.GetUID()) + "/"
-	d.announced.Range(func(key, _ any) bool {
+	deletionNotices.Range(func(key, _ any) bool {
 		if strings.HasPrefix(key.(string), prefix) {
-			d.announced.Delete(key)
+			deletionNotices.Delete(key)
 		}
 		return true
 	})
 }
 
-func (d *deletionNotices) once(obj client.Object, step string) bool {
-	_, loaded := d.announced.LoadOrStore(string(obj.GetUID())+"/"+step, true)
+// firstDeletionNotice records a deletion step of an object as announced, and reports whether it was not before.
+func firstDeletionNotice(obj client.Object, step string) bool {
+	_, loaded := deletionNotices.LoadOrStore(string(obj.GetUID())+"/"+step, true)
 	return !loaded
+}
+
+// deletionNoticeGiven reports whether a deletion step of an object was announced.
+func deletionNoticeGiven(obj client.Object, step string) bool {
+	_, found := deletionNotices.Load(string(obj.GetUID()) + "/" + step)
+	return found
+}
+
+// hostBackupPairs names the backups a deletion deletes on their hosts in a message, as host=backup.
+func hostBackupPairs(hosts []api.BackupRunHost) string {
+	var names []string
+	for _, host := range hosts {
+		names = append(names, host.Host+"="+host.Backup)
+	}
+	return strings.Join(names, " ")
 }
 
 // unfinishedHosts returns none when the run sent no command: a backup of that name belongs to another backup.
@@ -238,6 +244,7 @@ func hostsOfInsertedCommands(chb *api.ClickHouseBackup, cluster *api.OperationCl
 	return hosts
 }
 
+// startDeletion starts the run that deletes what a backup left on a cluster, or tells why the deletion is given up there.
 func (c *BackupController) startDeletion(
 	ctx context.Context,
 	chb *api.ClickHouseBackup,
@@ -245,13 +252,13 @@ func (c *BackupController) startDeletion(
 	key runKey,
 	hosts []api.BackupRunHost,
 	targets *targetResolver,
-) (*run, error) {
+) (*run, string, error) {
 	target, wait, err := targets.forCluster(cluster)
 	switch {
 	case err != nil:
-		return nil, err
+		return nil, "", err
 	case wait != nil:
-		return nil, &deletionGivenUp{why: wait.message}
+		return nil, wait.message, nil
 	}
 	spec := model.BackupRunSpec(chb, target.topology)
 	spec.Operation = api.BackupRunOperationDelete
@@ -263,19 +270,15 @@ func (c *BackupController) startDeletion(
 	run, err := runs.start(key, chb.TargetInstallation(), chb, spec, status, c.clock.Now(), 0, c.postRunEvent)
 	switch {
 	case errors.Is(err, errNoClickHouseAccess):
-		return nil, &deletionGivenUp{why: err.Error()}
+		return nil, err.Error(), nil
 	case err != nil:
-		return nil, err
+		return nil, "", err
 	}
-	if deletions.once(chb, "cleanup/"+cluster) {
-		var names []string
-		for _, host := range hosts {
-			names = append(names, host.Host+"="+host.Backup)
-		}
+	if firstDeletionNotice(chb, "cleanup/"+cluster) {
 		c.info(chb, a.EventActionDelete, reasonDeletionCleanup, "backup %s is deleted unfinished: killing its commands and "+
-			"deleting what it left on cluster %s, %s", chb.Status.BackupName, cluster, strings.Join(names, " "))()
+			"deleting what it left on cluster %s, %s", chb.Status.BackupName, cluster, hostBackupPairs(hosts))()
 	}
-	return run, nil
+	return run, "", nil
 }
 
 // A running restore run is never killed. The restore goes when no run runs.
@@ -309,7 +312,7 @@ func (c *RestoreController) finalize(ctx context.Context, cur *api.ClickHouseRes
 				"deletion; a restore is never killed, and what it downloaded stays", restoredBackupName(next),
 			strings.Join(running, ", ")))
 	}
-	if deletions.made(next, "waiting") {
+	if deletionNoticeGiven(next, "waiting") {
 		out.add(c.info(next, a.EventActionDelete, reasonDeletionRunFinished, "the restore run finished, the deleted restore of "+
 			"backup %s goes", restoredBackupName(next)))
 	}
@@ -329,9 +332,9 @@ func (r *reconciler) commitWaiting(
 	out announcements,
 	waiting func(),
 ) (ctrl.Result, error) {
-	if !deletions.made(obj, "waiting") {
+	if !deletionNoticeGiven(obj, "waiting") {
 		announce := func() {
-			if deletions.once(obj, "waiting") {
+			if firstDeletionNotice(obj, "waiting") {
 				waiting()
 			}
 		}
@@ -342,11 +345,6 @@ func (r *reconciler) commitWaiting(
 		}
 	}
 	return r.commitStatus(ctx, obj, changed, result, out)
-}
-
-func (d *deletionNotices) made(obj client.Object, step string) bool {
-	_, found := d.announced.Load(string(obj.GetUID()) + "/" + step)
-	return found
 }
 
 func (c *ScheduleController) finalize(ctx context.Context, cur *api.ClickHouseBackupSchedule) (ctrl.Result, error) {
@@ -369,15 +367,11 @@ func (c *ScheduleController) finalize(ctx context.Context, cur *api.ClickHouseBa
 			reasonDeletionWaitingForRun, "schedule is deleted while it runs on cluster(s) %s: it starts no run more, and goes "+
 				"once the runs in progress, retention included, finish", strings.Join(clusters, ", ")))
 	}
-	if deletions.made(next, "waiting") {
+	if deletionNoticeGiven(next, "waiting") {
 		out.add(c.info(next, a.EventActionDelete, reasonDeletionRunFinished, "the runs of the deleted schedule finished, it goes"))
 	}
 	if result, err := c.commitStatus(ctx, next, changed, ctrl.Result{}, out); (err != nil) || result.Requeue {
 		return result, err
 	}
 	return ignoreConflict(c.removeFinalizer(ctx, next, scheduleFinalizer))
-}
-
-func (d *deletionGivenUp) Error() string {
-	return d.why
 }

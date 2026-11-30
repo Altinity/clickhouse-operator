@@ -188,27 +188,14 @@ func (spec *ClickHouseRestoreSpec) Validate() error {
 
 // ClickHouseRestoreStatus defines the observed state of a ClickHouseRestore.
 type ClickHouseRestoreStatus struct {
-	Phase OperationPhase `json:"phase,omitempty" yaml:"phase,omitempty"`
+	OperationStatus `json:",inline" yaml:",inline"`
+
 	// BackupName is recorded when the restore starts, so a later spec edit does not change it.
 	BackupName string `json:"backupName,omitempty" yaml:"backupName,omitempty"`
 	// Cluster is the cluster spec.cluster named when the restore was validated, empty for a restore of every
 	// backup-enabled cluster. What the restore holds and whether it restores access entities follow it,
 	// whatever the spec names later.
 	Cluster string `json:"cluster,omitempty" yaml:"cluster,omitempty"`
-	// Clusters are the clusters the restore targets, resolved once it is validated, and its state on each.
-	// +listType=map
-	// +listMapKey=name
-	Clusters  []OperationClusterStatus `json:"clusters,omitempty" yaml:"clusters,omitempty"`
-	StartTime *meta.Time               `json:"startTime,omitempty" yaml:"startTime,omitempty"`
-	// CompletionTime is when the restore finished on every cluster.
-	CompletionTime *meta.Time `json:"completionTime,omitempty" yaml:"completionTime,omitempty"`
-	// DurationSeconds is the restore duration in seconds (completion - start).
-	DurationSeconds int64 `json:"durationSeconds,omitempty" yaml:"durationSeconds,omitempty"`
-	// Conditions represent the latest available observations of the restore state.
-	Conditions   []meta.Condition    `json:"conditions,omitempty" yaml:"conditions,omitempty"`
-	PreviousRuns []BackupPreviousRun `json:"previousRuns,omitempty" yaml:"previousRuns,omitempty"`
-
-	BackupTaskStatus `json:",inline" yaml:",inline"`
 }
 
 // +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object

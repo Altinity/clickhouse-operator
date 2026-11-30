@@ -29,9 +29,13 @@ var pinTagRegexp = regexp.MustCompile(`[0-9]{8}T?[0-9]{6}`)
 
 // t is in the schedule time zone. Only its hour, minute, weekday and day of month count.
 func MatchingEntries(entries []api.BackupScheduleEntry, scheduleTime string, t time.Time) []api.BackupScheduleEntry {
+	hour, minute, err := api.ParseScheduleTime(scheduleTime)
+	if err != nil {
+		return nil
+	}
 	var matched []api.BackupScheduleEntry
 	for _, entry := range entries {
-		if matches(entry, scheduleTime, t) {
+		if matches(entry, hour, minute, t) {
 			matched = append(matched, entry)
 		}
 	}
@@ -39,11 +43,7 @@ func MatchingEntries(entries []api.BackupScheduleEntry, scheduleTime string, t t
 }
 
 // t is in the schedule time zone.
-func matches(entry api.BackupScheduleEntry, scheduleTime string, t time.Time) bool {
-	hour, minute, err := api.ParseScheduleTime(scheduleTime)
-	if err != nil {
-		return false
-	}
+func matches(entry api.BackupScheduleEntry, hour, minute int, t time.Time) bool {
 	if entry.Period == api.BackupPeriodMinute {
 		return true
 	}
@@ -116,7 +116,7 @@ func lastDayOfMonth(t time.Time) int {
 func NextScheduleTime(entries []api.BackupScheduleEntry, scheduleTime string, tz *time.Location, now time.Time) time.Time {
 	var next time.Time
 	for _, entry := range entries {
-		if slot := NextSlot(entry, scheduleTime, tz, now); !slot.IsZero() && (next.IsZero() || slot.Before(next)) {
+		if slot := nextSlot(entry, scheduleTime, tz, now); !slot.IsZero() && (next.IsZero() || slot.Before(next)) {
 			next = slot
 		}
 	}
@@ -124,7 +124,7 @@ func NextScheduleTime(entries []api.BackupScheduleEntry, scheduleTime string, tz
 }
 
 // scheduleTime is spec.time. tz nil means UTC. An invalid time gives the zero time.
-func NextSlot(entry api.BackupScheduleEntry, scheduleTime string, tz *time.Location, now time.Time) time.Time {
+func nextSlot(entry api.BackupScheduleEntry, scheduleTime string, tz *time.Location, now time.Time) time.Time {
 	if tz == nil {
 		tz = time.UTC
 	}
@@ -142,16 +142,14 @@ func NextSlot(entry api.BackupScheduleEntry, scheduleTime string, tz *time.Locat
 		}
 		return slot
 	case api.BackupPeriodHour:
-		if latest := LatestSlot(entry, scheduleTime, tz, now); !latest.IsZero() {
-			slot := latest.Add(time.Hour)
-			for {
-				if _, _, repeated := secondOccurrence(slot); !repeated {
-					break
-				}
-				slot = slot.Add(time.Hour)
+		slot := LatestSlot(entry, scheduleTime, tz, now).Add(time.Hour)
+		for {
+			if _, _, repeated := secondOccurrence(slot); !repeated {
+				break
 			}
-			return slot
+			slot = slot.Add(time.Hour)
 		}
+		return slot
 	case api.BackupPeriod6Hours:
 		for day := 0; day <= 1; day++ {
 			for k := 0; k <= 3; k++ {
@@ -268,11 +266,7 @@ func firstOccurrence(t time.Time) time.Time {
 // A day past the month end becomes the last day.
 func monthlySlot(year int, month time.Month, day, hour, minute int, tz *time.Location) time.Time {
 	first := time.Date(year, month, 1, 0, 0, 0, 0, tz)
-	last := time.Date(first.Year(), first.Month()+1, 0, 0, 0, 0, 0, tz).Day()
-	if day > last {
-		day = last
-	}
-	return firstOccurrence(time.Date(first.Year(), first.Month(), day, hour, minute, 0, 0, tz))
+	return firstOccurrence(time.Date(first.Year(), first.Month(), min(day, lastDayOfMonth(first)), hour, minute, 0, 0, tz))
 }
 
 // With onScheduleChange Hold, a change saves the old entries, so retention keeps their backups.
@@ -300,7 +294,7 @@ func TrackScheduleRetention(chbs *api.ClickHouseBackupSchedule, now time.Time) s
 		change.Expires = formatHeldUntil(entriesExpiry(changed, change.Schedules))
 		status.Previous = append(status.Previous, change)
 	}
-	status.AppliedSchedules = slices.Clone(chbs.Spec.DeepCopy().Schedules)
+	status.AppliedSchedules = chbs.Spec.DeepCopy().Schedules
 	status.AppliedTime = chbs.Spec.Time
 	status.AppliedTimeZone = chbs.Spec.TimeZone
 	if release, err := time.Parse(time.RFC3339, chbs.Spec.Retention.GetReleaseHeld()); err == nil {
@@ -314,14 +308,18 @@ func TrackScheduleRetention(chbs *api.ClickHouseBackupSchedule, now time.Time) s
 			Expires: formatHeldUntil(later(status.Previous[0].HeldUntil(), status.Previous[1].HeldUntil()))}
 		status.Previous = append([]api.RetiredScheduleRules{merged}, status.Previous[2:]...)
 	}
+	pointAtLatestChange(status)
+	return held
+}
+
+// pointAtLatestChange sets ChangeID to the latest held change, empty and no Previous without one.
+func pointAtLatestChange(status *api.ScheduleRetentionStatus) {
 	status.ChangeID = ""
-	if len(status.Previous) > 0 {
-		status.ChangeID = status.Previous[len(status.Previous)-1].ChangeID
-	}
 	if len(status.Previous) == 0 {
 		status.Previous = nil
+		return
 	}
-	return held
+	status.ChangeID = status.Previous[len(status.Previous)-1].ChangeID
 }
 
 // A change of this string is a schedule change.
@@ -364,12 +362,7 @@ func ExpireScheduleRetention(chbs *api.ClickHouseBackupSchedule, now time.Time) 
 			expired = append(expired, change.ChangeID)
 			return true
 		})
-		status.ChangeID = ""
-		if len(status.Previous) > 0 {
-			status.ChangeID = status.Previous[len(status.Previous)-1].ChangeID
-		} else {
-			status.Previous = nil
-		}
+		pointAtLatestChange(status)
 	}
 	for i := range chbs.Status.Clusters {
 		cluster := &chbs.Status.Clusters[i]
