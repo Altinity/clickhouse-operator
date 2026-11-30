@@ -98,7 +98,7 @@ func (n Naming) HostName(host, key, prefix string) (string, error) {
 	return name, nil
 }
 
-// With a template, the value can be a full name or only the tag.
+// Key With a template, the value can be a full name or only the tag.
 func (n Naming) Key(field, value, prefix string) (key, namingPrefix string, err error) {
 	if !n.IsTemplate() {
 		return value, prefix, nil

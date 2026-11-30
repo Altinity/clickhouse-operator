@@ -63,7 +63,7 @@ func TestOrchestratorDropsOnlyTheLocalCopyOfAFailedBackup(t *testing.T) {
 	require.Contains(t, eventsOf(events, "OrchestratorFailedBackupRemoteLeft")[0], "retention")
 }
 
-// A failed backup whose sidecar refuses the delete of its local copy as busy leaves it at once, with a Warning that
+// A failed backup whose sidecar refuses to delete of its local copy as busy leaves it at once, with a Warning that
 // tells how to delete it, and the run ends.
 func TestOrchestratorLeavesTheFailedBackupOfABusySidecar(t *testing.T) {
 	ch := newFakeClickHouse("h0", "h1")

@@ -383,9 +383,9 @@ func TestDeletedScheduleStartsNoSlotAndWaitsForItsRun(t *testing.T) {
 func TestKillCommandQuotesTheCommand(t *testing.T) {
 	require.Equal(t, `kill "create_remote --rbac b1"`, killCommand("create_remote --rbac b1"))
 	require.Equal(t, `kill "upload --env=X=\"a\\b\" b1"`, killCommand(`upload --env=X="a\b" b1`))
-	require.True(t, namesBackup("create_remote --rbac --diff-from-remote=b0 b1", "b1"))
-	require.False(t, namesBackup("create_remote --rbac --diff-from-remote=b1 b2", "b1"), "a base is no backup of the deletion")
-	require.False(t, namesBackup("b1", "b1"))
+	require.True(t, isCommandContainsBackupName("create_remote --rbac --diff-from-remote=b0 b1", "b1"))
+	require.False(t, isCommandContainsBackupName("create_remote --rbac --diff-from-remote=b1 b2", "b1"), "a base is no backup of the deletion")
+	require.False(t, isCommandContainsBackupName("b1", "b1"))
 }
 
 // A run that did not record its hosts yet cleans up what it may have sent a command to: the hosts it inserted a command

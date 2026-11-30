@@ -568,7 +568,7 @@ func (o *orchestrator) writing(ctx context.Context, sets model.BackupSets, made 
 
 func writes(command, name string) bool {
 	verb, _, _ := strings.Cut(strings.TrimSpace(command), " ")
-	return ((verb == strings.Fields(commandCreateRemote)[0]) || (verb == commandUpload)) && namesBackup(command, name)
+	return ((verb == strings.Fields(commandCreateRemote)[0]) || (verb == commandUpload)) && isCommandContainsBackupName(command, name)
 }
 
 func (o *orchestrator) retention(ctx context.Context) {

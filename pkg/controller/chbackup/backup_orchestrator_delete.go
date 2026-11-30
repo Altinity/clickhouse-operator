@@ -71,7 +71,7 @@ func (o *orchestrator) deleteFrom(ctx context.Context, host, name string, delete
 	}
 	for _, row := range rows {
 		// Never kill a command of another backup or tool. The delete that follows is then refused.
-		if !row.running() || !namesBackup(row.Command, name) {
+		if !row.running() || !isCommandContainsBackupName(row.Command, name) {
 			continue
 		}
 		if err := o.kill(ctx, host, row.Command); err != nil {
@@ -108,7 +108,7 @@ func (o *orchestrator) deleteFrom(ctx context.Context, host, name string, delete
 	return false, nil
 }
 
-func namesBackup(command, name string) bool {
+func isCommandContainsBackupName(command, name string) bool {
 	fields := strings.Fields(command)
 	return (len(fields) > 1) && slices.Contains(fields[1:], name)
 }
