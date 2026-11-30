@@ -22,7 +22,6 @@ import (
 	"os"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 	core "k8s.io/api/core/v1"
@@ -98,12 +97,9 @@ func (f *fakeCR) StatusUpdate(context.Context, api.ICustomResource, types.Update
 	return nil
 }
 
-const (
-	// testStorageSecret is the storage Secret of the backup-enabled clusters of the tests, without
-	// which their backup stays off
-	testStorageSecret = "s3-credentials"
-	// testStorage is the backup storage of the test installation, whose Secret is testStorageSecret
-)
+// testStorageSecret is the storage Secret of the backup-enabled clusters of the tests, without
+// which their backup stays off
+const testStorageSecret = "s3-credentials"
 
 func backupCluster(name string, shards int, enabled bool) *api.Cluster {
 	return &api.Cluster{
@@ -114,13 +110,6 @@ func backupCluster(name string, shards int, enabled bool) *api.Cluster {
 			StorageConfig: api.NewStorageConfig(testStorageSecret, "config.yml"),
 		},
 	}
-}
-
-// lackingCluster is a cluster that turns backup on without a storage, which leaves its backup off.
-func lackingCluster(name string, shards int) *api.Cluster {
-	cluster := backupCluster(name, shards, true)
-	cluster.Backup.StorageConfig = nil
-	return cluster
 }
 
 // installation returns a CHI whose last reconcile completed with the given clusters, with the
@@ -165,16 +154,6 @@ func twoClusters(t *testing.T, status string) *api.ClickHouseInstallation {
 
 func readyInstallation(t *testing.T) *api.ClickHouseInstallation {
 	return installation(t, api.StatusCompleted, backupCluster("main", 2, true))
-}
-
-// stoppedInstallations returns a ready installation stopped by its spec, and one whose spec no
-// longer stops it while the state of its last completed reconcile still does.
-func stoppedInstallations(t *testing.T) map[string]*api.ClickHouseInstallation {
-	stopped := readyInstallation(t)
-	stopped.Spec.Stop = types.NewStringBool(true)
-	starting := readyInstallation(t)
-	starting.GetAncestorT().Spec.Stop = types.NewStringBool(true)
-	return map[string]*api.ClickHouseInstallation{"stopped": stopped, "still stopped": starting}
 }
 
 func newScheme(t *testing.T) *apiMachinery.Scheme {
@@ -267,38 +246,6 @@ func eventMessagesOfType(t *testing.T, c client.Client, reason, eventType string
 		}
 	}
 	return messages
-}
-
-// outcome is a value a last-outcome gauge of a cluster of an installation is set to.
-type outcome struct {
-	namespace string
-	chi       string
-	cluster   string
-	at        int64
-}
-
-// outcomes collects what the controllers set the last-outcome gauges to.
-type outcomes struct {
-	successes []outcome
-	failures  []outcome
-}
-
-// captureOutcomes collects what the controllers set the last-outcome gauges to for the duration of
-// the test.
-func captureOutcomes(t *testing.T) *outcomes {
-	t.Helper()
-	captured := &outcomes{}
-	savedSuccess, savedFailure := reportSuccess, reportFailure
-	reportSuccess = func(_ context.Context, namespace, chi, cluster string, at time.Time) {
-		captured.successes = append(captured.successes, outcome{namespace: namespace, chi: chi, cluster: cluster, at: at.Unix()})
-	}
-	reportFailure = func(_ context.Context, namespace, chi, cluster string, at time.Time) {
-		captured.failures = append(captured.failures, outcome{namespace: namespace, chi: chi, cluster: cluster, at: at.Unix()})
-	}
-	t.Cleanup(func() {
-		reportSuccess, reportFailure = savedSuccess, savedFailure
-	})
-	return captured
 }
 
 // eventCount counts the events with the given reason.
