@@ -54,6 +54,11 @@ type reconciler struct {
 	clock clock.PassiveClock
 }
 
+// announcements are the events and metrics of a status transition. They are emitted only after
+// the status write that makes the transition has succeeded: a write lost to a conflict is redone
+// by the next reconcile, which would otherwise announce the same transition twice.
+type announcements []func()
+
 func newReconciler(
 	c client.Client,
 	apiReader client.Reader,
@@ -86,44 +91,6 @@ func (r *reconciler) skip(ctx context.Context, namespace string) bool {
 	return false
 }
 
-// The cache can lag behind a new object, and a false "not found" would create a duplicate.
-func (r *reconciler) getConfirmed(ctx context.Context, key client.ObjectKey, obj client.Object) error {
-	err := r.Get(ctx, key, obj)
-	if apiErrors.IsNotFound(err) {
-		err = r.apiReader.Get(ctx, key, obj)
-	}
-	return err
-}
-
-// meta names obj in log lines, which have no notion of the backup kinds.
-func (r *reconciler) meta(obj meta.Object) string {
-	return fmt.Sprintf("%s:%s/%s", r.kind, obj.GetNamespace(), obj.GetName())
-}
-
-// announcements are the events and metrics of a status transition. They are emitted only after
-// the status write that makes the transition has succeeded: a write lost to a conflict is redone
-// by the next reconcile, which would otherwise announce the same transition twice.
-type announcements []func()
-
-func (out *announcements) add(f func()) {
-	*out = append(*out, f)
-}
-
-func (out announcements) emit() {
-	for _, f := range out {
-		f()
-	}
-}
-
-// info returns an announcement that logs and emits an informational event on obj.
-func (r *reconciler) info(obj meta.Object, action, reason, format string, args ...any) func() {
-	return func() {
-		message := fmt.Sprintf(format, args...)
-		log.V(1).M(r.meta(obj)).Info(message)
-		r.events.EventInfo(obj, action, reason, message)
-	}
-}
-
 // warning returns an announcement that logs and emits a warning event on obj.
 func (r *reconciler) warning(obj meta.Object, action, reason, format string, args ...any) func() {
 	return func() {
@@ -131,6 +98,11 @@ func (r *reconciler) warning(obj meta.Object, action, reason, format string, arg
 		log.V(1).M(r.meta(obj)).Warning(message)
 		r.events.EventWarning(obj, action, reason, message)
 	}
+}
+
+// meta names obj in log lines, which have no notion of the backup kinds.
+func (r *reconciler) meta(obj meta.Object) string {
+	return fmt.Sprintf("%s:%s/%s", r.kind, obj.GetNamespace(), obj.GetName())
 }
 
 // commitStatus writes the status of obj when it changed, then emits the announcements of the
@@ -155,6 +127,12 @@ func (r *reconciler) commitStatus(
 	}
 	out.emit()
 	return result, nil
+}
+
+func (out announcements) emit() {
+	for _, f := range out {
+		f()
+	}
 }
 
 func (r *reconciler) announcePhase(obj meta.Object, previous, phase api.OperationPhase, conditions []meta.Condition, out *announcements) {
@@ -189,6 +167,28 @@ func phaseEventPrefix(kind string) string {
 		return "Restore"
 	}
 	return "Backup"
+}
+
+func (out *announcements) add(f func()) {
+	*out = append(*out, f)
+}
+
+// info returns an announcement that logs and emits an informational event on obj.
+func (r *reconciler) info(obj meta.Object, action, reason, format string, args ...any) func() {
+	return func() {
+		message := fmt.Sprintf(format, args...)
+		log.V(1).M(r.meta(obj)).Info(message)
+		r.events.EventInfo(obj, action, reason, message)
+	}
+}
+
+// The cache can lag behind a new object, and a false "not found" would create a duplicate.
+func (r *reconciler) getConfirmed(ctx context.Context, key client.ObjectKey, obj client.Object) error {
+	err := r.Get(ctx, key, obj)
+	if apiErrors.IsNotFound(err) {
+		err = r.apiReader.Get(ctx, key, obj)
+	}
+	return err
 }
 
 func setCondition(

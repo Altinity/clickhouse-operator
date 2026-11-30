@@ -47,22 +47,6 @@ const (
 // messageValidated is the message of a passed Validated condition.
 const messageValidated = "spec and target are valid"
 
-// staleOwnerMessage explains the wait for an object of the expected name that is going away: its
-// controller, typically a deleted predecessor of the same name, is deleted, or the object itself is.
-func staleOwnerMessage(kind, name string) string {
-	return fmt.Sprintf("%s %s belongs to a deleted owner, or is deleted itself, and awaits garbage collection", kind, name)
-}
-
-// operationInProgressMessage explains the wait for another operation on a cluster of the installation.
-func operationInProgressMessage(chiName, cluster string) string {
-	return fmt.Sprintf("another backup or restore of cluster %s of ClickHouseInstallation %s is in progress", cluster, chiName)
-}
-
-func accessRestoreInProgressMessage(chiName, cluster, restore string) string {
-	return fmt.Sprintf("backup of cluster %s of ClickHouseInstallation %s waits for ClickHouseRestore %s, which restores "+
-		"the access entities of cluster %s, which no backup may capture half restored", cluster, chiName, restore, cluster)
-}
-
 // operationLockClusterSeparator separates the installation from the cluster in the key of an
 // operation lock: no namespace, installation or cluster name holds it.
 const operationLockClusterSeparator = "/"
@@ -87,12 +71,14 @@ const (
 	reasonTaskIDIgnored            = "TaskIDIgnored"
 )
 
-func abortReason(reason string) bool {
-	switch reason {
-	case api.BackupReasonFailed, api.BackupReasonFailedUnchanged, api.BackupReasonPartiallyCompleted:
-		return false
-	}
-	return true
+// staleOwnerMessage explains the wait for an object of the expected name that is going away: its
+// controller, typically a deleted predecessor of the same name, is deleted, or the object itself is.
+func staleOwnerMessage(kind, name string) string {
+	return fmt.Sprintf("%s %s belongs to a deleted owner, or is deleted itself, and awaits garbage collection", kind, name)
+}
+
+func failedPhase(phase api.OperationPhase) bool {
+	return (phase == api.OperationPhaseFailed) || (phase == api.OperationPhaseAborted)
 }
 
 func failurePhase(reason string) api.OperationPhase {
@@ -102,6 +88,20 @@ func failurePhase(reason string) api.OperationPhase {
 	return api.OperationPhaseFailed
 }
 
-func failedPhase(phase api.OperationPhase) bool {
-	return (phase == api.OperationPhaseFailed) || (phase == api.OperationPhaseAborted)
+func abortReason(reason string) bool {
+	switch reason {
+	case api.BackupReasonFailed, api.BackupReasonFailedUnchanged, api.BackupReasonPartiallyCompleted:
+		return false
+	}
+	return true
+}
+
+// operationInProgressMessage explains the wait for another operation on a cluster of the installation.
+func operationInProgressMessage(chiName, cluster string) string {
+	return fmt.Sprintf("another backup or restore of cluster %s of ClickHouseInstallation %s is in progress", cluster, chiName)
+}
+
+func accessRestoreInProgressMessage(chiName, cluster, restore string) string {
+	return fmt.Sprintf("backup of cluster %s of ClickHouseInstallation %s waits for ClickHouseRestore %s, which restores "+
+		"the access entities of cluster %s, which no backup may capture half restored", cluster, chiName, restore, cluster)
 }

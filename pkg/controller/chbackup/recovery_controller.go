@@ -141,6 +141,16 @@ func (c *RecoveryController) Reconcile(ctx context.Context, req ctrl.Request) (c
 	return c.recovered(ctx, cached, recoveries)
 }
 
+// forgetConflicts drops the name conflicts kept of an installation that is gone, or no longer recovers.
+func (c *RecoveryController) forgetConflicts(chi kubeTypes.NamespacedName) {
+	c.conflicts.Range(func(key, _ any) bool {
+		if key.(recoveryKey).chi == chi {
+			c.conflicts.Delete(key)
+		}
+		return true
+	})
+}
+
 // recoverCluster creates the restore that recovers a cluster while none exists, and returns the one
 // that does. A failed restore is warned about. The backup a restore restores is recorded in the
 // recovery, as it may differ from the one the spec names by now.
@@ -183,6 +193,35 @@ func (c *RecoveryController) recoverCluster(
 	return restore, ctrl.Result{}, nil
 }
 
+// awaitsGarbageCollection treats a controller it may not read as live.
+func (r *reconciler) awaitsGarbageCollection(ctx context.Context, owner, obj client.Object) (bool, error) {
+	controller := meta.GetControllerOf(obj)
+	switch {
+	case obj.GetDeletionTimestamp() != nil:
+		return true, nil
+	case controller == nil:
+		return false, nil
+	}
+	controllerObject := &meta.PartialObjectMetadata{}
+	controllerObject.SetGroupVersionKind(kubeSchema.FromAPIVersionAndKind(controller.APIVersion, controller.Kind))
+	err := r.apiReader.Get(ctx, kubeTypes.NamespacedName{Namespace: obj.GetNamespace(), Name: controller.Name}, controllerObject)
+	switch {
+	case apiErrors.IsNotFound(err):
+		return true, nil
+	case apiMeta.IsNoMatchError(err) || apiErrors.IsForbidden(err):
+		log.V(1).M(r.meta(owner)).F().Info("unable to read %s %s, which controls %s: %v", controller.Kind, controller.Name, obj.GetName(), err)
+		return false, nil
+	case err != nil:
+		return false, err
+	}
+	return (controllerObject.GetUID() != controller.UID) || (controllerObject.GetDeletionTimestamp() != nil), nil
+}
+
+// conflictRecoveryKey returns the key the name conflict of the recovery restore of a cluster is kept by.
+func conflictRecoveryKey(chi *api.ClickHouseInstallation, recovery *model.ClusterRecovery) recoveryKey {
+	return recoveryKey{chi: kubeTypes.NamespacedName{Namespace: chi.GetNamespace(), Name: chi.GetName()}, cluster: recovery.Cluster}
+}
+
 // nameConflict warns, once per conflict, that the restore a cluster is recovered by cannot be created: a
 // restore of its name stays, unlike a leftover of a deleted predecessor, whether another installation
 // controls it, whose name joined with its cluster gives the same name, or none does. The name follows
@@ -214,21 +253,6 @@ func (c *RecoveryController) nameConflict(chi *api.ClickHouseInstallation, recov
 		recovery.Cluster, recovery.BackupName, message)()
 }
 
-// conflictRecoveryKey returns the key the name conflict of the recovery restore of a cluster is kept by.
-func conflictRecoveryKey(chi *api.ClickHouseInstallation, recovery *model.ClusterRecovery) recoveryKey {
-	return recoveryKey{chi: kubeTypes.NamespacedName{Namespace: chi.GetNamespace(), Name: chi.GetName()}, cluster: recovery.Cluster}
-}
-
-// forgetConflicts drops the name conflicts kept of an installation that is gone, or no longer recovers.
-func (c *RecoveryController) forgetConflicts(chi kubeTypes.NamespacedName) {
-	c.conflicts.Range(func(key, _ any) bool {
-		if key.(recoveryKey).chi == chi {
-			c.conflicts.Delete(key)
-		}
-		return true
-	})
-}
-
 // startRecovery creates the restore that recovers a cluster once the installation runs the sidecars
 // of the cluster, which the restore drives.
 func (c *RecoveryController) startRecovery(ctx context.Context, chi *api.ClickHouseInstallation, recovery model.ClusterRecovery) (ctrl.Result, error) {
@@ -249,20 +273,6 @@ func (c *RecoveryController) startRecovery(ctx context.Context, chi *api.ClickHo
 	}
 	c.info(chi, a.EventActionCreate, api.BackupReasonStarted,
 		"recovery of cluster %s from backup %s started in ClickHouseRestore %s", recovery.Cluster, recovery.BackupName, restore.GetName())()
-	return ctrl.Result{}, nil
-}
-
-// recovered records on the installation that every recovery restore has completed, so that it is
-// never recovered again. The record goes on the installation as the cache holds it: a merge patch
-// carries the annotation alone, and the version the cache read it at.
-func (c *RecoveryController) recovered(ctx context.Context, chi *api.ClickHouseInstallation, recoveries []model.ClusterRecovery) (ctrl.Result, error) {
-	recoveredFrom := model.RecoveredFrom(recoveries)
-	base := chi.DeepCopy()
-	meta.SetMetaDataAnnotation(&chi.ObjectMeta, api.AnnotationRecoveredFrom, recoveredFrom)
-	if err := c.Patch(ctx, chi, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
-		return ignoreConflict(err)
-	}
-	c.info(chi, a.EventActionReconcile, api.BackupReasonCompleted, "recovery from backup %s completed", recoveredFrom)()
 	return ctrl.Result{}, nil
 }
 
@@ -287,26 +297,16 @@ func (c *RecoveryController) recoveryFailed(chi *api.ClickHouseInstallation, res
 		restore.Spec.Cluster, restoredBackupName(restore), restore.GetName(), message, schedules, api.AnnotationRecoveredFrom)()
 }
 
-// awaitsGarbageCollection treats a controller it may not read as live.
-func (r *reconciler) awaitsGarbageCollection(ctx context.Context, owner, obj client.Object) (bool, error) {
-	controller := meta.GetControllerOf(obj)
-	switch {
-	case obj.GetDeletionTimestamp() != nil:
-		return true, nil
-	case controller == nil:
-		return false, nil
+// recovered records on the installation that every recovery restore has completed, so that it is
+// never recovered again. The record goes on the installation as the cache holds it: a merge patch
+// carries the annotation alone, and the version the cache read it at.
+func (c *RecoveryController) recovered(ctx context.Context, chi *api.ClickHouseInstallation, recoveries []model.ClusterRecovery) (ctrl.Result, error) {
+	recoveredFrom := model.RecoveredFrom(recoveries)
+	base := chi.DeepCopy()
+	meta.SetMetaDataAnnotation(&chi.ObjectMeta, api.AnnotationRecoveredFrom, recoveredFrom)
+	if err := c.Patch(ctx, chi, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
+		return ignoreConflict(err)
 	}
-	controllerObject := &meta.PartialObjectMetadata{}
-	controllerObject.SetGroupVersionKind(kubeSchema.FromAPIVersionAndKind(controller.APIVersion, controller.Kind))
-	err := r.apiReader.Get(ctx, kubeTypes.NamespacedName{Namespace: obj.GetNamespace(), Name: controller.Name}, controllerObject)
-	switch {
-	case apiErrors.IsNotFound(err):
-		return true, nil
-	case apiMeta.IsNoMatchError(err) || apiErrors.IsForbidden(err):
-		log.V(1).M(r.meta(owner)).F().Info("unable to read %s %s, which controls %s: %v", controller.Kind, controller.Name, obj.GetName(), err)
-		return false, nil
-	case err != nil:
-		return false, err
-	}
-	return (controllerObject.GetUID() != controller.UID) || (controllerObject.GetDeletionTimestamp() != nil), nil
+	c.info(chi, a.EventActionReconcile, api.BackupReasonCompleted, "recovery from backup %s completed", recoveredFrom)()
+	return ctrl.Result{}, nil
 }

@@ -30,6 +30,10 @@ import (
 	"github.com/altinity/clickhouse-operator/pkg/util"
 )
 
+type leftCopies struct {
+	remote, local map[string]bool
+}
+
 func (o *orchestrator) backup(ctx context.Context) error {
 	if o.step() == "" {
 		if err := o.planBackup(ctx); err != nil {
@@ -89,35 +93,6 @@ func (o *orchestrator) backup(ctx context.Context) error {
 	o.setStep(stepRetention)
 	o.retention(ctx)
 	return nil
-}
-
-func (o *orchestrator) splitBySuccess(step api.BackupRunStep, hosts []string) (succeeded, failed []string) {
-	for _, host := range hosts {
-		if o.succeeded(step, host) {
-			succeeded = append(succeeded, host)
-		} else {
-			failed = append(failed, host)
-		}
-	}
-	return succeeded, failed
-}
-
-func (o *orchestrator) shardsWithout(made, failed []string) bool {
-	for _, host := range failed {
-		if !slices.ContainsFunc(made, func(other string) bool { return o.shardOf(other) == o.shardOf(host) }) {
-			return true
-		}
-	}
-	return false
-}
-
-func baseOf(command string) string {
-	for _, field := range strings.Fields(command) {
-		if base, found := strings.CutPrefix(field, "--diff-from-remote="); found {
-			return base
-		}
-	}
-	return ""
 }
 
 func (o *orchestrator) planBackup(ctx context.Context) error {
@@ -299,10 +274,6 @@ func (o *orchestrator) backupEntry(name, slot string) (incremental bool, keep in
 	return incremental, keep, overrides
 }
 
-type leftCopies struct {
-	remote, local map[string]bool
-}
-
 func (o *orchestrator) leftByEarlierRun(host, name string) bool {
 	return slices.ContainsFunc(o.spec.PreviousActions, func(action api.BackupRunAction) bool {
 		fields := strings.Fields(action.Command)
@@ -333,6 +304,17 @@ func (o *orchestrator) replaceLeft(ctx context.Context, hosts []string, left lef
 		o.eventf(core.EventTypeNormal, "OrchestratorRerunReplaced", "%s: the remote copy of %s an earlier run of the backup left deleted", host, name)
 	}
 	return nil
+}
+
+func (o *orchestrator) splitBySuccess(step api.BackupRunStep, hosts []string) (succeeded, failed []string) {
+	for _, host := range hosts {
+		if o.succeeded(step, host) {
+			succeeded = append(succeeded, host)
+		} else {
+			failed = append(failed, host)
+		}
+	}
+	return succeeded, failed
 }
 
 // dropFailedBackup deletes nothing remote. A running upload can still complete the backup,
@@ -368,9 +350,37 @@ func (o *orchestrator) dropFailedBackup(ctx context.Context, hosts []string) {
 		"newer; delete it by hand otherwise", strings.Join(names, " "))
 }
 
-func (o *orchestrator) listed(ctx context.Context, host, location, name string) (bool, error) {
-	rows, err := o.list(ctx, host, location)
-	return findBackup(rows, name) != nil, err
+func (o *orchestrator) shardsWithout(made, failed []string) bool {
+	for _, host := range failed {
+		if !slices.ContainsFunc(made, func(other string) bool { return o.shardOf(other) == o.shardOf(host) }) {
+			return true
+		}
+	}
+	return false
+}
+
+func (o *orchestrator) reportData(ctx context.Context, hosts []string, name string) {
+	o.bestEffort = true
+	defer func() { o.bestEffort = false }()
+	key := o.plan().Key
+	sets, unlisted := o.listAll(ctx, hosts, func(host, backup string) (string, bool) {
+		return key, backup == o.backupNames[host]
+	}, nil)
+	if len(unlisted) > 0 {
+		o.log.Info("whether %s holds data is unknown: %s cannot be listed", name, strings.Join(unlisted, " "))
+		return
+	}
+	var keys []string
+	if sets.All[key] {
+		keys = append(keys, key)
+	}
+	o.outcome.stored = storedBackups(sets, keys, func(string) string { return name })
+	if !sets.Complete[key] || sets.WithData[key] {
+		return
+	}
+	o.log.Warning("%s holds no data", name)
+	o.eventf(core.EventTypeWarning, "OrchestratorNoData", "%s holds no data", name)
+	o.outcome.noData = noDataCause(o.spec)
 }
 
 // listAll lists the backups of the hosts. A backup is complete when each shard that must hold it lists it on a replica.
@@ -491,30 +501,6 @@ func storedBackups(sets model.BackupSets, keys []string, nameOf func(key string)
 	return backups
 }
 
-func (o *orchestrator) reportData(ctx context.Context, hosts []string, name string) {
-	o.bestEffort = true
-	defer func() { o.bestEffort = false }()
-	key := o.plan().Key
-	sets, unlisted := o.listAll(ctx, hosts, func(host, backup string) (string, bool) {
-		return key, backup == o.backupNames[host]
-	}, nil)
-	if len(unlisted) > 0 {
-		o.log.Info("whether %s holds data is unknown: %s cannot be listed", name, strings.Join(unlisted, " "))
-		return
-	}
-	var keys []string
-	if sets.All[key] {
-		keys = append(keys, key)
-	}
-	o.outcome.stored = storedBackups(sets, keys, func(string) string { return name })
-	if !sets.Complete[key] || sets.WithData[key] {
-		return
-	}
-	o.log.Warning("%s holds no data", name)
-	o.eventf(core.EventTypeWarning, "OrchestratorNoData", "%s holds no data", name)
-	o.outcome.noData = noDataCause(o.spec)
-}
-
 func noDataCause(spec *model.RunSpec) string {
 	switch {
 	case len(spec.Tables) > 0:
@@ -523,52 +509,6 @@ func noDataCause(spec *model.RunSpec) string {
 		return fmt.Sprintf("no table holds data in the partitions %s", strings.Join(spec.Partitions, ","))
 	}
 	return "the cluster has no table that holds data"
-}
-
-// writing returns all keys if it cannot read the commands of a host.
-func (o *orchestrator) writing(ctx context.Context, sets model.BackupSets, made string) map[string]bool {
-	var incomplete []string
-	for _, key := range util.MapGetSortedKeys(sets.All) {
-		if !sets.Complete[key] && (sets.Sized[key] || sets.Broken[key]) && (key != made) {
-			incomplete = append(incomplete, key)
-		}
-	}
-	writing := map[string]bool{}
-	if len(incomplete) == 0 {
-		return writing
-	}
-	spec := o.spec
-	for _, host := range spec.RetentionHosts {
-		var rows []actionRow
-		err := o.retry(ctx, host, "read the commands in progress", func() (err error) {
-			rows, err = o.selectActions(ctx, host, "status = 'in progress'")
-			return err
-		})
-		if err != nil {
-			o.log.Warning("%s: retention leaves every incomplete backup, as system.backup_actions cannot tell whether a create_remote "+
-				"or an upload still writes one: %v", host, err)
-			for _, key := range incomplete {
-				writing[key] = true
-			}
-			return writing
-		}
-		for _, key := range incomplete {
-			name, err := spec.Naming.HostName(host, key, o.plan().NamingPrefix)
-			if err != nil {
-				continue
-			}
-			if i := slices.IndexFunc(rows, func(row actionRow) bool { return row.running() && writes(row.Command, name) }); i >= 0 {
-				o.log.Info("%s: %s is incomplete, and a command in progress writes it: %s", host, name, rows[i].Command)
-				writing[key] = true
-			}
-		}
-	}
-	return writing
-}
-
-func writes(command, name string) bool {
-	verb, _, _ := strings.Cut(strings.TrimSpace(command), " ")
-	return ((verb == strings.Fields(commandCreateRemote)[0]) || (verb == commandUpload)) && isCommandContainsBackupName(command, name)
 }
 
 func (o *orchestrator) retention(ctx context.Context) {
@@ -697,4 +637,64 @@ func (o *orchestrator) retention(ctx context.Context) {
 		}
 	}
 	o.outcome.series = storedBackups(sets, kept, nameOf)
+}
+
+// writing returns all keys if it cannot read the commands of a host.
+func (o *orchestrator) writing(ctx context.Context, sets model.BackupSets, made string) map[string]bool {
+	var incomplete []string
+	for _, key := range util.MapGetSortedKeys(sets.All) {
+		if !sets.Complete[key] && (sets.Sized[key] || sets.Broken[key]) && (key != made) {
+			incomplete = append(incomplete, key)
+		}
+	}
+	writing := map[string]bool{}
+	if len(incomplete) == 0 {
+		return writing
+	}
+	spec := o.spec
+	for _, host := range spec.RetentionHosts {
+		var rows []actionRow
+		err := o.retry(ctx, host, "read the commands in progress", func() (err error) {
+			rows, err = o.selectActions(ctx, host, "status = 'in progress'")
+			return err
+		})
+		if err != nil {
+			o.log.Warning("%s: retention leaves every incomplete backup, as system.backup_actions cannot tell whether a create_remote "+
+				"or an upload still writes one: %v", host, err)
+			for _, key := range incomplete {
+				writing[key] = true
+			}
+			return writing
+		}
+		for _, key := range incomplete {
+			name, err := spec.Naming.HostName(host, key, o.plan().NamingPrefix)
+			if err != nil {
+				continue
+			}
+			if i := slices.IndexFunc(rows, func(row actionRow) bool { return row.running() && writes(row.Command, name) }); i >= 0 {
+				o.log.Info("%s: %s is incomplete, and a command in progress writes it: %s", host, name, rows[i].Command)
+				writing[key] = true
+			}
+		}
+	}
+	return writing
+}
+
+func writes(command, name string) bool {
+	verb, _, _ := strings.Cut(strings.TrimSpace(command), " ")
+	return ((verb == strings.Fields(commandCreateRemote)[0]) || (verb == commandUpload)) && isCommandContainsBackupName(command, name)
+}
+
+func (o *orchestrator) listed(ctx context.Context, host, location, name string) (bool, error) {
+	rows, err := o.list(ctx, host, location)
+	return findBackup(rows, name) != nil, err
+}
+
+func baseOf(command string) string {
+	for _, field := range strings.Fields(command) {
+		if base, found := strings.CutPrefix(field, "--diff-from-remote="); found {
+			return base
+		}
+	}
+	return ""
 }

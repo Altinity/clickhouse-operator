@@ -68,7 +68,7 @@ func TestScheduledBackupNameSuffixFitsTheBackupNameLimit(t *testing.T) {
 	chbs := testSchedule("nightly")
 	chbs.Spec.BackupNamePrefix = strings.Repeat("p", api.BackupNamePrefixMaxLength)
 	require.NoError(t, chbs.Spec.Validate())
-	name, err := ScheduledBackupName(BackupNamePrefix(chbs), Naming{}, SlotTag(time.Date(2026, time.January, 2, 3, 4, 0, 0, time.UTC), ""))
+	name, err := ScheduledBackupName(BackupNamePrefix(chbs), BackupNaming{}, SlotTag(time.Date(2026, time.January, 2, 3, 4, 0, 0, time.UTC), ""))
 	require.NoError(t, err)
 	require.Len(t, name, api.BackupNameMaxLength-1, "one character is left for the \"T\" of a backup that runs the schedule once")
 

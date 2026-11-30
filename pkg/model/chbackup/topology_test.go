@@ -473,7 +473,7 @@ func TestTopologyNamesTheBackupOfAShardByItsNameAndNumber(t *testing.T) {
 	inMemory, stored := normalize(t, newCHI("demo", cluster))
 	topology, err := NewTopology(stored, "")
 	require.NoError(t, err)
-	naming := topology.RunNaming()
+	naming := topology.BackupNaming()
 	require.Equal(t, []string{"west", "east"}, naming.Shards)
 	hosts := createdServices(inMemory, "main")
 	for host, want := range map[string]string{
@@ -494,7 +494,7 @@ func TestTopologyNamesTheBackupOfAShardByItsNameAndNumber(t *testing.T) {
 	_, stored = normalize(t, newCHI("demo", layoutCluster("main", 2, 1, backup)))
 	topology, err = NewTopology(stored, "")
 	require.NoError(t, err)
-	naming = topology.RunNaming()
+	naming = topology.BackupNaming()
 	require.Equal(t, []string{"0", "1"}, naming.Shards, "the shards of a layout by count are named by their index from 0")
 	name, err = naming.HostName("chi-demo-main-1-0", "20261112020000", "")
 	require.NoError(t, err)

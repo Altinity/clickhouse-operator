@@ -141,222 +141,6 @@ func (o *orchestrator) restoreHosts() restoreHosts {
 	return hosts
 }
 
-func (o *orchestrator) restoreCommand(step api.BackupRunStep, host string) string {
-	spec := o.spec
-	var flags []string
-	switch step {
-	case stepDownload:
-		flags = []string{commandDownload, "--hardlink-exists-files"}
-		if !o.downloadsData(host, o.plan().CopyToDetached) {
-			flags = []string{commandDownload, "--schema"}
-		}
-	case stepSchema:
-		flags = []string{commandRestore, "--schema=1"}
-		// --rm drops the whole backup databases, so use it only when all tables are restored.
-		if spec.Overwrite && (len(spec.Tables) == 0) {
-			flags = append(flags, "--rm")
-		}
-		flags = append(flags, "--ignore-dependencies")
-		if spec.RestoreRBAC {
-			flags = append(flags, "--rbac")
-		}
-	case stepData:
-		flags = []string{commandRestore, "--data=1", "--ignore-dependencies"}
-	case stepCopy:
-		flags = []string{commandRestore, "--data=1", "--ignore-dependencies", "--replicated-copy-to-detached"}
-	}
-	if len(spec.Tables) > 0 {
-		flags = append(flags, "--tables="+strings.Join(spec.Tables, ","))
-	}
-	if len(spec.Partitions) > 0 {
-		flags = append(flags, "--partitions="+strings.Join(spec.Partitions, ","))
-	}
-	if env := o.plan().ActionEnv; env != "" {
-		flags = append(flags, env)
-	}
-	if (spec.DatabaseMapping != "") && (step != stepDownload) {
-		flags = append(flags, "--restore-database-mapping="+spec.DatabaseMapping)
-	}
-	if (step == stepSchema) && (len(spec.SchemaHosts) > 0) && (host == spec.SchemaHosts[0]) {
-		flags = append(flags, "--env=RESTORE_SCHEMA_ON_CLUSTER={cluster}")
-	}
-	return strings.Join(flags, " ") + " " + o.backupNames[host]
-}
-
-func (o *orchestrator) restoreShards() [][]string {
-	spec := o.spec
-	var shards [][]string
-	for _, host := range spec.SchemaHosts {
-		switch {
-		case slices.Contains(spec.DataHosts, host):
-			shards = append(shards, []string{host})
-		case len(shards) > 0:
-			shards[len(shards)-1] = append(shards[len(shards)-1], host)
-		}
-	}
-	for _, host := range spec.DataHosts {
-		if !slices.Contains(spec.SchemaHosts, host) {
-			shards = append(shards, []string{host})
-		}
-	}
-	return shards
-}
-
-func (o *orchestrator) downloadsData(host string, copies bool) bool {
-	if o.spec.SchemaOnly {
-		return false
-	}
-	if !copies {
-		return slices.Contains(o.spec.DataHosts, host)
-	}
-	return slices.ContainsFunc(o.restoreShards(), func(shard []string) bool { return slices.Contains(shard, host) })
-}
-
-func (o *orchestrator) downloadedSchema(host, name string) bool {
-	actions := slices.Clone(o.spec.PreviousActions)
-	o.mu.Lock()
-	actions = append(actions, o.status.Actions...)
-	o.mu.Unlock()
-	found := false
-	for _, action := range actions {
-		fields := strings.Fields(action.Command)
-		if (action.Step != stepDownload) || (action.Host != host) || (len(fields) < 2) || (fields[0] != commandDownload) ||
-			(fields[len(fields)-1] != name) {
-			continue
-		}
-		if !slices.Contains(fields, "--schema") {
-			return false
-		}
-		found = true
-	}
-	return found
-}
-
-// The download would treat a schema-only copy as complete, so it is deleted first.
-func (o *orchestrator) dropSchemaCopies(ctx context.Context, downloads []string) error {
-	for _, host := range o.plan().SchemaCopies {
-		name := o.backupNames[host]
-		if !slices.Contains(downloads, host) || (o.recorded(stepDownload, host, o.restoreCommand(stepDownload, host)) != nil) {
-			continue
-		}
-		present, err := o.listed(ctx, host, "local", name)
-		if err != nil {
-			return fmt.Errorf("cannot list the local backups of %s: %v", host, err)
-		}
-		if !present {
-			continue
-		}
-		o.log.Info("%s: holds a local copy of the schema of %s alone, which it deletes to download the data too", host, name)
-		if err := o.deleteBackup(ctx, stepReplaceLocal, host, "local", name); err != nil {
-			return fmt.Errorf("%s: cannot delete the local copy of the schema of %s an earlier run downloaded, to download the data "+
-				"too: %v", host, name, err)
-		}
-	}
-	return nil
-}
-
-// A first replica that does not answer gets the data by replication later.
-func (o *orchestrator) chooseDataHosts(ctx context.Context) {
-	var data, copies []string
-	for _, shard := range o.restoreShards() {
-		chosen := 0
-		for ; chosen < len(shard)-1; chosen++ {
-			err := o.selectReady(ctx, shard[chosen])
-			if err == nil {
-				break
-			}
-			o.log.Info("%s: does not answer (%v), restoring the data of its shard on %s instead", shard[chosen], err, shard[chosen+1])
-		}
-		if chosen > 0 {
-			o.eventf(core.EventTypeNormal, "OrchestratorReplicaFallback", "%s does not answer, the data of its shard is restored "+
-				"on %s, and %s takes it by replication once it answers", strings.Join(shard[:chosen], ", "), shard[chosen],
-				strings.Join(shard[:chosen], ", "))
-		}
-		data = append(data, shard[chosen])
-		copies = append(copies, shard[chosen+1:]...)
-	}
-	o.setPlan(func(plan *api.BackupRunPlan) { plan.DataHosts, plan.CopyHosts = data, copies })
-}
-
-func (o *orchestrator) runData(ctx context.Context, hosts []string) ([]string, []string) {
-	if !o.plan().CopyToDetached || (len(o.plan().DataHosts) == 0) {
-		return o.runAll(ctx, stepData, hosts, true, func(host string) string { return o.restoreCommand(stepData, host) })
-	}
-	data := slices.Clone(o.plan().DataHosts)
-	var actions []*api.BackupRunAction
-	var failed, failures []string
-submit:
-	for i := range data {
-		for {
-			host := data[i]
-			action, err := o.submit(ctx, stepData, host, o.restoreCommand(stepData, host), true)
-			if err == nil {
-				actions = append(actions, action)
-				break
-			}
-			next := o.dataFallback(host)
-			if (next == "") || (ctx.Err() != nil) {
-				failed, failures = append(failed, host), append(failures, err.Error())
-				o.eventf(core.EventTypeWarning, "OrchestratorHostFailed", "%s: %s failed: %v", host, stepData, err)
-				break submit
-			}
-			o.log.Info("%s: the restore of the data cannot be submitted (%v), restoring the data of its shard on %s instead", host, err, next)
-			o.eventf(core.EventTypeNormal, "OrchestratorReplicaFallback", "%s does not take the restore of the data, the data of its "+
-				"shard is restored on %s, over its copy of it to detached", host, next)
-			data[i] = next
-			dataHosts := slices.Clone(data)
-			o.setPlan(func(plan *api.BackupRunPlan) { plan.DataHosts = dataHosts })
-		}
-	}
-	return o.waitAll(ctx, stepData, data, actions, failed, failures)
-}
-
-func (o *orchestrator) dataFallback(host string) string {
-	copies := o.plan().CopyHosts
-	for _, shard := range o.restoreShards() {
-		at := slices.Index(shard, host)
-		if at < 0 {
-			continue
-		}
-		for _, next := range shard[at+1:] {
-			if slices.Contains(copies, next) && o.succeeded(stepCopy, next) {
-				return next
-			}
-		}
-	}
-	return ""
-}
-
-func (o *orchestrator) reportRBAC() {
-	switch {
-	case o.spec.RestoreRBAC:
-	case !o.plan().Listed:
-		o.log.Info("whether %s holds access entities is unknown: its copies in the storage were not listed", o.spec.BackupName)
-	case o.plan().HoldsRBAC:
-		message := fmt.Sprintf("%s holds access entities - users, roles, grants - which this restore did not restore", o.spec.BackupName)
-		o.log.Warning("%s", message)
-		o.eventf(core.EventTypeWarning, "OrchestratorRBACNotRestored", "%s", message)
-		o.outcome.rbacNotRestored = true
-	}
-}
-
-func (o *orchestrator) restoreEnv() string {
-	spec := o.spec
-	var flags []string
-	// The operator settings come last, so they win
-	if overrides := configOverrides(spec.ConfigOverrides); overrides != "" {
-		flags = append(flags, strings.TrimSpace(overrides))
-	}
-	if o.source.env != "" {
-		flags = append(flags, o.source.env)
-	}
-	flags = append(flags, skipEnv(spec.SkipTables, spec.SkipTableEngines)...)
-	if len(spec.Partitions) > 0 {
-		flags = append(flags, "--env=CLICKHOUSE_CHECK_REPLICAS_BEFORE_ATTACH=0")
-	}
-	return strings.Join(flags, " ")
-}
-
 func (o *orchestrator) planRestore(ctx context.Context, hosts restoreHosts) error {
 	spec := o.spec
 	name := spec.BackupName
@@ -502,38 +286,6 @@ func (o *orchestrator) planRestore(ctx context.Context, hosts restoreHosts) erro
 	return nil
 }
 
-func (o *orchestrator) otherInstallationHint() string {
-	var macros, what, fields []string
-	if strings.Contains(o.storagePaths.Path, "{installation}") {
-		macros, what, fields = append(macros, "{installation}"), append(what, "name"), append(fields, "sourceInstallation")
-	}
-	if strings.Contains(o.storagePaths.Path, "{namespace}") {
-		macros, what, fields = append(macros, "{namespace}"), append(what, "namespace"), append(fields, "sourceNamespace")
-	}
-	if len(macros) == 0 {
-		return ""
-	}
-	return fmt.Sprintf("; the storage path '%s' holds %s, which keeps apart the backups of installations of another %s: a backup "+
-		"made by one of them is found by naming that installation in the restore (%s)", o.storagePaths.Path, strings.Join(macros, " and "),
-		strings.Join(what, " or "), strings.Join(fields, ", "))
-}
-
-func sourceTemplate(template, installation, namespace string) string {
-	return regexp.MustCompile(`\{([^{}]*)\}`).ReplaceAllStringFunc(template, func(macro string) string {
-		switch macro {
-		case "{installation}":
-			if installation != "" {
-				return installation
-			}
-		case "{namespace}":
-			if namespace != "" {
-				return namespace
-			}
-		}
-		return macro
-	})
-}
-
 func (o *orchestrator) sourcePaths() error {
 	spec := o.spec
 	check := spec.PathCheck
@@ -588,6 +340,56 @@ func (o *orchestrator) sourcePaths() error {
 	return nil
 }
 
+func sourceTemplate(template, installation, namespace string) string {
+	return regexp.MustCompile(`\{([^{}]*)\}`).ReplaceAllStringFunc(template, func(macro string) string {
+		switch macro {
+		case "{installation}":
+			if installation != "" {
+				return installation
+			}
+		case "{namespace}":
+			if namespace != "" {
+				return namespace
+			}
+		}
+		return macro
+	})
+}
+
+func (o *orchestrator) replaceEarlierDownloads(ctx context.Context, hosts []string) ([]string, error) {
+	var replaced []string
+	for _, host := range hosts {
+		name := o.backupNames[host]
+		if !o.downloadedEarlier(host, name, true) {
+			continue
+		}
+		present, err := o.listed(ctx, host, "local", name)
+		if err != nil {
+			return nil, fmt.Errorf("preflight failed on %s: %v", host, err)
+		}
+		if !present {
+			continue
+		}
+		o.log.Info("%s: deletes the local copy of %s an earlier run of the restore downloaded, to download the backup again", host, name)
+		if err := o.deleteBackup(ctx, stepReplaceLocal, host, "local", name); err != nil {
+			return nil, fmt.Errorf("%s: cannot delete the local copy of %s an earlier run of the restore downloaded, to download the backup "+
+				"again: %v", host, name, err)
+		}
+		o.eventf(core.EventTypeNormal, "OrchestratorRerunReplaced", "%s: the local copy of %s an earlier run of the restore "+
+			"downloaded deleted, the download starts over", host, name)
+		replaced = append(replaced, host)
+	}
+	return replaced, nil
+}
+
+func (o *orchestrator) downloadedEarlier(host, name string, preflight bool) bool {
+	return slices.ContainsFunc(o.spec.PreviousActions, func(action api.BackupRunAction) bool {
+		fields := strings.Fields(action.Command)
+		return ((action.Step == stepDownload) || (preflight && (action.Step == stepSource))) && (action.Host == host) &&
+			(action.TimeFrom != "") && (len(fields) > 1) && (fields[0] == commandDownload) && (fields[len(fields)-1] == name)
+	})
+}
+
 // clickhouse-backup would restore a local copy instead of the other installation's backup.
 func (o *orchestrator) refuseLocalCopy(ctx context.Context, host string) error {
 	if o.source.localChecked[host] {
@@ -630,49 +432,27 @@ func (o *orchestrator) downloaded(host, name string) bool {
 	return slices.ContainsFunc(o.status.Actions, download)
 }
 
-func (o *orchestrator) downloadedEarlier(host, name string, preflight bool) bool {
-	return slices.ContainsFunc(o.spec.PreviousActions, func(action api.BackupRunAction) bool {
-		fields := strings.Fields(action.Command)
-		return ((action.Step == stepDownload) || (preflight && (action.Step == stepSource))) && (action.Host == host) &&
-			(action.TimeFrom != "") && (len(fields) > 1) && (fields[0] == commandDownload) && (fields[len(fields)-1] == name)
-	})
+func (o *orchestrator) otherInstallationHint() string {
+	var macros, what, fields []string
+	if strings.Contains(o.storagePaths.Path, "{installation}") {
+		macros, what, fields = append(macros, "{installation}"), append(what, "name"), append(fields, "sourceInstallation")
+	}
+	if strings.Contains(o.storagePaths.Path, "{namespace}") {
+		macros, what, fields = append(macros, "{namespace}"), append(what, "namespace"), append(fields, "sourceNamespace")
+	}
+	if len(macros) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("; the storage path '%s' holds %s, which keeps apart the backups of installations of another %s: a backup "+
+		"made by one of them is found by naming that installation in the restore (%s)", o.storagePaths.Path, strings.Join(macros, " and "),
+		strings.Join(what, " or "), strings.Join(fields, ", "))
 }
 
-func (o *orchestrator) replaceEarlierDownloads(ctx context.Context, hosts []string) ([]string, error) {
-	var replaced []string
-	for _, host := range hosts {
-		name := o.backupNames[host]
-		if !o.downloadedEarlier(host, name, true) {
-			continue
-		}
-		present, err := o.listed(ctx, host, "local", name)
-		if err != nil {
-			return nil, fmt.Errorf("preflight failed on %s: %v", host, err)
-		}
-		if !present {
-			continue
-		}
-		o.log.Info("%s: deletes the local copy of %s an earlier run of the restore downloaded, to download the backup again", host, name)
-		if err := o.deleteBackup(ctx, stepReplaceLocal, host, "local", name); err != nil {
-			return nil, fmt.Errorf("%s: cannot delete the local copy of %s an earlier run of the restore downloaded, to download the backup "+
-				"again: %v", host, name, err)
-		}
-		o.eventf(core.EventTypeNormal, "OrchestratorRerunReplaced", "%s: the local copy of %s an earlier run of the restore "+
-			"downloaded deleted, the download starts over", host, name)
-		replaced = append(replaced, host)
+func (o *orchestrator) sourceName() string {
+	if o.spec.SourceNamespace == "" {
+		return o.spec.SourceInstallation
 	}
-	return replaced, nil
-}
-
-func (o *orchestrator) downloadNote(step api.BackupRunStep, host string) string {
-	switch {
-	case step != stepDownload:
-	case slices.Contains(o.plan().Resumed, host):
-		return ", resuming the local copy the host held"
-	case slices.Contains(o.plan().Replaced, host):
-		return ", downloaded again in place of the local copy an earlier run of the restore downloaded"
-	}
-	return ""
+	return o.spec.SourceNamespace + "/" + o.spec.SourceInstallation
 }
 
 func (o *orchestrator) sourceCopy(ctx context.Context, host string) error {
@@ -691,6 +471,36 @@ func (o *orchestrator) sourceCopy(ctx context.Context, host string) error {
 	return nil
 }
 
+func (o *orchestrator) downloadsData(host string, copies bool) bool {
+	if o.spec.SchemaOnly {
+		return false
+	}
+	if !copies {
+		return slices.Contains(o.spec.DataHosts, host)
+	}
+	return slices.ContainsFunc(o.restoreShards(), func(shard []string) bool { return slices.Contains(shard, host) })
+}
+
+func (o *orchestrator) downloadedSchema(host, name string) bool {
+	actions := slices.Clone(o.spec.PreviousActions)
+	o.mu.Lock()
+	actions = append(actions, o.status.Actions...)
+	o.mu.Unlock()
+	found := false
+	for _, action := range actions {
+		fields := strings.Fields(action.Command)
+		if (action.Step != stepDownload) || (action.Host != host) || (len(fields) < 2) || (fields[0] != commandDownload) ||
+			(fields[len(fields)-1] != name) {
+			continue
+		}
+		if !slices.Contains(fields, "--schema") {
+			return false
+		}
+		found = true
+	}
+	return found
+}
+
 // The restore would treat a schema copy as its own, so it deletes them before it.
 func (o *orchestrator) dropSourceCopies(ctx context.Context) error {
 	for len(o.source.schemaCopies) > 0 {
@@ -705,23 +515,86 @@ func (o *orchestrator) dropSourceCopies(ctx context.Context) error {
 	return nil
 }
 
-func (o *orchestrator) cleanupSourceCopies(ctx context.Context) {
-	hosts := o.source.schemaCopies
-	o.source.schemaCopies = nil
-	o.bestEffort = true
-	defer func() { o.bestEffort = false }()
-	for _, host := range hosts {
+func (o *orchestrator) restoreEnv() string {
+	spec := o.spec
+	var flags []string
+	// The operator settings come last, so they win
+	if overrides := configOverrides(spec.ConfigOverrides); overrides != "" {
+		flags = append(flags, strings.TrimSpace(overrides))
+	}
+	if o.source.env != "" {
+		flags = append(flags, o.source.env)
+	}
+	flags = append(flags, skipEnv(spec.SkipTables, spec.SkipTableEngines)...)
+	if len(spec.Partitions) > 0 {
+		flags = append(flags, "--env=CLICKHOUSE_CHECK_REPLICAS_BEFORE_ATTACH=0")
+	}
+	return strings.Join(flags, " ")
+}
+
+// The download would treat a schema-only copy as complete, so it is deleted first.
+func (o *orchestrator) dropSchemaCopies(ctx context.Context, downloads []string) error {
+	for _, host := range o.plan().SchemaCopies {
 		name := o.backupNames[host]
-		if present, err := o.listed(ctx, host, "local", name); (err == nil) && !present {
+		if !slices.Contains(downloads, host) || (o.recorded(stepDownload, host, o.restoreCommand(stepDownload, host)) != nil) {
 			continue
 		}
-		if err := o.cleanup(ctx, stepSource+"-drop", host, name); err != nil {
-			o.log.Info("WARNING: %s: the copy of the schema of %s the preflight downloaded is left on local disk (%v), which refuses another "+
-				"restore of %s from another installation until it is deleted with %s", host, name, err, name, deleteByHand(name))
-			o.eventf(core.EventTypeWarning, "OrchestratorSourceCopyLeft", "%s: the copy of the schema of %s the preflight downloaded is "+
-				"left: %v; delete it by hand with %s", host, name, err, deleteByHand(name))
+		present, err := o.listed(ctx, host, "local", name)
+		if err != nil {
+			return fmt.Errorf("cannot list the local backups of %s: %v", host, err)
+		}
+		if !present {
+			continue
+		}
+		o.log.Info("%s: holds a local copy of the schema of %s alone, which it deletes to download the data too", host, name)
+		if err := o.deleteBackup(ctx, stepReplaceLocal, host, "local", name); err != nil {
+			return fmt.Errorf("%s: cannot delete the local copy of the schema of %s an earlier run downloaded, to download the data "+
+				"too: %v", host, name, err)
 		}
 	}
+	return nil
+}
+
+func (o *orchestrator) restoreCommand(step api.BackupRunStep, host string) string {
+	spec := o.spec
+	var flags []string
+	switch step {
+	case stepDownload:
+		flags = []string{commandDownload, "--hardlink-exists-files"}
+		if !o.downloadsData(host, o.plan().CopyToDetached) {
+			flags = []string{commandDownload, "--schema"}
+		}
+	case stepSchema:
+		flags = []string{commandRestore, "--schema=1"}
+		// --rm drops the whole backup databases, so use it only when all tables are restored.
+		if spec.Overwrite && (len(spec.Tables) == 0) {
+			flags = append(flags, "--rm")
+		}
+		flags = append(flags, "--ignore-dependencies")
+		if spec.RestoreRBAC {
+			flags = append(flags, "--rbac")
+		}
+	case stepData:
+		flags = []string{commandRestore, "--data=1", "--ignore-dependencies"}
+	case stepCopy:
+		flags = []string{commandRestore, "--data=1", "--ignore-dependencies", "--replicated-copy-to-detached"}
+	}
+	if len(spec.Tables) > 0 {
+		flags = append(flags, "--tables="+strings.Join(spec.Tables, ","))
+	}
+	if len(spec.Partitions) > 0 {
+		flags = append(flags, "--partitions="+strings.Join(spec.Partitions, ","))
+	}
+	if env := o.plan().ActionEnv; env != "" {
+		flags = append(flags, env)
+	}
+	if (spec.DatabaseMapping != "") && (step != stepDownload) {
+		flags = append(flags, "--restore-database-mapping="+spec.DatabaseMapping)
+	}
+	if (step == stepSchema) && (len(spec.SchemaHosts) > 0) && (host == spec.SchemaHosts[0]) {
+		flags = append(flags, "--env=RESTORE_SCHEMA_ON_CLUSTER={cluster}")
+	}
+	return strings.Join(flags, " ") + " " + o.backupNames[host]
 }
 
 func (o *orchestrator) keepDownloads() {
@@ -746,9 +619,136 @@ func (o *orchestrator) keepDownloads() {
 		"its host with %s", strings.Join(copies, " "), deleteByHand("<backup>"))
 }
 
-func (o *orchestrator) sourceName() string {
-	if o.spec.SourceNamespace == "" {
-		return o.spec.SourceInstallation
+// A first replica that does not answer gets the data by replication later.
+func (o *orchestrator) chooseDataHosts(ctx context.Context) {
+	var data, copies []string
+	for _, shard := range o.restoreShards() {
+		chosen := 0
+		for ; chosen < len(shard)-1; chosen++ {
+			err := o.selectReady(ctx, shard[chosen])
+			if err == nil {
+				break
+			}
+			o.log.Info("%s: does not answer (%v), restoring the data of its shard on %s instead", shard[chosen], err, shard[chosen+1])
+		}
+		if chosen > 0 {
+			o.eventf(core.EventTypeNormal, "OrchestratorReplicaFallback", "%s does not answer, the data of its shard is restored "+
+				"on %s, and %s takes it by replication once it answers", strings.Join(shard[:chosen], ", "), shard[chosen],
+				strings.Join(shard[:chosen], ", "))
+		}
+		data = append(data, shard[chosen])
+		copies = append(copies, shard[chosen+1:]...)
 	}
-	return o.spec.SourceNamespace + "/" + o.spec.SourceInstallation
+	o.setPlan(func(plan *api.BackupRunPlan) { plan.DataHosts, plan.CopyHosts = data, copies })
+}
+
+func (o *orchestrator) restoreShards() [][]string {
+	spec := o.spec
+	var shards [][]string
+	for _, host := range spec.SchemaHosts {
+		switch {
+		case slices.Contains(spec.DataHosts, host):
+			shards = append(shards, []string{host})
+		case len(shards) > 0:
+			shards[len(shards)-1] = append(shards[len(shards)-1], host)
+		}
+	}
+	for _, host := range spec.DataHosts {
+		if !slices.Contains(spec.SchemaHosts, host) {
+			shards = append(shards, []string{host})
+		}
+	}
+	return shards
+}
+
+func (o *orchestrator) runData(ctx context.Context, hosts []string) ([]string, []string) {
+	if !o.plan().CopyToDetached || (len(o.plan().DataHosts) == 0) {
+		return o.runAll(ctx, stepData, hosts, true, func(host string) string { return o.restoreCommand(stepData, host) })
+	}
+	data := slices.Clone(o.plan().DataHosts)
+	var actions []*api.BackupRunAction
+	var failed, failures []string
+submit:
+	for i := range data {
+		for {
+			host := data[i]
+			action, err := o.submit(ctx, stepData, host, o.restoreCommand(stepData, host), true)
+			if err == nil {
+				actions = append(actions, action)
+				break
+			}
+			next := o.dataFallback(host)
+			if (next == "") || (ctx.Err() != nil) {
+				failed, failures = append(failed, host), append(failures, err.Error())
+				o.eventf(core.EventTypeWarning, "OrchestratorHostFailed", "%s: %s failed: %v", host, stepData, err)
+				break submit
+			}
+			o.log.Info("%s: the restore of the data cannot be submitted (%v), restoring the data of its shard on %s instead", host, err, next)
+			o.eventf(core.EventTypeNormal, "OrchestratorReplicaFallback", "%s does not take the restore of the data, the data of its "+
+				"shard is restored on %s, over its copy of it to detached", host, next)
+			data[i] = next
+			dataHosts := slices.Clone(data)
+			o.setPlan(func(plan *api.BackupRunPlan) { plan.DataHosts = dataHosts })
+		}
+	}
+	return o.waitAll(ctx, stepData, data, actions, failed, failures)
+}
+
+func (o *orchestrator) dataFallback(host string) string {
+	copies := o.plan().CopyHosts
+	for _, shard := range o.restoreShards() {
+		at := slices.Index(shard, host)
+		if at < 0 {
+			continue
+		}
+		for _, next := range shard[at+1:] {
+			if slices.Contains(copies, next) && o.succeeded(stepCopy, next) {
+				return next
+			}
+		}
+	}
+	return ""
+}
+
+func (o *orchestrator) reportRBAC() {
+	switch {
+	case o.spec.RestoreRBAC:
+	case !o.plan().Listed:
+		o.log.Info("whether %s holds access entities is unknown: its copies in the storage were not listed", o.spec.BackupName)
+	case o.plan().HoldsRBAC:
+		message := fmt.Sprintf("%s holds access entities - users, roles, grants - which this restore did not restore", o.spec.BackupName)
+		o.log.Warning("%s", message)
+		o.eventf(core.EventTypeWarning, "OrchestratorRBACNotRestored", "%s", message)
+		o.outcome.rbacNotRestored = true
+	}
+}
+
+func (o *orchestrator) cleanupSourceCopies(ctx context.Context) {
+	hosts := o.source.schemaCopies
+	o.source.schemaCopies = nil
+	o.bestEffort = true
+	defer func() { o.bestEffort = false }()
+	for _, host := range hosts {
+		name := o.backupNames[host]
+		if present, err := o.listed(ctx, host, "local", name); (err == nil) && !present {
+			continue
+		}
+		if err := o.cleanup(ctx, stepSource+"-drop", host, name); err != nil {
+			o.log.Info("WARNING: %s: the copy of the schema of %s the preflight downloaded is left on local disk (%v), which refuses another "+
+				"restore of %s from another installation until it is deleted with %s", host, name, err, name, deleteByHand(name))
+			o.eventf(core.EventTypeWarning, "OrchestratorSourceCopyLeft", "%s: the copy of the schema of %s the preflight downloaded is "+
+				"left: %v; delete it by hand with %s", host, name, err, deleteByHand(name))
+		}
+	}
+}
+
+func (o *orchestrator) downloadNote(step api.BackupRunStep, host string) string {
+	switch {
+	case step != stepDownload:
+	case slices.Contains(o.plan().Resumed, host):
+		return ", resuming the local copy the host held"
+	case slices.Contains(o.plan().Replaced, host):
+		return ", downloaded again in place of the local copy an earlier run of the restore downloaded"
+	}
+	return ""
 }

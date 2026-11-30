@@ -42,6 +42,22 @@ const (
 
 const stoppingRequeueInterval = time.Second
 
+type deletionNotices struct {
+	announced sync.Map
+}
+
+var deletions = &deletionNotices{}
+
+type deletionLeft struct {
+	cluster string
+	hosts   []api.BackupRunHost
+	why     string
+}
+
+type deletionGivenUp struct {
+	why string
+}
+
 // The patch carries the read resourceVersion, so it never overwrites a concurrent finalizer change.
 func (r *reconciler) addFinalizer(ctx context.Context, obj client.Object, finalizer string) error {
 	if controllerutil.ContainsFinalizer(obj, finalizer) {
@@ -52,79 +68,8 @@ func (r *reconciler) addFinalizer(ctx context.Context, obj client.Object, finali
 	return r.Patch(ctx, obj, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
 }
 
-func (r *reconciler) removeFinalizer(ctx context.Context, obj client.Object, finalizer string) error {
-	if !controllerutil.ContainsFinalizer(obj, finalizer) {
-		return nil
-	}
-	before := obj.DeepCopyObject().(client.Object)
-	controllerutil.RemoveFinalizer(obj, finalizer)
-	if err := r.Patch(ctx, obj, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
-		return client.IgnoreNotFound(err)
-	}
-	deletions.forget(obj)
-	runs.forgetOwner(r.kind, obj.GetUID())
-	return nil
-}
-
 func deleting(obj client.Object) bool {
 	return obj.GetDeletionTimestamp() != nil
-}
-
-type deletionNotices struct {
-	announced sync.Map
-}
-
-var deletions = &deletionNotices{}
-
-func (d *deletionNotices) once(obj client.Object, step string) bool {
-	_, loaded := d.announced.LoadOrStore(string(obj.GetUID())+"/"+step, true)
-	return !loaded
-}
-
-func (d *deletionNotices) made(obj client.Object, step string) bool {
-	_, found := d.announced.Load(string(obj.GetUID()) + "/" + step)
-	return found
-}
-
-func (d *deletionNotices) forget(obj client.Object) {
-	prefix := string(obj.GetUID()) + "/"
-	d.announced.Range(func(key, _ any) bool {
-		if strings.HasPrefix(key.(string), prefix) {
-			d.announced.Delete(key)
-		}
-		return true
-	})
-}
-
-// The wait is marked announced only when the event is emitted, so a status conflict cannot lose it.
-// If the status did not change, commitStatus emits nothing, so the announcement is emitted here.
-func (r *reconciler) commitWaiting(
-	ctx context.Context,
-	obj client.Object,
-	changed bool,
-	result ctrl.Result,
-	out announcements,
-	waiting func(),
-) (ctrl.Result, error) {
-	if !deletions.made(obj, "waiting") {
-		announce := func() {
-			if deletions.once(obj, "waiting") {
-				waiting()
-			}
-		}
-		if !changed {
-			announce()
-		} else {
-			out = append(out, announce)
-		}
-	}
-	return r.commitStatus(ctx, obj, changed, result, out)
-}
-
-type deletionLeft struct {
-	cluster string
-	hosts   []api.BackupRunHost
-	why     string
 }
 
 // A completed backup keeps its remote backup for retention or a manual delete.
@@ -216,6 +161,35 @@ func (c *BackupController) finalize(ctx context.Context, chb *api.ClickHouseBack
 	return ctrl.Result{}, c.removeFinalizer(ctx, chb, backupFinalizer)
 }
 
+func (r *reconciler) removeFinalizer(ctx context.Context, obj client.Object, finalizer string) error {
+	if !controllerutil.ContainsFinalizer(obj, finalizer) {
+		return nil
+	}
+	before := obj.DeepCopyObject().(client.Object)
+	controllerutil.RemoveFinalizer(obj, finalizer)
+	if err := r.Patch(ctx, obj, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	deletions.forget(obj)
+	runs.forgetOwner(r.kind, obj.GetUID())
+	return nil
+}
+
+func (d *deletionNotices) forget(obj client.Object) {
+	prefix := string(obj.GetUID()) + "/"
+	d.announced.Range(func(key, _ any) bool {
+		if strings.HasPrefix(key.(string), prefix) {
+			d.announced.Delete(key)
+		}
+		return true
+	})
+}
+
+func (d *deletionNotices) once(obj client.Object, step string) bool {
+	_, loaded := d.announced.LoadOrStore(string(obj.GetUID())+"/"+step, true)
+	return !loaded
+}
+
 // unfinishedHosts returns none when the run sent no command: a backup of that name belongs to another backup.
 func unfinishedHosts(chb *api.ClickHouseBackup, cluster *api.OperationClusterStatus) []api.BackupRunHost {
 	status := cluster.Run
@@ -262,14 +236,6 @@ func hostsOfInsertedCommands(chb *api.ClickHouseBackup, cluster *api.OperationCl
 		}
 	}
 	return hosts
-}
-
-type deletionGivenUp struct {
-	why string
-}
-
-func (d *deletionGivenUp) Error() string {
-	return d.why
 }
 
 func (c *BackupController) startDeletion(
@@ -353,6 +319,36 @@ func (c *RestoreController) finalize(ctx context.Context, cur *api.ClickHouseRes
 	return ignoreConflict(c.removeFinalizer(ctx, next, restoreFinalizer))
 }
 
+// The wait is marked announced only when the event is emitted, so a status conflict cannot lose it.
+// If the status did not change, commitStatus emits nothing, so the announcement is emitted here.
+func (r *reconciler) commitWaiting(
+	ctx context.Context,
+	obj client.Object,
+	changed bool,
+	result ctrl.Result,
+	out announcements,
+	waiting func(),
+) (ctrl.Result, error) {
+	if !deletions.made(obj, "waiting") {
+		announce := func() {
+			if deletions.once(obj, "waiting") {
+				waiting()
+			}
+		}
+		if !changed {
+			announce()
+		} else {
+			out = append(out, announce)
+		}
+	}
+	return r.commitStatus(ctx, obj, changed, result, out)
+}
+
+func (d *deletionNotices) made(obj client.Object, step string) bool {
+	_, found := d.announced.Load(string(obj.GetUID()) + "/" + step)
+	return found
+}
+
 func (c *ScheduleController) finalize(ctx context.Context, cur *api.ClickHouseBackupSchedule) (ctrl.Result, error) {
 	if !controllerutil.ContainsFinalizer(cur, scheduleFinalizer) {
 		return ctrl.Result{}, nil
@@ -380,4 +376,8 @@ func (c *ScheduleController) finalize(ctx context.Context, cur *api.ClickHouseBa
 		return result, err
 	}
 	return ignoreConflict(c.removeFinalizer(ctx, next, scheduleFinalizer))
+}
+
+func (d *deletionGivenUp) Error() string {
+	return d.why
 }

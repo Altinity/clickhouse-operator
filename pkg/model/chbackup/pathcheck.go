@@ -97,86 +97,30 @@ type PathCheckResult struct {
 	Log            string
 }
 
-func identityDefault(key string) string {
-	switch key {
-	case "AZBLOB_ENDPOINT_SUFFIX":
-		return "core.windows.net"
-	case "SFTP_PORT":
-		return "22"
-	}
-	return ""
-}
-
-func normalizeIdentity(key, value string) string {
-	value = strings.TrimSpace(value)
-	switch {
-	case strings.HasSuffix(key, "_ENDPOINT") || (key == "COS_URL"):
-		return normalizeEndpoint(value)
-	case strings.HasSuffix(key, "_ADDRESS") || strings.HasSuffix(key, "_ENDPOINT_SUFFIX"):
-		return strings.ToLower(strings.TrimRight(value, "/"))
-	case strings.HasSuffix(key, "_PORT"):
-		if port, err := strconv.Atoi(value); err == nil {
-			return strconv.Itoa(port)
-		}
-	}
-	return value
-}
-
-func normalizeEndpoint(endpoint string) string {
-	u, err := url.Parse(endpoint)
-	if (err != nil) || (u.Scheme == "") || (u.Host == "") {
-		return strings.ToLower(strings.TrimRight(endpoint, "/"))
-	}
-	u.Scheme = strings.ToLower(u.Scheme)
-	host := strings.ToLower(u.Hostname())
-	if strings.Contains(host, ":") {
-		host = "[" + host + "]"
-	}
-	if port := u.Port(); (port != "") && (port != map[string]string{"http": "80", "https": "443"}[u.Scheme]) {
-		host += ":" + port
-	}
-	u.Host = host
-	u.Path = strings.TrimRight(u.Path, "/")
-	u.RawPath = ""
-	return u.String()
-}
-
-func trimPath(storage, value string) string {
-	both, trailing := " \t\r\n/", ""
-	if (storage == "ftp") || (storage == "sftp") {
-		both, trailing = " \t\r\n", "/"
-	}
-	value = strings.Trim(value, both)
-	if trailing != "" {
-		value = strings.TrimRight(value, trailing)
-	}
-	return value
-}
-
-// CleanPath works like path.Clean, but a relative path keeps its leading "..".
-func CleanPath(path string) string {
-	rooted := ""
-	if strings.HasPrefix(path, "/") {
-		rooted = "/"
-	}
-	var elements []string
-	for _, element := range strings.Split(path, "/") {
-		switch element {
-		case "", ".":
-		case "..":
-			if (len(elements) > 0) && (elements[len(elements)-1] != "..") {
-				elements = elements[:len(elements)-1]
-			} else if rooted == "" {
-				elements = append(elements, "..")
-			}
-		default:
-			elements = append(elements, element)
-		}
-	}
-	return rooted + strings.Join(elements, "/")
-}
-
 var macroRegexp = regexp.MustCompile(`\{([^{}]*)\}`)
+
+type embeddedMode struct {
+	embedded bool
+	disk     string
+}
+
+type pathWriter struct {
+	cluster            int
+	index              int
+	what               string
+	replica            string
+	shard, clusterName string
+	// Writers with different names do not conflict on one path.
+	name  string
+	hosts []PathHost
+}
+
+type pathLocation struct {
+	identity, what, path string
+}
+
+var storageRoots = map[string]string{"s3": "S3_BUCKET", "gcs": "GCS_BUCKET", "azblob": "AZBLOB_CONTAINER", "cos": "COS_URL",
+	"ftp": "FTP_ADDRESS", "sftp": "SFTP_ADDRESS"}
 
 // ExpandMacros keeps {replica}, and returns the first unknown macro or "".
 func ExpandMacros(template, installation, namespace, cluster, shard string) (string, string) {
@@ -201,100 +145,6 @@ func expandMacros(template string, values map[string]string, keep ...string) (st
 		return macro
 	})
 	return expanded, unknown
-}
-
-func (c PathCheck) hostMacros(cluster PathCluster, host PathHost) map[string]string {
-	macros := map[string]string{"installation": c.Installation, "namespace": c.Namespace, "cluster": cluster.Name}
-	if (host.Shard >= 0) && (host.Shard < len(cluster.Shards)) {
-		macros["shard"] = cluster.Shards[host.Shard]
-	}
-	for name, value := range host.Macros {
-		macros[name] = value
-	}
-	return macros
-}
-
-// With no hosts listed, it returns one host per shard.
-func hostsOf(cluster PathCluster) []PathHost {
-	if len(cluster.Hosts) > 0 {
-		return cluster.Hosts
-	}
-	var hosts []PathHost
-	for i, shard := range cluster.Shards {
-		hosts = append(hosts, PathHost{Name: shard, Shard: i})
-	}
-	return hosts
-}
-
-func setting(cluster PathCluster, key string) (string, bool) {
-	if value := cluster.Settings[key]; value != nil {
-		return *value, true
-	}
-	return "", false
-}
-
-func orDefault(value string, set bool, def *string) string {
-	if set {
-		return value
-	}
-	if def != nil {
-		return *def
-	}
-	return ""
-}
-
-type embeddedMode struct {
-	embedded bool
-	disk     string
-}
-
-func (c PathCheck) embeddedModes(cluster PathCluster, self bool) []embeddedMode {
-	variants := [][]string{nil}
-	if self {
-		variants = append(variants, c.ConfigOverrides...)
-	}
-	var modes []embeddedMode
-	for _, overrides := range variants {
-		use, _ := setting(cluster, SettingUseEmbeddedBackupRestore)
-		disk, _ := setting(cluster, SettingEmbeddedBackupDisk)
-		for _, override := range api.ConfigOverrides(overrides) {
-			key, value, _ := strings.Cut(override, "=")
-			switch key {
-			case SettingUseEmbeddedBackupRestore:
-				use = value
-			case SettingEmbeddedBackupDisk:
-				disk = value
-			}
-		}
-		mode := embeddedMode{disk: strings.TrimSpace(disk)}
-		if use = strings.TrimSpace(use); use != "" {
-			// An unparsable value stops clickhouse-backup. Count it as embedded, so the check compares more paths.
-			on, err := strconv.ParseBool(use)
-			mode.embedded = on || (err != nil)
-		}
-		if !mode.embedded {
-			mode.disk = ""
-		}
-		if !slices.Contains(modes, mode) {
-			modes = append(modes, mode)
-		}
-	}
-	return modes
-}
-
-type pathWriter struct {
-	cluster            int
-	index              int
-	what               string
-	replica            string
-	shard, clusterName string
-	// Writers with different names do not conflict on one path.
-	name  string
-	hosts []PathHost
-}
-
-type pathLocation struct {
-	identity, what, path string
 }
 
 // Shards of a cluster with a naming template write different backup names, so they may share a path.
@@ -466,6 +316,159 @@ func (c PathCheck) Check() (PathCheckResult, error) {
 	return result, nil
 }
 
+func setting(cluster PathCluster, key string) (string, bool) {
+	if value := cluster.Settings[key]; value != nil {
+		return *value, true
+	}
+	return "", false
+}
+
+func identityDefault(key string) string {
+	switch key {
+	case "AZBLOB_ENDPOINT_SUFFIX":
+		return "core.windows.net"
+	case "SFTP_PORT":
+		return "22"
+	}
+	return ""
+}
+
+func normalizeIdentity(key, value string) string {
+	value = strings.TrimSpace(value)
+	switch {
+	case strings.HasSuffix(key, "_ENDPOINT") || (key == "COS_URL"):
+		return normalizeEndpoint(value)
+	case strings.HasSuffix(key, "_ADDRESS") || strings.HasSuffix(key, "_ENDPOINT_SUFFIX"):
+		return strings.ToLower(strings.TrimRight(value, "/"))
+	case strings.HasSuffix(key, "_PORT"):
+		if port, err := strconv.Atoi(value); err == nil {
+			return strconv.Itoa(port)
+		}
+	}
+	return value
+}
+
+func normalizeEndpoint(endpoint string) string {
+	u, err := url.Parse(endpoint)
+	if (err != nil) || (u.Scheme == "") || (u.Host == "") {
+		return strings.ToLower(strings.TrimRight(endpoint, "/"))
+	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	if port := u.Port(); (port != "") && (port != map[string]string{"http": "80", "https": "443"}[u.Scheme]) {
+		host += ":" + port
+	}
+	u.Host = host
+	u.Path = strings.TrimRight(u.Path, "/")
+	u.RawPath = ""
+	return u.String()
+}
+
+// CleanPath works like path.Clean, but a relative path keeps its leading "..".
+func CleanPath(path string) string {
+	rooted := ""
+	if strings.HasPrefix(path, "/") {
+		rooted = "/"
+	}
+	var elements []string
+	for _, element := range strings.Split(path, "/") {
+		switch element {
+		case "", ".":
+		case "..":
+			if (len(elements) > 0) && (elements[len(elements)-1] != "..") {
+				elements = elements[:len(elements)-1]
+			} else if rooted == "" {
+				elements = append(elements, "..")
+			}
+		default:
+			elements = append(elements, element)
+		}
+	}
+	return rooted + strings.Join(elements, "/")
+}
+
+func trimPath(storage, value string) string {
+	both, trailing := " \t\r\n/", ""
+	if (storage == "ftp") || (storage == "sftp") {
+		both, trailing = " \t\r\n", "/"
+	}
+	value = strings.Trim(value, both)
+	if trailing != "" {
+		value = strings.TrimRight(value, trailing)
+	}
+	return value
+}
+
+func orDefault(value string, set bool, def *string) string {
+	if set {
+		return value
+	}
+	if def != nil {
+		return *def
+	}
+	return ""
+}
+
+func (c PathCheck) embeddedModes(cluster PathCluster, self bool) []embeddedMode {
+	variants := [][]string{nil}
+	if self {
+		variants = append(variants, c.ConfigOverrides...)
+	}
+	var modes []embeddedMode
+	for _, overrides := range variants {
+		use, _ := setting(cluster, SettingUseEmbeddedBackupRestore)
+		disk, _ := setting(cluster, SettingEmbeddedBackupDisk)
+		for _, override := range api.ConfigOverrides(overrides) {
+			key, value, _ := strings.Cut(override, "=")
+			switch key {
+			case SettingUseEmbeddedBackupRestore:
+				use = value
+			case SettingEmbeddedBackupDisk:
+				disk = value
+			}
+		}
+		mode := embeddedMode{disk: strings.TrimSpace(disk)}
+		if use = strings.TrimSpace(use); use != "" {
+			// An unparsable value stops clickhouse-backup. Count it as embedded, so the check compares more paths.
+			on, err := strconv.ParseBool(use)
+			mode.embedded = on || (err != nil)
+		}
+		if !mode.embedded {
+			mode.disk = ""
+		}
+		if !slices.Contains(modes, mode) {
+			modes = append(modes, mode)
+		}
+	}
+	return modes
+}
+
+// With no hosts listed, it returns one host per shard.
+func hostsOf(cluster PathCluster) []PathHost {
+	if len(cluster.Hosts) > 0 {
+		return cluster.Hosts
+	}
+	var hosts []PathHost
+	for i, shard := range cluster.Shards {
+		hosts = append(hosts, PathHost{Name: shard, Shard: i})
+	}
+	return hosts
+}
+
+func (c PathCheck) hostMacros(cluster PathCluster, host PathHost) map[string]string {
+	macros := map[string]string{"installation": c.Installation, "namespace": c.Namespace, "cluster": cluster.Name}
+	if (host.Shard >= 0) && (host.Shard < len(cluster.Shards)) {
+		macros["shard"] = cluster.Shards[host.Shard]
+	}
+	for name, value := range host.Macros {
+		macros[name] = value
+	}
+	return macros
+}
+
 func (c PathCheck) writersOf(index int, everyReplica bool, hosts []PathHost) []pathWriter {
 	cluster := c.Clusters[index]
 	shardName := func(host PathHost) string {
@@ -508,48 +511,6 @@ func (c PathCheck) writersOf(index int, everyReplica bool, hosts []PathHost) []p
 	return writers
 }
 
-func (c PathCheck) sharedLocation(what, path, root string, writer, owner pathWriter, straight bool) error {
-	writers := fmt.Sprintf("%s and %s", owner.what, writer.what)
-	writes := "write their backups"
-	hint := fmt.Sprintf("give every shard of every cluster %s of its own, e.g. with {cluster} and {shard}", article(what))
-	switch {
-	case (owner.clusterName != writer.clusterName):
-	case (owner.replica != "") && (writer.replica != "") && (owner.shard == writer.shard):
-		writers = fmt.Sprintf("replicas %s and %s of shard %s of cluster %s", owner.replica, writer.replica, writer.shard,
-			writer.clusterName)
-		writes = "write a backup of one name"
-		hint = fmt.Sprintf("give every replica %s of its own, e.g. with {replica}", article(what))
-	case (owner.replica == "") && (writer.replica == ""):
-		writers = fmt.Sprintf("shards %s and %s of cluster %s", owner.shard, writer.shard, writer.clusterName)
-		writes = "write a backup of one name"
-	default:
-		writes = "write a backup of one name"
-	}
-	if (what == "object disk path") && straight {
-		hint += ", the more so as embedded backups without a backup disk are written there whole"
-	}
-	return fmt.Errorf("%s '%s' is not unique: %s both %s there; %s", what, locate(root, path), writers, writes, hint)
-}
-
-var storageRoots = map[string]string{"s3": "S3_BUCKET", "gcs": "GCS_BUCKET", "azblob": "AZBLOB_CONTAINER", "cos": "COS_URL",
-	"ftp": "FTP_ADDRESS", "sftp": "SFTP_ADDRESS"}
-
-func storageRoot(storage string, cluster PathCluster) string {
-	value, _ := setting(cluster, storageRoots[storage])
-	value = strings.Trim(strings.TrimSpace(value), "/")
-	if strings.Contains(value, "://") {
-		return value
-	}
-	return storage + "://" + value
-}
-
-func locate(root, path string) string {
-	if path == "." {
-		return root + "/"
-	}
-	return root + "/" + strings.TrimPrefix(path, "/")
-}
-
 // The check cannot see the location of that disk, so it cannot prove the writers do not collide.
 func embeddedDiskAdvice(cluster string, modes []embeddedMode, writers []pathWriter) []string {
 	names := map[string]int{}
@@ -574,9 +535,48 @@ func embeddedDiskAdvice(cluster string, modes []embeddedMode, writers []pathWrit
 	return advice
 }
 
+func (c PathCheck) sharedLocation(what, path, root string, writer, owner pathWriter, straight bool) error {
+	writers := fmt.Sprintf("%s and %s", owner.what, writer.what)
+	writes := "write their backups"
+	hint := fmt.Sprintf("give every shard of every cluster %s of its own, e.g. with {cluster} and {shard}", article(what))
+	switch {
+	case (owner.clusterName != writer.clusterName):
+	case (owner.replica != "") && (writer.replica != "") && (owner.shard == writer.shard):
+		writers = fmt.Sprintf("replicas %s and %s of shard %s of cluster %s", owner.replica, writer.replica, writer.shard,
+			writer.clusterName)
+		writes = "write a backup of one name"
+		hint = fmt.Sprintf("give every replica %s of its own, e.g. with {replica}", article(what))
+	case (owner.replica == "") && (writer.replica == ""):
+		writers = fmt.Sprintf("shards %s and %s of cluster %s", owner.shard, writer.shard, writer.clusterName)
+		writes = "write a backup of one name"
+	default:
+		writes = "write a backup of one name"
+	}
+	if (what == "object disk path") && straight {
+		hint += ", the more so as embedded backups without a backup disk are written there whole"
+	}
+	return fmt.Errorf("%s '%s' is not unique: %s both %s there; %s", what, locate(root, path), writers, writes, hint)
+}
+
 func article(what string) string {
 	if strings.HasPrefix(what, "o") {
 		return "an " + what
 	}
 	return "a " + what
+}
+
+func locate(root, path string) string {
+	if path == "." {
+		return root + "/"
+	}
+	return root + "/" + strings.TrimPrefix(path, "/")
+}
+
+func storageRoot(storage string, cluster PathCluster) string {
+	value, _ := setting(cluster, storageRoots[storage])
+	value = strings.Trim(strings.TrimSpace(value), "/")
+	if strings.Contains(value, "://") {
+		return value
+	}
+	return storage + "://" + value
 }

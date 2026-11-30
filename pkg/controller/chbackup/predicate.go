@@ -27,13 +27,6 @@ import (
 	"github.com/altinity/clickhouse-operator/pkg/chop"
 )
 
-// WatchedNamespacePredicate passes events of objects in the namespaces the operator watches.
-func WatchedNamespacePredicate() predicate.Predicate {
-	return predicate.NewPredicateFuncs(func(obj client.Object) bool {
-		return chop.Config().IsNamespaceWatched(obj.GetNamespace())
-	})
-}
-
 // RecoveryPredicate passes events of installations in watched namespaces whose spec names a backup to
 // recover from and that have not been recovered yet. Of their updates it passes the ones that may
 // start the recovery: a completed reconcile, which the recovery waits for and which follows every
@@ -54,6 +47,13 @@ func RecoveryPredicate() predicate.Predicate {
 		GenericFunc: func(e event.GenericEvent) bool {
 			return wantsRecovery(e.Object)
 		},
+	})
+}
+
+// WatchedNamespacePredicate passes events of objects in the namespaces the operator watches.
+func WatchedNamespacePredicate() predicate.Predicate {
+	return predicate.NewPredicateFuncs(func(obj client.Object) bool {
+		return chop.Config().IsNamespaceWatched(obj.GetNamespace())
 	})
 }
 

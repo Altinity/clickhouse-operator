@@ -25,8 +25,48 @@ import (
 	api "github.com/altinity/clickhouse-operator/pkg/apis/clickhouse.altinity.com/v1"
 )
 
-func lastDayOfMonth(t time.Time) int {
-	return time.Date(t.Year(), t.Month()+1, 0, 0, 0, 0, 0, time.UTC).Day()
+var pinTagRegexp = regexp.MustCompile(`[0-9]{8}T?[0-9]{6}`)
+
+// t is in the schedule time zone. Only its hour, minute, weekday and day of month count.
+func MatchingEntries(entries []api.BackupScheduleEntry, scheduleTime string, t time.Time) []api.BackupScheduleEntry {
+	var matched []api.BackupScheduleEntry
+	for _, entry := range entries {
+		if matches(entry, scheduleTime, t) {
+			matched = append(matched, entry)
+		}
+	}
+	return matched
+}
+
+// t is in the schedule time zone.
+func matches(entry api.BackupScheduleEntry, scheduleTime string, t time.Time) bool {
+	hour, minute, err := api.ParseScheduleTime(scheduleTime)
+	if err != nil {
+		return false
+	}
+	if entry.Period == api.BackupPeriodMinute {
+		return true
+	}
+	wall := time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), 0, time.UTC)
+	if inGapSlot(entry.Period, hour, minute, entry.GetDay(), t.Location(), wall, 0) {
+		return true
+	}
+	if t.Minute() != minute {
+		return false
+	}
+	switch entry.Period {
+	case api.BackupPeriodHour:
+		return true
+	case api.BackupPeriod6Hours:
+		return t.Hour()%6 == hour%6
+	case api.BackupPeriodDaily:
+		return t.Hour() == hour
+	case api.BackupPeriodWeekly:
+		return (t.Hour() == hour) && (int(t.Weekday()) == entry.GetDay())
+	case api.BackupPeriodMonthly:
+		return (t.Hour() == hour) && (t.Day() == min(entry.GetDay(), lastDayOfMonth(t)))
+	}
+	return false
 }
 
 // inGapSlot matches a scheduled time in a spring-forward gap, which Go moves forward (02:30 to 03:30).
@@ -68,124 +108,19 @@ func inGapSlot(period api.BackupPeriod, hour, minute, day int, zone *time.Locati
 	return false
 }
 
-// start is when the clock went back, and delta is by how much.
-func secondOccurrence(t time.Time) (start time.Time, delta time.Duration, ok bool) {
-	start, _ = t.ZoneBounds()
-	if start.IsZero() {
-		return time.Time{}, 0, false
-	}
-	_, before := start.Add(-time.Nanosecond).Zone()
-	_, after := t.Zone()
-	delta = time.Duration(before-after) * time.Second
-	return start, delta, (delta > 0) && (t.Sub(start) < delta)
+func lastDayOfMonth(t time.Time) int {
+	return time.Date(t.Year(), t.Month()+1, 0, 0, 0, 0, 0, time.UTC).Day()
 }
 
-// Only the first occurrence of a repeated wall-clock time is a scheduled time.
-func firstOccurrence(t time.Time) time.Time {
-	if _, delta, ok := secondOccurrence(t); ok {
-		return t.Add(-delta)
-	}
-	return t
-}
-
-// t is in the schedule time zone.
-func matches(entry api.BackupScheduleEntry, scheduleTime string, t time.Time) bool {
-	hour, minute, err := api.ParseScheduleTime(scheduleTime)
-	if err != nil {
-		return false
-	}
-	if entry.Period == api.BackupPeriodMinute {
-		return true
-	}
-	wall := time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), 0, time.UTC)
-	if inGapSlot(entry.Period, hour, minute, entry.GetDay(), t.Location(), wall, 0) {
-		return true
-	}
-	if t.Minute() != minute {
-		return false
-	}
-	switch entry.Period {
-	case api.BackupPeriodHour:
-		return true
-	case api.BackupPeriod6Hours:
-		return t.Hour()%6 == hour%6
-	case api.BackupPeriodDaily:
-		return t.Hour() == hour
-	case api.BackupPeriodWeekly:
-		return (t.Hour() == hour) && (int(t.Weekday()) == entry.GetDay())
-	case api.BackupPeriodMonthly:
-		return (t.Hour() == hour) && (t.Day() == min(entry.GetDay(), lastDayOfMonth(t)))
-	}
-	return false
-}
-
-// t is in the schedule time zone. Only its hour, minute, weekday and day of month count.
-func MatchingEntries(entries []api.BackupScheduleEntry, scheduleTime string, t time.Time) []api.BackupScheduleEntry {
-	var matched []api.BackupScheduleEntry
+// Zero time means none.
+func NextScheduleTime(entries []api.BackupScheduleEntry, scheduleTime string, tz *time.Location, now time.Time) time.Time {
+	var next time.Time
 	for _, entry := range entries {
-		if matches(entry, scheduleTime, t) {
-			matched = append(matched, entry)
+		if slot := NextSlot(entry, scheduleTime, tz, now); !slot.IsZero() && (next.IsZero() || slot.Before(next)) {
+			next = slot
 		}
 	}
-	return matched
-}
-
-// scheduleTime is spec.time. tz nil means UTC. An invalid time gives the zero time.
-// On a fall-back day only the first occurrence is a scheduled time, because a second would get the same backup name.
-func LatestSlot(entry api.BackupScheduleEntry, scheduleTime string, tz *time.Location, now time.Time) time.Time {
-	if tz == nil {
-		tz = time.UTC
-	}
-	hour, minute, err := api.ParseScheduleTime(scheduleTime)
-	if err != nil {
-		return time.Time{}
-	}
-	local := now.In(tz)
-	switch entry.Period {
-	case api.BackupPeriodMinute:
-		slot := now.Truncate(time.Minute)
-		if start, _, repeated := secondOccurrence(slot.In(tz)); repeated {
-			slot = start.Add(-time.Minute)
-		}
-		return slot
-	case api.BackupPeriodHour:
-		// Work in absolute time: every instant has a local minute, so DST changes do not matter here.
-		back := time.Duration((local.Minute()-minute+60)%60)*time.Minute +
-			time.Duration(local.Second())*time.Second + time.Duration(local.Nanosecond())
-		return firstOccurrence(local.Add(-back))
-	case api.BackupPeriod6Hours:
-		for day := 0; day <= 1; day++ {
-			for k := 3; k >= 0; k-- {
-				slot := firstOccurrence(time.Date(local.Year(), local.Month(), local.Day()-day, hour%6+6*k, minute, 0, 0, tz))
-				if !slot.After(now) {
-					return slot
-				}
-			}
-		}
-	case api.BackupPeriodDaily:
-		for day := 0; day <= 2; day++ {
-			slot := firstOccurrence(time.Date(local.Year(), local.Month(), local.Day()-day, hour, minute, 0, 0, tz))
-			if !slot.After(now) {
-				return slot
-			}
-		}
-	case api.BackupPeriodWeekly:
-		back := (int(local.Weekday()) - entry.GetDay() + 7) % 7
-		for week := 0; week <= 2; week++ {
-			slot := firstOccurrence(time.Date(local.Year(), local.Month(), local.Day()-back-7*week, hour, minute, 0, 0, tz))
-			if !slot.After(now) {
-				return slot
-			}
-		}
-	case api.BackupPeriodMonthly:
-		for month := 0; month <= 2; month++ {
-			slot := monthlySlot(local.Year(), local.Month()-time.Month(month), entry.GetDay(), hour, minute, tz)
-			if !slot.After(now) {
-				return slot
-			}
-		}
-	}
-	return time.Time{}
+	return next
 }
 
 // scheduleTime is spec.time. tz nil means UTC. An invalid time gives the zero time.
@@ -252,6 +187,84 @@ func NextSlot(entry api.BackupScheduleEntry, scheduleTime string, tz *time.Locat
 	return time.Time{}
 }
 
+// start is when the clock went back, and delta is by how much.
+func secondOccurrence(t time.Time) (start time.Time, delta time.Duration, ok bool) {
+	start, _ = t.ZoneBounds()
+	if start.IsZero() {
+		return time.Time{}, 0, false
+	}
+	_, before := start.Add(-time.Nanosecond).Zone()
+	_, after := t.Zone()
+	delta = time.Duration(before-after) * time.Second
+	return start, delta, (delta > 0) && (t.Sub(start) < delta)
+}
+
+// scheduleTime is spec.time. tz nil means UTC. An invalid time gives the zero time.
+// On a fall-back day only the first occurrence is a scheduled time, because a second would get the same backup name.
+func LatestSlot(entry api.BackupScheduleEntry, scheduleTime string, tz *time.Location, now time.Time) time.Time {
+	if tz == nil {
+		tz = time.UTC
+	}
+	hour, minute, err := api.ParseScheduleTime(scheduleTime)
+	if err != nil {
+		return time.Time{}
+	}
+	local := now.In(tz)
+	switch entry.Period {
+	case api.BackupPeriodMinute:
+		slot := now.Truncate(time.Minute)
+		if start, _, repeated := secondOccurrence(slot.In(tz)); repeated {
+			slot = start.Add(-time.Minute)
+		}
+		return slot
+	case api.BackupPeriodHour:
+		// Work in absolute time: every instant has a local minute, so DST changes do not matter here.
+		back := time.Duration((local.Minute()-minute+60)%60)*time.Minute +
+			time.Duration(local.Second())*time.Second + time.Duration(local.Nanosecond())
+		return firstOccurrence(local.Add(-back))
+	case api.BackupPeriod6Hours:
+		for day := 0; day <= 1; day++ {
+			for k := 3; k >= 0; k-- {
+				slot := firstOccurrence(time.Date(local.Year(), local.Month(), local.Day()-day, hour%6+6*k, minute, 0, 0, tz))
+				if !slot.After(now) {
+					return slot
+				}
+			}
+		}
+	case api.BackupPeriodDaily:
+		for day := 0; day <= 2; day++ {
+			slot := firstOccurrence(time.Date(local.Year(), local.Month(), local.Day()-day, hour, minute, 0, 0, tz))
+			if !slot.After(now) {
+				return slot
+			}
+		}
+	case api.BackupPeriodWeekly:
+		back := (int(local.Weekday()) - entry.GetDay() + 7) % 7
+		for week := 0; week <= 2; week++ {
+			slot := firstOccurrence(time.Date(local.Year(), local.Month(), local.Day()-back-7*week, hour, minute, 0, 0, tz))
+			if !slot.After(now) {
+				return slot
+			}
+		}
+	case api.BackupPeriodMonthly:
+		for month := 0; month <= 2; month++ {
+			slot := monthlySlot(local.Year(), local.Month()-time.Month(month), entry.GetDay(), hour, minute, tz)
+			if !slot.After(now) {
+				return slot
+			}
+		}
+	}
+	return time.Time{}
+}
+
+// Only the first occurrence of a repeated wall-clock time is a scheduled time.
+func firstOccurrence(t time.Time) time.Time {
+	if _, delta, ok := secondOccurrence(t); ok {
+		return t.Add(-delta)
+	}
+	return t
+}
+
 // A day past the month end becomes the last day.
 func monthlySlot(year int, month time.Month, day, hour, minute int, tz *time.Location) time.Time {
 	first := time.Date(year, month, 1, 0, 0, 0, 0, tz)
@@ -260,27 +273,6 @@ func monthlySlot(year int, month time.Month, day, hour, minute int, tz *time.Loc
 		day = last
 	}
 	return firstOccurrence(time.Date(first.Year(), first.Month(), day, hour, minute, 0, 0, tz))
-}
-
-// Zero time means none.
-func NextScheduleTime(entries []api.BackupScheduleEntry, scheduleTime string, tz *time.Location, now time.Time) time.Time {
-	var next time.Time
-	for _, entry := range entries {
-		if slot := NextSlot(entry, scheduleTime, tz, now); !slot.IsZero() && (next.IsZero() || slot.Before(next)) {
-			next = slot
-		}
-	}
-	return next
-}
-
-// A change of this string is a schedule change.
-func retentionRules(entries []api.BackupScheduleEntry, scheduleTime, timeZone string) string {
-	var formatted []string
-	for _, entry := range entries {
-		formatted = append(formatted, fmt.Sprintf("%s %d %d", entry.Period, entry.GetDay(), entry.Keep))
-	}
-	slices.Sort(formatted)
-	return strings.Join(formatted, ";") + "|" + cmp.Or(scheduleTime, "00:00") + "|" + timeZone
 }
 
 // With onScheduleChange Hold, a change saves the old entries, so retention keeps their backups.
@@ -332,14 +324,14 @@ func TrackScheduleRetention(chbs *api.ClickHouseBackupSchedule, now time.Time) s
 	return held
 }
 
-func entriesExpiry(changed time.Time, entries []api.BackupScheduleEntry) time.Time {
-	latest := changed
+// A change of this string is a schedule change.
+func retentionRules(entries []api.BackupScheduleEntry, scheduleTime, timeZone string) string {
+	var formatted []string
 	for _, entry := range entries {
-		if until := entry.Period.Span(changed, int(entry.Keep)); until.After(latest) {
-			latest = until
-		}
+		formatted = append(formatted, fmt.Sprintf("%s %d %d", entry.Period, entry.GetDay(), entry.Keep))
 	}
-	return latest
+	slices.Sort(formatted)
+	return strings.Join(formatted, ";") + "|" + cmp.Or(scheduleTime, "00:00") + "|" + timeZone
 }
 
 func formatHeldUntil(until time.Time) string {
@@ -349,28 +341,14 @@ func formatHeldUntil(until time.Time) string {
 	return until.UTC().Format(time.RFC3339)
 }
 
-var pinTagRegexp = regexp.MustCompile(`[0-9]{8}T?[0-9]{6}`)
-
-// Such a pin ends with the hold. If the change is dropped, the pin would never end, so the change must stay.
-func pinnedBefore(pins []api.BackupRetentionPin, change *api.RetiredScheduleRules) bool {
-	changed, err := time.Parse(time.RFC3339, change.ChangeID)
-	if err != nil {
-		return false
-	}
-	tag := SlotTag(changed, change.TimeZone)
-	for i := range pins {
-		if pins[i].Until != "" {
-			continue
-		}
-		found := pinTagRegexp.FindAllString(pins[i].Name, -1)
-		if len(found) == 0 {
-			continue
-		}
-		if last := found[len(found)-1]; !strings.Contains(last, "T") && (last < tag) {
-			return true
+func entriesExpiry(changed time.Time, entries []api.BackupScheduleEntry) time.Time {
+	latest := changed
+	for _, entry := range entries {
+		if until := entry.Period.Span(changed, int(entry.Keep)); until.After(latest) {
+			latest = until
 		}
 	}
-	return false
+	return latest
 }
 
 func ExpireScheduleRetention(chbs *api.ClickHouseBackupSchedule, now time.Time) []string {
@@ -404,4 +382,26 @@ func ExpireScheduleRetention(chbs *api.ClickHouseBackupSchedule, now time.Time) 
 		}
 	}
 	return expired
+}
+
+// Such a pin ends with the hold. If the change is dropped, the pin would never end, so the change must stay.
+func pinnedBefore(pins []api.BackupRetentionPin, change *api.RetiredScheduleRules) bool {
+	changed, err := time.Parse(time.RFC3339, change.ChangeID)
+	if err != nil {
+		return false
+	}
+	tag := SlotTag(changed, change.TimeZone)
+	for i := range pins {
+		if pins[i].Until != "" {
+			continue
+		}
+		found := pinTagRegexp.FindAllString(pins[i].Name, -1)
+		if len(found) == 0 {
+			continue
+		}
+		if last := found[len(found)-1]; !strings.Contains(last, "T") && (last < tag) {
+			return true
+		}
+	}
+	return false
 }

@@ -40,31 +40,20 @@ type pending struct {
 	requeue time.Duration
 }
 
-// chiNotFound explains the wait for an installation that does not exist (yet).
-func chiNotFound(chiName string) *pending {
-	return &pending{
-		reason:  api.BackupReasonCHINotFound,
-		message: fmt.Sprintf("ClickHouseInstallation %s not found", chiName),
-		requeue: pendingRequeueInterval,
-	}
+// targetResolver reads the installation of an operation once per reconcile, when a cluster first needs
+// it, and resolves the target of each cluster of the operation from it.
+type targetResolver struct {
+	read     func() (*api.ClickHouseInstallation, *pending, error)
+	resolved bool
+	chi      *api.ClickHouseInstallation
+	wait     *pending
+	err      error
 }
 
 // waitsForInstallation reports whether the operation waits for the installation itself, which
 // resolves without anybody touching it, as opposed to a target that needs a change to run.
 func (p *pending) waitsForInstallation() bool {
 	return (p.reason == api.BackupReasonCHINotFound) || (p.reason == api.BackupReasonCHINotReady)
-}
-
-// refusesOneOff reports whether a one-off operation can never run on the target as it is: the
-// installation completed its reconcile without the cluster, or without backup on it, or the schedule a
-// backup runs backs up another cluster. A schedule keeps waiting for a change instead.
-func (p *pending) refusesOneOff() bool {
-	switch p.reason {
-	case api.BackupReasonClusterNotFound, api.BackupReasonBackupDisabled, api.BackupReasonNoBackupStorage,
-		api.BackupReasonNoTargetHosts:
-		return true
-	}
-	return false
 }
 
 func (r *reconciler) readInstallation(
@@ -117,6 +106,27 @@ func (r *reconciler) getInstallation(ctx context.Context, namespace, chiName str
 		return nil, nil
 	}
 	return chi, nil
+}
+
+// chiNotFound explains the wait for an installation that does not exist (yet).
+func chiNotFound(chiName string) *pending {
+	return &pending{
+		reason:  api.BackupReasonCHINotFound,
+		message: fmt.Sprintf("ClickHouseInstallation %s not found", chiName),
+		requeue: pendingRequeueInterval,
+	}
+}
+
+// refusesOneOff reports whether a one-off operation can never run on the target as it is: the
+// installation completed its reconcile without the cluster, or without backup on it, or the schedule a
+// backup runs backs up another cluster. A schedule keeps waiting for a change instead.
+func (p *pending) refusesOneOff() bool {
+	switch p.reason {
+	case api.BackupReasonClusterNotFound, api.BackupReasonBackupDisabled, api.BackupReasonNoBackupStorage,
+		api.BackupReasonNoTargetHosts:
+		return true
+	}
+	return false
 }
 
 // resolveTarget reads the installation and resolves the hosts an operation on cluster targets, ""
@@ -174,6 +184,15 @@ func topologyPending(chiName string, err error) *pending {
 	}
 }
 
+// ignoreTopologyError returns the error of a topology that tells nothing about the target, nil for
+// one that topologyPending explains.
+func ignoreTopologyError(err error) error {
+	if topologyPending("", err) != nil {
+		return nil
+	}
+	return err
+}
+
 // leftOutWithoutStorage tells which clusters an operation of every cluster of the installation leaves out
 // as they turn backup on without a storage, "" when it leaves out none, or targets one cluster: a cluster
 // whose spec asks for backup would otherwise go without one unnoticed.
@@ -184,25 +203,6 @@ func leftOutWithoutStorage(target *backupTarget, specCluster string) string {
 	}
 	return fmt.Sprintf("leaves out the clusters with backup enabled without a storage: %s - %s",
 		strings.Join(clusters, ", "), api.BackupStorageHint)
-}
-
-// ignoreTopologyError returns the error of a topology that tells nothing about the target, nil for
-// one that topologyPending explains.
-func ignoreTopologyError(err error) error {
-	if topologyPending("", err) != nil {
-		return nil
-	}
-	return err
-}
-
-// targetResolver reads the installation of an operation once per reconcile, when a cluster first needs
-// it, and resolves the target of each cluster of the operation from it.
-type targetResolver struct {
-	read     func() (*api.ClickHouseInstallation, *pending, error)
-	resolved bool
-	chi      *api.ClickHouseInstallation
-	wait     *pending
-	err      error
 }
 
 // newTargetResolver resolves each cluster by the pinned name, so a later spec edit cannot retarget a running operation.

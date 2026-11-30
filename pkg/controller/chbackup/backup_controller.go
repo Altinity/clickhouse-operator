@@ -42,6 +42,8 @@ type BackupController struct {
 	*reconciler
 }
 
+var errTargetGone = errors.New("the installation or the cluster is gone")
+
 // NewBackupController creates a BackupController with its request-independent collaborators
 // initialized once, as controller-runtime shares it across all reconcile goroutines.
 func NewBackupController(
@@ -203,22 +205,41 @@ func (c *BackupController) validate(ctx context.Context, chb *api.ClickHouseBack
 	return ctrl.Result{}, true, nil
 }
 
-// All clusters must share one template without {cluster}, because one backup has one name.
-func templateBackupName(chb *api.ClickHouseBackup, topology *model.Topology) (string, error) {
-	namings := topology.ClusterNamings()
-	templates := map[string]bool{}
-	for _, template := range namings {
-		templates[template] = true
+// missedStartingDeadline tells why the backup fails where it has not started by its starting deadline, nil while it
+// may still start: with what it waited for then, the last message given.
+func missedStartingDeadline(chb *api.ClickHouseBackup, now time.Time, waited string) *pending {
+	deadline, bounded := chb.StartingDeadline()
+	if !bounded || !now.After(deadline) {
+		return nil
 	}
-	naming := topology.BackupNaming()
-	if (len(templates) == 1) && templates[""] {
-		return "", nil
+	message := fmt.Sprintf("not started by %s, %ds after its scheduled time", deadline.UTC().Format(time.RFC3339),
+		*chb.Spec.StartingDeadlineSeconds)
+	if waited != "" {
+		message += ": " + waited
 	}
-	if (len(templates) > 1) || ((len(namings) > 1) && api.BackupNamingHolds(naming.Template, api.BackupNamingCluster)) {
-		return "", fmt.Errorf("the clusters %s name their backups by naming templates that differ between them, or hold {cluster}: "+
-			"back up each of them in a ClickHouseBackup of its own (spec.cluster)", strings.Join(topology.ClusterNames(), ", "))
+	return &pending{reason: api.BackupReasonStartingDeadlineExceeded, message: message}
+}
+
+// validatedMessage returns what the Validated condition of a backup tells, empty without one.
+func validatedMessage(chb *api.ClickHouseBackup) string {
+	if validated := apiMeta.FindStatusCondition(chb.Status.Conditions, api.BackupConditionValidated); validated != nil {
+		return validated.Message
 	}
-	return model.ResolveTemplateBackupName(chb, naming)
+	return ""
+}
+
+// refused announces a backup refused before it targeted any cluster.
+func (c *BackupController) refused(chb *api.ClickHouseBackup, wait *pending) func() {
+	return c.warning(chb, a.EventActionReconcile, wait.reason, "backup refused: %s", wait.message)
+}
+
+// untilStartingDeadline returns when a backup that waits should be rechecked: after delay, never for none, or just
+// past its starting deadline when that comes first.
+func untilStartingDeadline(chb *api.ClickHouseBackup, now time.Time, delay time.Duration) time.Duration {
+	if deadline, bounded := chb.StartingDeadline(); bounded {
+		return shorterDelay(delay, max(deadline.Sub(now), 0)+dueRecheckDelay)
+	}
+	return delay
 }
 
 // recordSchedule records what a backup that runs a schedule takes from it, the schedule as it is now: until the
@@ -272,36 +293,22 @@ func (c *BackupController) recordSchedule(ctx context.Context, chb *api.ClickHou
 	return nil, nil
 }
 
-// validatedMessage returns what the Validated condition of a backup tells, empty without one.
-func validatedMessage(chb *api.ClickHouseBackup) string {
-	if validated := apiMeta.FindStatusCondition(chb.Status.Conditions, api.BackupConditionValidated); validated != nil {
-		return validated.Message
+// All clusters must share one template without {cluster}, because one backup has one name.
+func templateBackupName(chb *api.ClickHouseBackup, topology *model.Topology) (string, error) {
+	namings := topology.ClusterNamings()
+	templates := map[string]bool{}
+	for _, template := range namings {
+		templates[template] = true
 	}
-	return ""
-}
-
-// missedStartingDeadline tells why the backup fails where it has not started by its starting deadline, nil while it
-// may still start: with what it waited for then, the last message given.
-func missedStartingDeadline(chb *api.ClickHouseBackup, now time.Time, waited string) *pending {
-	deadline, bounded := chb.StartingDeadline()
-	if !bounded || !now.After(deadline) {
-		return nil
+	naming := topology.BackupNaming()
+	if (len(templates) == 1) && templates[""] {
+		return "", nil
 	}
-	message := fmt.Sprintf("not started by %s, %ds after its scheduled time", deadline.UTC().Format(time.RFC3339),
-		*chb.Spec.StartingDeadlineSeconds)
-	if waited != "" {
-		message += ": " + waited
+	if (len(templates) > 1) || ((len(namings) > 1) && api.BackupNamingHolds(naming.Template, api.BackupNamingCluster)) {
+		return "", fmt.Errorf("the clusters %s name their backups by naming templates that differ between them, or hold {cluster}: "+
+			"back up each of them in a ClickHouseBackup of its own (spec.cluster)", strings.Join(topology.ClusterNames(), ", "))
 	}
-	return &pending{reason: api.BackupReasonStartingDeadlineExceeded, message: message}
-}
-
-// untilStartingDeadline returns when a backup that waits should be rechecked: after delay, never for none, or just
-// past its starting deadline when that comes first.
-func untilStartingDeadline(chb *api.ClickHouseBackup, now time.Time, delay time.Duration) time.Duration {
-	if deadline, bounded := chb.StartingDeadline(); bounded {
-		return shorterDelay(delay, max(deadline.Sub(now), 0)+dueRecheckDelay)
-	}
-	return delay
+	return model.ResolveTemplateBackupName(chb, naming)
 }
 
 // reconcileCluster drives the backup on one of its clusters.
@@ -339,34 +346,6 @@ func (c *BackupController) reconcileCluster(
 	}
 	c.complete(chb, cluster, outcome, out)
 	return ctrl.Result{}, nil
-}
-
-var errTargetGone = errors.New("the installation or the cluster is gone")
-
-func (c *BackupController) backupSpec(ctx context.Context, chb *api.ClickHouseBackup, cluster string, targets *targetResolver) (*model.RunSpec, error) {
-	target, wait, err := targets.forCluster(cluster)
-	switch {
-	case err != nil:
-		return nil, err
-	case wait != nil:
-		return nil, fmt.Errorf("%w: %s", errTargetGone, wait.message)
-	}
-	spec := model.BackupRunSpec(chb, target.topology)
-	spec.PreviousActions = previousActions(chb.Status.PreviousRuns, cluster)
-	if err := spec.CheckPaths(target.topology, chb.GetBackupOptions().GetReplicaSelection(), c.settingResolver(ctx, chb.GetNamespace())); err != nil {
-		return nil, err
-	}
-	return spec, nil
-}
-
-func refusedPaths(spec *model.RunSpec) string {
-	if spec.PathCheck == nil {
-		return ""
-	}
-	if _, err := spec.PathCheck.Check(); err != nil {
-		return err.Error()
-	}
-	return ""
 }
 
 func (c *BackupController) start(
@@ -440,10 +419,32 @@ func (c *BackupController) start(
 	return ctrl.Result{RequeueAfter: runningRequeueInterval}, nil
 }
 
-func (c *BackupController) run(chb *api.ClickHouseBackup, cluster *api.OperationClusterStatus, out *announcements) {
+func (c *BackupController) backupSpec(ctx context.Context, chb *api.ClickHouseBackup, cluster string, targets *targetResolver) (*model.RunSpec, error) {
+	target, wait, err := targets.forCluster(cluster)
+	switch {
+	case err != nil:
+		return nil, err
+	case wait != nil:
+		return nil, fmt.Errorf("%w: %s", errTargetGone, wait.message)
+	}
+	spec := model.BackupRunSpec(chb, target.topology)
+	spec.PreviousActions = previousActions(chb.Status.PreviousRuns, cluster)
+	if err := spec.CheckPaths(target.topology, chb.GetBackupOptions().GetReplicaSelection(), c.settingResolver(ctx, chb.GetNamespace())); err != nil {
+		return nil, err
+	}
+	return spec, nil
+}
+
+// failed announces the failure of the backup on a cluster.
+func (c *BackupController) failed(chb *api.ClickHouseBackup, cluster *api.OperationClusterStatus) func() {
 	namespace, chiName, clusterName := chb.GetNamespace(), chb.TargetInstallation(), cluster.Name
-	out.add(c.info(chb, a.EventActionCreate, api.BackupReasonStarted, "backup %s of cluster %s started", chb.Status.BackupName, clusterName))
-	out.add(func() { metrics.BackupStarted(context.Background(), namespace, chiName, clusterName) })
+	announce := c.warning(chb, a.EventActionReconcile, cluster.Reason, "backup %s of cluster %s failed: %s",
+		chb.Status.BackupName, clusterName, cluster.Message)
+	failed := cluster.CompletionTime.Time
+	return func() {
+		announce()
+		metrics.BackupFailed(context.Background(), namespace, chiName, clusterName, failed)
+	}
 }
 
 func (c *BackupController) complete(chb *api.ClickHouseBackup, cluster *api.OperationClusterStatus, outcome runOutcome, out *announcements) {
@@ -484,23 +485,6 @@ func (c *BackupController) completed(chb *api.ClickHouseBackup, cluster *api.Ope
 	}
 }
 
-// failed announces the failure of the backup on a cluster.
-func (c *BackupController) failed(chb *api.ClickHouseBackup, cluster *api.OperationClusterStatus) func() {
-	namespace, chiName, clusterName := chb.GetNamespace(), chb.TargetInstallation(), cluster.Name
-	announce := c.warning(chb, a.EventActionReconcile, cluster.Reason, "backup %s of cluster %s failed: %s",
-		chb.Status.BackupName, clusterName, cluster.Message)
-	failed := cluster.CompletionTime.Time
-	return func() {
-		announce()
-		metrics.BackupFailed(context.Background(), namespace, chiName, clusterName, failed)
-	}
-}
-
-// refused announces a backup refused before it targeted any cluster.
-func (c *BackupController) refused(chb *api.ClickHouseBackup, wait *pending) func() {
-	return c.warning(chb, a.EventActionReconcile, wait.reason, "backup refused: %s", wait.message)
-}
-
 // succeeded records the completion of the backup on every cluster. It holds no data when it holds
 // none on any of them.
 func (c *BackupController) succeeded(chb *api.ClickHouseBackup, op *operation, outcome operationOutcome) {
@@ -524,4 +508,20 @@ func shorterResult(x, y ctrl.Result) ctrl.Result {
 		return ctrl.Result{Requeue: true}
 	}
 	return ctrl.Result{RequeueAfter: shorterDelay(x.RequeueAfter, y.RequeueAfter)}
+}
+
+func (c *BackupController) run(chb *api.ClickHouseBackup, cluster *api.OperationClusterStatus, out *announcements) {
+	namespace, chiName, clusterName := chb.GetNamespace(), chb.TargetInstallation(), cluster.Name
+	out.add(c.info(chb, a.EventActionCreate, api.BackupReasonStarted, "backup %s of cluster %s started", chb.Status.BackupName, clusterName))
+	out.add(func() { metrics.BackupStarted(context.Background(), namespace, chiName, clusterName) })
+}
+
+func refusedPaths(spec *model.RunSpec) string {
+	if spec.PathCheck == nil {
+		return ""
+	}
+	if _, err := spec.PathCheck.Check(); err != nil {
+		return err.Error()
+	}
+	return ""
 }

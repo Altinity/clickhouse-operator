@@ -37,6 +37,14 @@ type operation struct {
 	specCluster string
 }
 
+// operationOutcome is what the clusters of an operation add up to.
+type operationOutcome struct {
+	// finished tells that the operation finished on every cluster
+	finished  bool
+	completed []*api.OperationClusterStatus
+	failed    []*api.OperationClusterStatus
+}
+
 func newBackupOperation(chb *api.ClickHouseBackup) *operation {
 	return &operation{
 		phase:          &chb.Status.Phase,
@@ -103,59 +111,6 @@ func (o *operation) fail(reason, message string) {
 	*o.phase = failurePhase(reason)
 	o.finish(meta.Now())
 	o.setCondition(api.BackupConditionReady, meta.ConditionFalse, reason, message)
-}
-
-func (o *operation) finish(completion meta.Time) {
-	*o.completionTime = &completion
-	if *o.startTime != nil {
-		*o.duration = int64(completion.Sub((*o.startTime).Time).Seconds())
-	}
-}
-
-func waitOn(cluster *api.OperationClusterStatus, reason, message string) {
-	cluster.Phase = api.OperationPhasePending
-	cluster.Reason = reason
-	cluster.Message = message
-}
-
-func completeOn(cluster *api.OperationClusterStatus, reason, message string) bool {
-	if cluster.CompletionTime != nil {
-		return false
-	}
-	completion := meta.Now()
-	cluster.Phase = api.OperationPhaseCompleted
-	cluster.CompletionTime = &completion
-	cluster.Reason = reason
-	cluster.Message = message
-	return true
-}
-
-func failOn(cluster *api.OperationClusterStatus, reason, message string) {
-	now := meta.Now()
-	cluster.Phase = failurePhase(reason)
-	cluster.CompletionTime = &now
-	cluster.Reason = reason
-	cluster.Message = message
-}
-
-// operationOutcome is what the clusters of an operation add up to.
-type operationOutcome struct {
-	// finished tells that the operation finished on every cluster
-	finished  bool
-	completed []*api.OperationClusterStatus
-	failed    []*api.OperationClusterStatus
-}
-
-func (out operationOutcome) failurePhase() api.OperationPhase {
-	if len(out.completed) > 0 {
-		return api.OperationPhaseFailed
-	}
-	for _, cluster := range out.failed {
-		if cluster.Phase == api.OperationPhaseFailed {
-			return api.OperationPhaseFailed
-		}
-	}
-	return api.OperationPhaseAborted
 }
 
 // succeeded reports whether the operation finished successfully on every cluster.
@@ -229,6 +184,25 @@ func startedMessage(clusters []string) string {
 	return fmt.Sprintf("started on %s", clusterList(clusters))
 }
 
+func (o *operation) finish(completion meta.Time) {
+	*o.completionTime = &completion
+	if *o.startTime != nil {
+		*o.duration = int64(completion.Sub((*o.startTime).Time).Seconds())
+	}
+}
+
+func (out operationOutcome) failurePhase() api.OperationPhase {
+	if len(out.completed) > 0 {
+		return api.OperationPhaseFailed
+	}
+	for _, cluster := range out.failed {
+		if cluster.Phase == api.OperationPhaseFailed {
+			return api.OperationPhaseFailed
+		}
+	}
+	return api.OperationPhaseAborted
+}
+
 // failureOf returns the reason and the message of the Ready condition of an operation that failed
 // on some of its clusters: the reason of the first one, or, when it succeeded on others,
 // PartiallyCompleted; the message tells every failed cluster.
@@ -263,4 +237,30 @@ func clusterList(clusters []string) string {
 		return "cluster " + clusters[0]
 	}
 	return "clusters " + strings.Join(clusters, ", ")
+}
+
+func completeOn(cluster *api.OperationClusterStatus, reason, message string) bool {
+	if cluster.CompletionTime != nil {
+		return false
+	}
+	completion := meta.Now()
+	cluster.Phase = api.OperationPhaseCompleted
+	cluster.CompletionTime = &completion
+	cluster.Reason = reason
+	cluster.Message = message
+	return true
+}
+
+func failOn(cluster *api.OperationClusterStatus, reason, message string) {
+	now := meta.Now()
+	cluster.Phase = failurePhase(reason)
+	cluster.CompletionTime = &now
+	cluster.Reason = reason
+	cluster.Message = message
+}
+
+func waitOn(cluster *api.OperationClusterStatus, reason, message string) {
+	cluster.Phase = api.OperationPhasePending
+	cluster.Reason = reason
+	cluster.Message = message
 }

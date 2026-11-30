@@ -90,6 +90,9 @@ type Topology struct {
 	withoutStorage []string
 }
 
+// SettingResolver returns false for an optional source that does not have the key.
+type SettingResolver func(source core.EnvVar) (string, bool, error)
+
 // NewTopology resolves the hosts of every backup-enabled cluster of a normalized installation,
 // restricted to the named cluster when cluster is not empty.
 //
@@ -122,105 +125,6 @@ func NewTopology(normalized *api.ClickHouseInstallation, cluster string) (*Topol
 		topology.enabled = append(topology.enabled, newTopologyCluster(c, namer, containers))
 	}
 	return topology.restrict(cluster)
-}
-
-// ForCluster returns the topology restricted to one of the clusters it targets, or why that cluster
-// cannot be targeted.
-func (t *Topology) ForCluster(cluster string) (*Topology, error) {
-	if !slices.Contains(t.ClusterNames(), cluster) {
-		if err := t.backupOff(cluster); err != nil {
-			return nil, err
-		}
-		return nil, fmt.Errorf("%w: %s", ErrClusterNotFound, cluster)
-	}
-	return t.restrict(cluster)
-}
-
-// backupOff tells why backup is off on the named cluster of the installation, nil when it is not a cluster
-// of the installation whose backup is off.
-func (t *Topology) backupOff(cluster string) error {
-	switch {
-	case slices.Contains(t.withoutStorage, cluster):
-		return fmt.Errorf("%w: %s", ErrNoBackupStorage, cluster)
-	case slices.Contains(t.disabled, cluster):
-		return fmt.Errorf("%w: %s", ErrBackupDisabled, cluster)
-	}
-	return nil
-}
-
-// restrict returns a copy of the topology that targets the named cluster, or every backup-enabled
-// cluster for "".
-func (t *Topology) restrict(cluster string) (*Topology, error) {
-	restricted := &Topology{
-		installation:   t.installation,
-		namespace:      t.namespace,
-		enabled:        t.enabled,
-		disabled:       t.disabled,
-		withoutStorage: t.withoutStorage,
-	}
-	for _, c := range t.enabled {
-		if (cluster == "") || (c.name == cluster) {
-			restricted.clusters = append(restricted.clusters, c)
-		}
-	}
-	if cluster != "" {
-		if err := t.backupOff(cluster); err != nil {
-			return nil, err
-		}
-	}
-	switch {
-	case (cluster != "") && (len(restricted.clusters) == 0):
-		return nil, fmt.Errorf("%w: %s", ErrClusterNotFound, cluster)
-	case (len(restricted.clusters) == 0) && (len(t.withoutStorage) > 0):
-		return nil, fmt.Errorf("%w: %s", ErrNoBackupStorage, strings.Join(t.withoutStorage, ", "))
-	case len(restricted.clusters) == 0:
-		return nil, ErrBackupDisabled
-	case len(restricted.allReplicas()) == 0:
-		return nil, ErrNoTargetHosts
-	}
-	return restricted, nil
-}
-
-// ClusterNames returns the names of the clusters the topology targets, in spec order.
-func (t *Topology) ClusterNames() []string {
-	if t == nil {
-		return nil
-	}
-	var names []string
-	for _, c := range t.clusters {
-		names = append(names, c.name)
-	}
-	return names
-}
-
-// ClustersWithoutStorage returns the names of the clusters of the installation that turn backup on without a
-// storage, in spec order, whatever clusters the topology targets. An operation of every cluster leaves them out.
-func (t *Topology) ClustersWithoutStorage() []string {
-	if t == nil {
-		return nil
-	}
-	return slices.Clone(t.withoutStorage)
-}
-
-// BackupRequestedClusters returns the names of the clusters of a normalized installation that turn backup on, in
-// spec order, none for none: the backup-enabled ones, and those whose backup a missing storage leaves off.
-func BackupRequestedClusters(normalized *api.ClickHouseInstallation) []string {
-	return clusterNamesOf(normalized, (*api.ClusterBackup).IsRequested)
-}
-
-// clusterNamesOf returns the names of the clusters of a normalized installation whose backup the filter takes, in
-// spec order.
-func clusterNamesOf(normalized *api.ClickHouseInstallation, filter func(*api.ClusterBackup) bool) []string {
-	if normalized == nil {
-		return nil
-	}
-	var names []string
-	for _, cluster := range normalized.GetSpecT().GetConfiguration().GetClusters() {
-		if filter(cluster.GetBackup()) {
-			names = append(names, cluster.GetName())
-		}
-	}
-	return names
 }
 
 // prepareNormalized returns an addressable copy of a normalized installation. Template indexes
@@ -321,59 +225,37 @@ func newTopologyCluster(
 	return cluster
 }
 
-// An operation targets one cluster, the first.
-func (t *Topology) cluster() string {
-	if (t == nil) || (len(t.clusters) == 0) {
-		return ""
+// restrict returns a copy of the topology that targets the named cluster, or every backup-enabled
+// cluster for "".
+func (t *Topology) restrict(cluster string) (*Topology, error) {
+	restricted := &Topology{
+		installation:   t.installation,
+		namespace:      t.namespace,
+		enabled:        t.enabled,
+		disabled:       t.disabled,
+		withoutStorage: t.withoutStorage,
 	}
-	return t.clusters[0].name
-}
-
-func (t *Topology) configSecret() string {
-	if (t == nil) || (len(t.clusters) == 0) {
-		return ""
-	}
-	return t.clusters[0].configSecret
-}
-
-// firstPerShard returns the first host of every shard. Replicas of a shard hold the same
-// replicated data, so one host per shard is enough to back it up or restore it.
-func (t *Topology) firstPerShard() []string {
-	if t == nil {
-		return nil
-	}
-	var hosts []string
-	for _, cluster := range t.clusters {
-		for _, shard := range cluster.shards {
-			hosts = append(hosts, shard.hosts[0])
+	for _, c := range t.enabled {
+		if (cluster == "") || (c.name == cluster) {
+			restricted.clusters = append(restricted.clusters, c)
 		}
 	}
-	return hosts
-}
-
-// A shard with fewer replicas uses its first one.
-func (t *Topology) preferredPerShard() []string {
-	if t == nil {
-		return nil
-	}
-	var hosts []string
-	for _, cluster := range t.clusters {
-		for _, shard := range cluster.shards {
-			if cluster.preferredReplica < len(shard.hosts) {
-				hosts = append(hosts, shard.hosts[cluster.preferredReplica])
-			} else {
-				hosts = append(hosts, shard.hosts[0])
-			}
+	if cluster != "" {
+		if err := t.backupOff(cluster); err != nil {
+			return nil, err
 		}
 	}
-	return hosts
-}
-
-func (t *Topology) backupHosts(selection api.ReplicaSelection) []string {
-	if selection == api.ReplicaSelectionAllReplicas {
-		return t.allReplicas()
+	switch {
+	case (cluster != "") && (len(restricted.clusters) == 0):
+		return nil, fmt.Errorf("%w: %s", ErrClusterNotFound, cluster)
+	case (len(restricted.clusters) == 0) && (len(t.withoutStorage) > 0):
+		return nil, fmt.Errorf("%w: %s", ErrNoBackupStorage, strings.Join(t.withoutStorage, ", "))
+	case len(restricted.clusters) == 0:
+		return nil, ErrBackupDisabled
+	case len(restricted.allReplicas()) == 0:
+		return nil, ErrNoTargetHosts
 	}
-	return t.preferredPerShard()
+	return restricted, nil
 }
 
 // allReplicas returns every host of every shard.
@@ -390,19 +272,70 @@ func (t *Topology) allReplicas() []string {
 	return hosts
 }
 
-// hosts returns the hosts a backup with the given replica selection targets.
-func (t *Topology) hosts(selection api.ReplicaSelection) []string {
-	if selection == api.ReplicaSelectionAllReplicas {
-		return t.allReplicas()
+// ForCluster returns the topology restricted to one of the clusters it targets, or why that cluster
+// cannot be targeted.
+func (t *Topology) ForCluster(cluster string) (*Topology, error) {
+	if !slices.Contains(t.ClusterNames(), cluster) {
+		if err := t.backupOff(cluster); err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%w: %s", ErrClusterNotFound, cluster)
 	}
-	return t.firstPerShard()
+	return t.restrict(cluster)
 }
 
-func (t *Topology) Naming() string {
-	if (t == nil) || (len(t.clusters) == 0) {
-		return ""
+// ClusterNames returns the names of the clusters the topology targets, in spec order.
+func (t *Topology) ClusterNames() []string {
+	if t == nil {
+		return nil
 	}
-	return t.clusters[0].naming
+	var names []string
+	for _, c := range t.clusters {
+		names = append(names, c.name)
+	}
+	return names
+}
+
+// backupOff tells why backup is off on the named cluster of the installation, nil when it is not a cluster
+// of the installation whose backup is off.
+func (t *Topology) backupOff(cluster string) error {
+	switch {
+	case slices.Contains(t.withoutStorage, cluster):
+		return fmt.Errorf("%w: %s", ErrNoBackupStorage, cluster)
+	case slices.Contains(t.disabled, cluster):
+		return fmt.Errorf("%w: %s", ErrBackupDisabled, cluster)
+	}
+	return nil
+}
+
+// ClustersWithoutStorage returns the names of the clusters of the installation that turn backup on without a
+// storage, in spec order, whatever clusters the topology targets. An operation of every cluster leaves them out.
+func (t *Topology) ClustersWithoutStorage() []string {
+	if t == nil {
+		return nil
+	}
+	return slices.Clone(t.withoutStorage)
+}
+
+// BackupRequestedClusters returns the names of the clusters of a normalized installation that turn backup on, in
+// spec order, none for none: the backup-enabled ones, and those whose backup a missing storage leaves off.
+func BackupRequestedClusters(normalized *api.ClickHouseInstallation) []string {
+	return clusterNamesOf(normalized, (*api.ClusterBackup).IsRequested)
+}
+
+// clusterNamesOf returns the names of the clusters of a normalized installation whose backup the filter takes, in
+// spec order.
+func clusterNamesOf(normalized *api.ClickHouseInstallation, filter func(*api.ClusterBackup) bool) []string {
+	if normalized == nil {
+		return nil
+	}
+	var names []string
+	for _, cluster := range normalized.GetSpecT().GetConfiguration().GetClusters() {
+		if filter(cluster.GetBackup()) {
+			names = append(names, cluster.GetName())
+		}
+	}
+	return names
 }
 
 func (t *Topology) ClusterNamings() map[string]string {
@@ -430,76 +363,55 @@ func (t *Topology) Namespace() string {
 	return t.namespace
 }
 
-func (t *Topology) Cluster() string {
-	return t.cluster()
-}
-
-// A shard counts as backed up when any of its replicas made the backup.
-func (t *Topology) ShardOf(host string) string {
-	if t == nil {
+// An operation targets one cluster, the first.
+func (t *Topology) cluster() string {
+	if (t == nil) || (len(t.clusters) == 0) {
 		return ""
 	}
-	for _, c := range t.enabled {
-		for _, shard := range c.shards {
-			if slices.Contains(shard.hosts, host) {
-				return c.name + "/" + shard.name
-			}
-		}
-	}
-	return ""
+	return t.clusters[0].name
 }
 
-// Endpoint returns how to reach the host: its FQDN, ports and TLS. A host outside the backup-enabled clusters
-// gets its bare name.
-func (t *Topology) Endpoint(host string) HostEndpoint {
-	if t != nil {
-		for _, c := range t.enabled {
-			if found, ok := c.endpoints[host]; ok {
-				return found
-			}
-		}
+func (t *Topology) Naming() string {
+	if (t == nil) || (len(t.clusters) == 0) {
+		return ""
 	}
-	return HostEndpoint{Address: host}
-}
-
-func (t *Topology) ConfigSecret() string {
-	return t.configSecret()
+	return t.clusters[0].naming
 }
 
 func (t *Topology) FirstPerShard() []string {
 	return t.firstPerShard()
 }
 
-func (t *Topology) AllReplicas() []string {
-	return t.allReplicas()
+// firstPerShard returns the first host of every shard. Replicas of a shard hold the same
+// replicated data, so one host per shard is enough to back it up or restore it.
+func (t *Topology) firstPerShard() []string {
+	if t == nil {
+		return nil
+	}
+	var hosts []string
+	for _, cluster := range t.clusters {
+		for _, shard := range cluster.shards {
+			hosts = append(hosts, shard.hosts[0])
+		}
+	}
+	return hosts
 }
 
-func (t *Topology) BackupHosts(selection api.ReplicaSelection) []string {
-	return t.backupHosts(selection)
+func (t *Topology) AllReplicas() []string {
+	return t.allReplicas()
 }
 
 func (t *Topology) Hosts(selection api.ReplicaSelection) []string {
 	return t.hosts(selection)
 }
 
-func (t *Topology) RunNaming() Naming {
-	naming := Naming{Template: t.Naming(), Cluster: t.cluster(), Installation: t.installation, Namespace: t.namespace,
-		ShardOf: map[string]int{}}
-	if (t == nil) || (len(t.clusters) == 0) {
-		return naming
+// hosts returns the hosts a backup with the given replica selection targets.
+func (t *Topology) hosts(selection api.ReplicaSelection) []string {
+	if selection == api.ReplicaSelectionAllReplicas {
+		return t.allReplicas()
 	}
-	// system.clusters numbers the shards of the layout from 1, in layout order
-	for i, shard := range t.clusters[0].shards {
-		naming.Shards = append(naming.Shards, shard.name)
-		for _, host := range shard.hosts {
-			naming.ShardOf[host] = i
-		}
-	}
-	return naming
+	return t.firstPerShard()
 }
-
-// SettingResolver returns false for an optional source that does not have the key.
-type SettingResolver func(source core.EnvVar) (string, bool, error)
 
 func (t *Topology) PathCheck(operation api.BackupRunOperation, selection api.ReplicaSelection, resolve SettingResolver) (*PathCheck, error) {
 	check := &PathCheck{
@@ -538,4 +450,92 @@ func (t *Topology) PathCheck(operation api.BackupRunOperation, selection api.Rep
 		check.Clusters = append(check.Clusters, pathCluster)
 	}
 	return check, nil
+}
+
+func (t *Topology) Cluster() string {
+	return t.cluster()
+}
+
+// A shard counts as backed up when any of its replicas made the backup.
+func (t *Topology) ShardOf(host string) string {
+	if t == nil {
+		return ""
+	}
+	for _, c := range t.enabled {
+		for _, shard := range c.shards {
+			if slices.Contains(shard.hosts, host) {
+				return c.name + "/" + shard.name
+			}
+		}
+	}
+	return ""
+}
+
+// Endpoint returns how to reach the host: its FQDN, ports and TLS. A host outside the backup-enabled clusters
+// gets its bare name.
+func (t *Topology) Endpoint(host string) HostEndpoint {
+	if t != nil {
+		for _, c := range t.enabled {
+			if found, ok := c.endpoints[host]; ok {
+				return found
+			}
+		}
+	}
+	return HostEndpoint{Address: host}
+}
+
+func (t *Topology) ConfigSecret() string {
+	return t.configSecret()
+}
+
+func (t *Topology) configSecret() string {
+	if (t == nil) || (len(t.clusters) == 0) {
+		return ""
+	}
+	return t.clusters[0].configSecret
+}
+
+func (t *Topology) BackupHosts(selection api.ReplicaSelection) []string {
+	return t.backupHosts(selection)
+}
+
+func (t *Topology) backupHosts(selection api.ReplicaSelection) []string {
+	if selection == api.ReplicaSelectionAllReplicas {
+		return t.allReplicas()
+	}
+	return t.preferredPerShard()
+}
+
+// A shard with fewer replicas uses its first one.
+func (t *Topology) preferredPerShard() []string {
+	if t == nil {
+		return nil
+	}
+	var hosts []string
+	for _, cluster := range t.clusters {
+		for _, shard := range cluster.shards {
+			if cluster.preferredReplica < len(shard.hosts) {
+				hosts = append(hosts, shard.hosts[cluster.preferredReplica])
+			} else {
+				hosts = append(hosts, shard.hosts[0])
+			}
+		}
+	}
+	return hosts
+}
+
+func (t *Topology) BackupNaming() BackupNaming {
+	naming := BackupNaming{Template: t.Naming(), Cluster: t.cluster(), Installation: t.installation, Namespace: t.namespace,
+		ShardOf: map[string]int{}}
+	if (t == nil) || (len(t.clusters) == 0) {
+		return naming
+	}
+	// system.clusters numbers the shards of the layout from 1, in layout order
+	for i, shard := range t.clusters[0].shards {
+		naming.Shards = append(naming.Shards, shard.name)
+		for _, host := range shard.hosts {
+			naming.ShardOf[host] = i
+		}
+	}
+	return naming
 }

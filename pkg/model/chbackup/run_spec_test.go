@@ -160,9 +160,9 @@ func TestRunNowCarriesTheRetentionOfItsSchedule(t *testing.T) {
 	require.Equal(t, []api.BackupRetentionPin{{Name: "nightly-20251201000000"}, {Name: "nightly-20251202000000"}}, spec.KeepBackups)
 	require.Equal(t, previous, spec.Previous)
 	require.Equal(t, "nightly-20260101T120000", spec.BackupName)
-	_, inSeries := Naming{}.SeriesKey("h", spec.BackupName, "nightly")
+	_, inSeries := BackupNaming{}.SeriesKey("h", spec.BackupName, "nightly")
 	require.True(t, inSeries, "the series of the schedule holds it, which retention keeps as made at once")
-	_, atOnce := Naming{}.KeyTime(spec.BackupName, "nightly")
+	_, atOnce := BackupNaming{}.KeyTime(spec.BackupName, "nightly")
 	require.True(t, atOnce)
 }
 

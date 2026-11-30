@@ -445,7 +445,7 @@ func reasonsOf(events []postedEvent) []string {
 
 func backupSpec(name string, hosts ...string) *model.RunSpec {
 	return &model.RunSpec{Operation: api.BackupRunOperationBackup, Cluster: "main", BackupName: name, BackupHosts: hosts,
-		Naming: model.Naming{}}
+		Naming: model.BackupNaming{}}
 }
 
 // A backup is made by create_remote --rbac of its name on every host at once, inserted into system.backup_actions of
@@ -876,7 +876,7 @@ func TestOrchestratorNamesTheBackupOfEveryShard(t *testing.T) {
 	spec := &model.RunSpec{
 		Operation: api.BackupRunOperationBackup, Cluster: "main", Prefix: "nightly",
 		Slot:        time.Date(2026, time.November, 12, 3, 0, 0, 0, time.UTC),
-		Naming:      model.Naming{Template: api.BackupNamingShardTime, Cluster: "main", Shards: []string{"0", "1"}, ShardOf: map[string]int{"h0": 0, "h1": 1}},
+		Naming:      model.BackupNaming{Template: api.BackupNamingShardTime, Cluster: "main", Shards: []string{"0", "1"}, ShardOf: map[string]int{"h0": 0, "h1": 1}},
 		Entries:     model.SlotEntries([]api.BackupScheduleEntry{{Period: api.BackupPeriodDaily, Keep: 2}}, "03:00", ""),
 		BackupHosts: []string{"h0", "h1"},
 	}
@@ -1031,7 +1031,7 @@ func TestOrchestratorRestoresABackupNamedWithAPrefix(t *testing.T) {
 	ch.hosts["h1"].remote = []backupRow{{Name: "nightly-shard2-20261112030000", DataSize: 1, MetadataSize: 1}}
 	spec := &model.RunSpec{Operation: api.BackupRunOperationRestore, Cluster: "main", BackupName: "nightly-shard1-20261112030000",
 		SchemaHosts: []string{"h0", "h1"}, DataHosts: []string{"h0", "h1"},
-		Naming: model.Naming{Template: "{prefix}-shard{shardNum}-{YYYYMMDDHHIISS}", Cluster: "main", Shards: []string{"0", "1"}, ShardOf: map[string]int{"h0": 0, "h1": 1}}}
+		Naming: model.BackupNaming{Template: "{prefix}-shard{shardNum}-{YYYYMMDDHHIISS}", Cluster: "main", Shards: []string{"0", "1"}, ShardOf: map[string]int{"h0": 0, "h1": 1}}}
 	outcome, _, _ := runOf(t, ch, spec, nil)
 	require.False(t, outcome.failed, outcome.message)
 	require.Equal(t, []string{

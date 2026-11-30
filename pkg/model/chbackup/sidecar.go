@@ -83,17 +83,28 @@ func newSidecarSettings(host *api.Host, containers interfaces.IContainerManager)
 	return settings
 }
 
-// cannotVerify returns the settings marked unverifiable for the reason given, as one line.
-func (s sidecarSettings) cannotVerify(reason string) sidecarSettings {
-	s.unverifiable = strings.Join(strings.Fields(reason), " ")
-	s.sources = nil
-	return s
-}
-
-// equal reports whether two hosts take the settings alike.
-func (s sidecarSettings) equal(other sidecarSettings) bool {
-	return (s.unverifiable == other.unverifiable) &&
-		apiEquality.Semantic.DeepEqual(s.sources, other.sources)
+// namesConfigFile reports whether a command line may name a configuration file of clickhouse-backup: a word of
+// an argument, which a shell may split it into, is the flag that does. Any argument holding the flag with two
+// dashes counts as well, wherever a wrapper puts it. A command line that only looks so, as a flag of another
+// command does, counts all the same: the settings of the sidecar are then taken as unknown, never wrongly as
+// known.
+func namesConfigFile(args []string) bool {
+	for _, arg := range args {
+		if strings.Contains(arg, commandFlagDash+commandFlagDash+configFlagName) {
+			return true
+		}
+		for _, word := range strings.Fields(arg) {
+			word = strings.Trim(word, commandWordQuotes)
+			if !strings.HasPrefix(word, commandFlagDash) {
+				continue
+			}
+			name, _, _ := strings.Cut(strings.TrimLeft(word, commandFlagDash), commandFlagValueSep)
+			if (name == configFlagName) || (name == configFlagAlias) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // The first entry is the configuration Secret key, standing for the file. Later sidecar env vars take precedence.
@@ -153,26 +164,15 @@ func alwaysSets(envVar core.EnvVar) bool {
 	return true
 }
 
-// namesConfigFile reports whether a command line may name a configuration file of clickhouse-backup: a word of
-// an argument, which a shell may split it into, is the flag that does. Any argument holding the flag with two
-// dashes counts as well, wherever a wrapper puts it. A command line that only looks so, as a flag of another
-// command does, counts all the same: the settings of the sidecar are then taken as unknown, never wrongly as
-// known.
-func namesConfigFile(args []string) bool {
-	for _, arg := range args {
-		if strings.Contains(arg, commandFlagDash+commandFlagDash+configFlagName) {
-			return true
-		}
-		for _, word := range strings.Fields(arg) {
-			word = strings.Trim(word, commandWordQuotes)
-			if !strings.HasPrefix(word, commandFlagDash) {
-				continue
-			}
-			name, _, _ := strings.Cut(strings.TrimLeft(word, commandFlagDash), commandFlagValueSep)
-			if (name == configFlagName) || (name == configFlagAlias) {
-				return true
-			}
-		}
-	}
-	return false
+// cannotVerify returns the settings marked unverifiable for the reason given, as one line.
+func (s sidecarSettings) cannotVerify(reason string) sidecarSettings {
+	s.unverifiable = strings.Join(strings.Fields(reason), " ")
+	s.sources = nil
+	return s
+}
+
+// equal reports whether two hosts take the settings alike.
+func (s sidecarSettings) equal(other sidecarSettings) bool {
+	return (s.unverifiable == other.unverifiable) &&
+		apiEquality.Semantic.DeepEqual(s.sources, other.sources)
 }

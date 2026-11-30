@@ -40,10 +40,6 @@ type runKey struct {
 	operation api.BackupRunOperation
 }
 
-func (k runKey) String() string {
-	return fmt.Sprintf("%s:%s/%s cluster %s %s", k.kind, k.namespace, k.name, k.cluster, k.operation)
-}
-
 type run struct {
 	key         runKey
 	chi         string
@@ -52,30 +48,6 @@ type run struct {
 	cancel      context.CancelFunc
 	outcome     runOutcome
 	interrupted bool
-}
-
-func (r *run) snapshot() *api.BackupRunStatus {
-	r.orch.mu.Lock()
-	defer r.orch.mu.Unlock()
-	return r.orch.status.DeepCopy()
-}
-
-func (r *run) ended() bool {
-	select {
-	case <-r.done:
-		return true
-	default:
-		return false
-	}
-}
-
-func (r *run) finished() (runOutcome, bool) {
-	select {
-	case <-r.done:
-		return r.outcome, !r.interrupted
-	default:
-		return runOutcome{}, false
-	}
 }
 
 // Around a leadership change, controllers can reconcile before or after the registry runs, so the reconcile is retried.
@@ -91,16 +63,6 @@ type runRegistry struct {
 	newClickHouse func(spec *model.RunSpec) (clickHouse, error)
 	clock         clock.WithTicker
 	poll          time.Duration
-}
-
-func newRunRegistry() *runRegistry {
-	return &runRegistry{
-		runs:          map[runKey]*run{},
-		notify:        map[string]chan event.GenericEvent{},
-		newClickHouse: func(spec *model.RunSpec) (clickHouse, error) { return newClickHouseSQL(spec.Endpoint) },
-		clock:         clock.RealClock{},
-		poll:          pollInterval,
-	}
 }
 
 var runs = newRunRegistry()
@@ -141,6 +103,15 @@ func (r *runRegistry) settle(ctx context.Context) error {
 	return nil
 }
 
+func (r *run) ended() bool {
+	select {
+	case <-r.done:
+		return true
+	default:
+		return false
+	}
+}
+
 func (r *runRegistry) NeedLeaderElection() bool {
 	return true
 }
@@ -149,27 +120,19 @@ func Runs() *runRegistry {
 	return runs
 }
 
-func (r *runRegistry) Notifications(kind string) chan event.GenericEvent {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.notify[kind] == nil {
-		r.notify[kind] = make(chan event.GenericEvent, 1024)
+func (r *run) finished() (runOutcome, bool) {
+	select {
+	case <-r.done:
+		return r.outcome, !r.interrupted
+	default:
+		return runOutcome{}, false
 	}
-	return r.notify[kind]
 }
 
 func (r *runRegistry) get(key runKey) *run {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.runs[key]
-}
-
-func (r *runRegistry) forget(key runKey) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if run := r.runs[key]; (run != nil) && run.ended() {
-		delete(r.runs, key)
-	}
 }
 
 func (r *runRegistry) stopOwner(kind string, uid kubeTypes.UID) bool {
@@ -196,19 +159,18 @@ func (r *runRegistry) forgetOwner(kind string, uid kubeTypes.UID) {
 	}
 }
 
-func (r *runRegistry) busy(namespace, chiName, cluster string, except runKey) bool {
+func (r *run) snapshot() *api.BackupRunStatus {
+	r.orch.mu.Lock()
+	defer r.orch.mu.Unlock()
+	return r.orch.status.DeepCopy()
+}
+
+func (r *runRegistry) forget(key runKey) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for key, run := range r.runs {
-		own := (key.kind == except.kind) && (key.uid == except.uid)
-		if own || (key.namespace != namespace) || (run.chi != chiName) || (key.cluster != cluster) {
-			continue
-		}
-		if !run.ended() {
-			return true
-		}
+	if run := r.runs[key]; (run != nil) && run.ended() {
+		delete(r.runs, key)
 	}
-	return false
 }
 
 func (r *runRegistry) start(
@@ -280,4 +242,42 @@ func (r *runRegistry) start(
 		run.interrupted = ctx.Err() != nil
 	}()
 	return run, nil
+}
+
+func (r *runRegistry) Notifications(kind string) chan event.GenericEvent {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.notify[kind] == nil {
+		r.notify[kind] = make(chan event.GenericEvent, 1024)
+	}
+	return r.notify[kind]
+}
+
+func (k runKey) String() string {
+	return fmt.Sprintf("%s:%s/%s cluster %s %s", k.kind, k.namespace, k.name, k.cluster, k.operation)
+}
+
+func (r *runRegistry) busy(namespace, chiName, cluster string, except runKey) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for key, run := range r.runs {
+		own := (key.kind == except.kind) && (key.uid == except.uid)
+		if own || (key.namespace != namespace) || (run.chi != chiName) || (key.cluster != cluster) {
+			continue
+		}
+		if !run.ended() {
+			return true
+		}
+	}
+	return false
+}
+
+func newRunRegistry() *runRegistry {
+	return &runRegistry{
+		runs:          map[runKey]*run{},
+		notify:        map[string]chan event.GenericEvent{},
+		newClickHouse: func(spec *model.RunSpec) (clickHouse, error) { return newClickHouseSQL(spec.Endpoint) },
+		clock:         clock.RealClock{},
+		poll:          pollInterval,
+	}
 }

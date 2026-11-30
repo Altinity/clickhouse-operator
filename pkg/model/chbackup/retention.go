@@ -35,21 +35,77 @@ type SlotEntry struct {
 	Zone *time.Location
 }
 
-// "" and an unknown zone mean UTC.
-func SlotEntries(entries []api.BackupScheduleEntry, scheduleTime, zone string) []SlotEntry {
-	location := loadZone(zone)
-	var resolved []SlotEntry
-	for _, entry := range entries {
-		hour, minute, _ := api.ParseScheduleTime(scheduleTime)
-		if entry.Period == api.BackupPeriodMinute {
-			hour, minute = 0, 0
+type BackupSets struct {
+	// Complete holds backups that each shard that must hold them lists on a replica, not broken.
+	Complete map[string]bool
+	WithData map[string]bool
+	Empty    map[string]bool
+	Sized    map[string]bool
+	Broken   map[string]bool
+	All      map[string]bool
+	// Stored describes each backup of All as the hosts list it.
+	Stored map[string]*StoredDetail
+}
+
+// StoredDetail is what the hosts list of a backup.
+type StoredDetail struct {
+	// Created is the earliest creation time that a host lists, zero when none tells one.
+	Created time.Time
+	// Size is the sum of the sizes that the hosts list.
+	Size uint64
+	// Base is the backup the first host that lists the backup names as required, as listed.
+	Base string
+	// BaseKey is the key of Base, empty when Base is not a backup of the listing.
+	BaseKey string
+}
+
+type Retention struct {
+	Naming  BackupNaming
+	Prefix  string
+	Entries []SlotEntry
+	// Made is always kept.
+	Made string
+	// Zero pin end means no end.
+	Pinned   map[string]time.Time
+	Previous []api.RetiredScheduleRules
+	// Zero Now expires nothing.
+	Now time.Time
+	// Writing are incomplete backups that a create_remote or upload may still write. Never delete them.
+	Writing map[string]bool
+}
+
+// Zero Until means no end.
+type HeldKey struct {
+	Key     string
+	Expires time.Time
+}
+
+// All lists are newest first.
+type RetentionPlan struct {
+	Obsolete []string
+	Held     []HeldKey
+	Keep     map[string]bool
+	Expired  []string
+	Writing  []string
+}
+
+type keyed struct {
+	key, name string
+}
+
+func WinnerEntry(entries []SlotEntry, tag string, tolerance int) (int, []int) {
+	winner, weight := -1, 0.0
+	var matched []int
+	for i, entry := range entries {
+		if !SlotMatches(entry, tag, tolerance) {
+			continue
 		}
-		resolved = append(resolved, SlotEntry{
-			Period: entry.Period, Hour: hour, Minute: minute, Day: entry.GetDay(), Keep: int(entry.Keep),
-			Incremental: entry.IsIncremental(), ConfigOverrides: api.ConfigOverrides(entry.ConfigOverrides), Zone: location,
-		})
+		matched = append(matched, i)
+		if entry.Period.Weight() > weight {
+			winner, weight = i, entry.Period.Weight()
+		}
 	}
-	return resolved
+	return winner, matched
 }
 
 // The tag may be up to tolerance seconds after the scheduled time. For a scheduled time in a DST gap, see inGapSlot.
@@ -95,21 +151,6 @@ func SlotMatches(entry SlotEntry, tag string, tolerance int) bool {
 	return false
 }
 
-func WinnerEntry(entries []SlotEntry, tag string, tolerance int) (int, []int) {
-	winner, weight := -1, 0.0
-	var matched []int
-	for i, entry := range entries {
-		if !SlotMatches(entry, tag, tolerance) {
-			continue
-		}
-		matched = append(matched, i)
-		if entry.Period.Weight() > weight {
-			winner, weight = i, entry.Period.Weight()
-		}
-	}
-	return winner, matched
-}
-
 func IncrementalEntry(entries []SlotEntry) int {
 	for i, entry := range entries {
 		if entry.Incremental {
@@ -119,94 +160,9 @@ func IncrementalEntry(entries []SlotEntry) int {
 	return -1
 }
 
-func SlotTag(t time.Time, zone string) string {
-	location := time.UTC
-	if (zone != "") && (zone != "UTC") {
-		var err error
-		if location, err = time.LoadLocation(zone); err != nil {
-			return ""
-		}
-	}
-	return t.In(location).Format(api.BackupTagLayout)
-}
-
-// loadZone returns nil for UTC and for an unknown zone.
-func loadZone(zone string) *time.Location {
-	if (zone == "") || (zone == "UTC") {
-		return nil
-	}
-	location, err := time.LoadLocation(zone)
-	if err != nil {
-		return nil
-	}
-	return location
-}
-
-type BackupSets struct {
-	// Complete holds backups that each shard that must hold them lists on a replica, not broken.
-	Complete map[string]bool
-	WithData map[string]bool
-	Empty    map[string]bool
-	Sized    map[string]bool
-	Broken   map[string]bool
-	All      map[string]bool
-	// Stored describes each backup of All as the hosts list it.
-	Stored map[string]*StoredDetail
-}
-
-// StoredDetail is what the hosts list of a backup.
-type StoredDetail struct {
-	// Created is the earliest creation time that a host lists, zero when none tells one.
-	Created time.Time
-	// Size is the sum of the sizes that the hosts list.
-	Size uint64
-	// Base is the backup the first host that lists the backup names as required, as listed.
-	Base string
-	// BaseKey is the key of Base, empty when Base is not a backup of the listing.
-	BaseKey string
-}
-
 func NewBackupSets() BackupSets {
 	return BackupSets{Complete: map[string]bool{}, WithData: map[string]bool{}, Empty: map[string]bool{}, Sized: map[string]bool{},
 		Broken: map[string]bool{}, All: map[string]bool{}, Stored: map[string]*StoredDetail{}}
-}
-
-type Retention struct {
-	Naming  Naming
-	Prefix  string
-	Entries []SlotEntry
-	// Made is always kept.
-	Made string
-	// Zero pin end means no end.
-	Pinned   map[string]time.Time
-	Previous []api.RetiredScheduleRules
-	// Zero Now expires nothing.
-	Now time.Time
-	// Writing are incomplete backups that a create_remote or upload may still write. Never delete them.
-	Writing map[string]bool
-}
-
-// Zero Until means no end.
-type HeldKey struct {
-	Key     string
-	Expires time.Time
-}
-
-// All lists are newest first.
-type RetentionPlan struct {
-	Obsolete []string
-	Held     []HeldKey
-	Keep     map[string]bool
-	Expired  []string
-	Writing  []string
-}
-
-type keyed struct {
-	key, name string
-}
-
-func (r Retention) alive(end time.Time) bool {
-	return end.IsZero() || r.Now.IsZero() || r.Now.Before(end)
 }
 
 // A backup empty on every host is never deleted. An incomplete one is deleted only after a newer complete one exists.
@@ -330,27 +286,6 @@ func (r Retention) rulesKept(entries []SlotEntry, ordered []keyed) map[string]in
 	return kept
 }
 
-func longestEntry(entries []SlotEntry) int {
-	longest := -1
-	for i, entry := range entries {
-		if (longest < 0) || (entry.Period.Weight() > entries[longest].Period.Weight()) {
-			longest = i
-		}
-	}
-	return longest
-}
-
-// Zero time means no end, so it wins.
-func later(a, b time.Time) time.Time {
-	if a.IsZero() || b.IsZero() {
-		return time.Time{}
-	}
-	if a.After(b) {
-		return a
-	}
-	return b
-}
-
 // A hold expires Keep periods of the keeping entry after the backup time. Zero time means no end.
 func (r Retention) heldExpiries(ordered []keyed) (held, byEntry map[string]time.Time) {
 	held, byEntry = map[string]time.Time{}, map[string]time.Time{}
@@ -406,8 +341,45 @@ func (r Retention) heldExpiries(ordered []keyed) (held, byEntry map[string]time.
 	return held, byEntry
 }
 
+func SlotTag(t time.Time, zone string) string {
+	location := time.UTC
+	if (zone != "") && (zone != "UTC") {
+		var err error
+		if location, err = time.LoadLocation(zone); err != nil {
+			return ""
+		}
+	}
+	return t.In(location).Format(api.BackupTagLayout)
+}
+
+// loadZone returns nil for UTC and for an unknown zone.
+func loadZone(zone string) *time.Location {
+	if (zone == "") || (zone == "UTC") {
+		return nil
+	}
+	location, err := time.LoadLocation(zone)
+	if err != nil {
+		return nil
+	}
+	return location
+}
+
+func longestEntry(entries []SlotEntry) int {
+	longest := -1
+	for i, entry := range entries {
+		if (longest < 0) || (entry.Period.Weight() > entries[longest].Period.Weight()) {
+			longest = i
+		}
+	}
+	return longest
+}
+
+func (r Retention) alive(end time.Time) bool {
+	return end.IsZero() || r.Now.IsZero() || r.Now.Before(end)
+}
+
 // The base is "" (a full backup) when the chain reaches keep.
-func IncrementalBase(naming Naming, prefix string, required map[string]map[string]string, hosts []string, keep int) (string, int) {
+func IncrementalBase(naming BackupNaming, prefix string, required map[string]map[string]string, hosts []string, keep int) (string, int) {
 	counts := map[string]int{}
 	for _, host := range hosts {
 		for key := range required[host] {
@@ -451,7 +423,7 @@ func IncrementalBase(naming Naming, prefix string, required map[string]map[strin
 }
 
 // A pin without until (zero time) wins over other pins of the same backup.
-func PinnedKeys(naming Naming, prefix string, keepBackups []api.BackupRetentionPin) map[string]time.Time {
+func PinnedKeys(naming BackupNaming, prefix string, keepBackups []api.BackupRetentionPin) map[string]time.Time {
 	pinned := map[string]time.Time{}
 	if naming.HoldsPrefix() {
 		// the names carry the prefix of the series
@@ -476,4 +448,32 @@ func PinnedKeys(naming Naming, prefix string, keepBackups []api.BackupRetentionP
 		}
 	}
 	return pinned
+}
+
+// Zero time means no end, so it wins.
+func later(a, b time.Time) time.Time {
+	if a.IsZero() || b.IsZero() {
+		return time.Time{}
+	}
+	if a.After(b) {
+		return a
+	}
+	return b
+}
+
+// "" and an unknown zone mean UTC.
+func SlotEntries(entries []api.BackupScheduleEntry, scheduleTime, zone string) []SlotEntry {
+	location := loadZone(zone)
+	var resolved []SlotEntry
+	for _, entry := range entries {
+		hour, minute, _ := api.ParseScheduleTime(scheduleTime)
+		if entry.Period == api.BackupPeriodMinute {
+			hour, minute = 0, 0
+		}
+		resolved = append(resolved, SlotEntry{
+			Period: entry.Period, Hour: hour, Minute: minute, Day: entry.GetDay(), Keep: int(entry.Keep),
+			Incremental: entry.IsIncremental(), ConfigOverrides: api.ConfigOverrides(entry.ConfigOverrides), Zone: location,
+		})
+	}
+	return resolved
 }

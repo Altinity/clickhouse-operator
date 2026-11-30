@@ -170,7 +170,7 @@ func retentionOf(t *testing.T, schedules, made string, names, incomplete, empty,
 		pins = append(pins, api.BackupRetentionPin{Name: name})
 	}
 	retention := Retention{Prefix: "d", Entries: slotEntriesOf(t, schedules, ""), Made: made,
-		Pinned: PinnedKeys(Naming{}, "d", pins), Previous: previous}
+		Pinned: PinnedKeys(BackupNaming{}, "d", pins), Previous: previous}
 	plan := retention.Plan(names, sets)
 	return plan.Obsolete, heldNames(plan), plan.Keep
 }
@@ -430,7 +430,7 @@ func TestRetentionHoldsEveryChange(t *testing.T) {
 // Backups named by the template of the Altinity usual backup workflow, after the time their run started, count for the
 // scheduled times of the entries with its tolerance; one pinned by the name of the backup of any shard stays.
 func TestRetentionOfTemplateNamedBackups(t *testing.T) {
-	naming := Naming{Template: api.BackupNamingShardTime, Cluster: "main", Shards: []string{"0", "1"}, ShardOf: map[string]int{"h0": 0, "h1": 1}}
+	naming := BackupNaming{Template: api.BackupNamingShardTime, Cluster: "main", Shards: []string{"0", "1"}, ShardOf: map[string]int{"h0": 0, "h1": 1}}
 	keys := []string{"20261108020412", "20261109021733", "20261110020059", "20261111020502", "20261111143000", "20261112020911"}
 	sets := NewBackupSets()
 	for _, key := range keys {
@@ -472,7 +472,7 @@ func TestIncrementalBase(t *testing.T) {
 			"h1": {d1: "", r1: d1, d2: r1}}, keep: 3, base: d2, chain: 2},
 	} {
 		t.Run(name, func(t *testing.T) {
-			base, chain := IncrementalBase(Naming{}, "d", tc.series, []string{"h0", "h1"}, tc.keep)
+			base, chain := IncrementalBase(BackupNaming{}, "d", tc.series, []string{"h0", "h1"}, tc.keep)
 			require.Equal(t, tc.base, base)
 			require.Equal(t, tc.chain, chain)
 		})
@@ -482,7 +482,7 @@ func TestIncrementalBase(t *testing.T) {
 // A name a template makes tells its shard, its prefix and its time, a T before the hour for one made at once; a name
 // of another cluster, shard or time of no time is none of them.
 func TestNaming(t *testing.T) {
-	naming := Naming{Template: "{cluster}-{prefix}-shard{shardNum}-{YYYYMMDDHHIISS}", Cluster: "main",
+	naming := BackupNaming{Template: "{cluster}-{prefix}-shard{shardNum}-{YYYYMMDDHHIISS}", Cluster: "main",
 		Shards: []string{"0", "1"}, ShardOf: map[string]int{"h0": 0, "h1": 1}}
 	require.True(t, naming.HoldsPrefix())
 	require.Equal(t, SlotTolerance, naming.Tolerance())
@@ -520,7 +520,7 @@ func TestNaming(t *testing.T) {
 	_, ok = naming.SeriesKey("h1", "main-weekly-shard2-20261112020000", "nightly")
 	require.False(t, ok, "the backup of another series")
 
-	plain := Naming{}
+	plain := BackupNaming{}
 	key, ok = plain.SeriesKey("h0", "nightly-20261112T020000", "nightly")
 	require.True(t, ok)
 	require.Equal(t, "nightly-20261112T020000", key)
@@ -535,7 +535,7 @@ func TestNaming(t *testing.T) {
 // the layout names it, and {shardNum} by its number from 1: a name tells the shard by either, and a backup of the series
 // of a host is that of its own shard alone.
 func TestNamingByShardNameAndNumber(t *testing.T) {
-	byIndex := Naming{Template: "{prefix}-s{shard}-{YYYYMMDDHHIISS}", Cluster: "main", Shards: []string{"0", "1"},
+	byIndex := BackupNaming{Template: "{prefix}-s{shard}-{YYYYMMDDHHIISS}", Cluster: "main", Shards: []string{"0", "1"},
 		ShardOf: map[string]int{"h0": 0, "h1": 1}}
 	name, err := byIndex.HostName("h0", "20261112020000", "nightly")
 	require.NoError(t, err)
@@ -546,7 +546,7 @@ func TestNamingByShardNameAndNumber(t *testing.T) {
 	_, ok = byIndex.Parse("nightly-s2-20261112020000", "nightly")
 	require.False(t, ok, "no shard of the cluster")
 
-	custom := Naming{Template: "{cluster}-{shard}-n{shardNum}-{YYYYMMDDHHIISS}", Cluster: "main",
+	custom := BackupNaming{Template: "{cluster}-{shard}-n{shardNum}-{YYYYMMDDHHIISS}", Cluster: "main",
 		Shards: []string{"east", "east-2", "west"}, ShardOf: map[string]int{"h0": 0, "h1": 1, "h2": 2}}
 	for host, want := range map[string]string{
 		"h0": "main-east-n1-20261112020000", "h1": "main-east-2-n2-20261112020000", "h2": "main-west-n3-20261112020000",
@@ -587,7 +587,7 @@ func planOf(t *testing.T, schedules string, names, incomplete []string, previous
 	for _, name := range incomplete {
 		delete(sets.Complete, name)
 	}
-	retention := Retention{Prefix: "d", Entries: slotEntriesOf(t, schedules, ""), Pinned: PinnedKeys(Naming{}, "d", pins),
+	retention := Retention{Prefix: "d", Entries: slotEntriesOf(t, schedules, ""), Pinned: PinnedKeys(BackupNaming{}, "d", pins),
 		Previous: previous, Now: now, Writing: writing}
 	return retention.Plan(names, sets)
 }

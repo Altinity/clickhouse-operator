@@ -28,7 +28,7 @@ type RunSpec struct {
 	Operation    api.BackupRunOperation
 	Cluster      string
 	ConfigSecret string
-	Naming       Naming
+	Naming       BackupNaming
 	// PathCheck is nil when the run checks no path
 	PathCheck *PathCheck
 	Deadline  time.Duration
@@ -79,30 +79,6 @@ type RunSpec struct {
 	PreviousActions []api.BackupRunAction
 }
 
-func newRunSpec(operation api.BackupRunOperation, topology *Topology, deadline int64) *RunSpec {
-	return &RunSpec{
-		Operation:    operation,
-		Cluster:      topology.Cluster(),
-		ConfigSecret: topology.ConfigSecret(),
-		Naming:       topology.RunNaming(),
-		Deadline:     time.Duration(deadline) * time.Second,
-		Endpoint:     topology.Endpoint,
-		Shard:        topology.ShardOf,
-	}
-}
-
-func operatorTimeouts() *api.BackupTimeouts {
-	if config := chop.Config(); config != nil {
-		return &config.Backup.Timeouts
-	}
-	return nil
-}
-
-// The first value set wins.
-func RunTimeouts(timeouts ...*api.BackupTimeouts) *api.BackupTimeouts {
-	return (*api.BackupTimeouts)(nil).MergeFrom(append(timeouts, operatorTimeouts())...)
-}
-
 // CheckPaths sets the check that the run does not use the storage path of another cluster.
 func (spec *RunSpec) CheckPaths(topology *Topology, selection api.ReplicaSelection, resolve SettingResolver) error {
 	check, err := topology.PathCheck(spec.Operation, selection, resolve)
@@ -131,20 +107,6 @@ func (spec *RunSpec) PathCheckOverrides() [][]string {
 	return overrides
 }
 
-func (spec *RunSpec) backupHosts(options *api.BackupOptions, topology *Topology) {
-	spec.BackupHosts = topology.BackupHosts(options.GetReplicaSelection())
-	// The fallback replica has the same storage path as the preferred one
-	fallback := topology.Hosts(options.GetReplicaSelection())
-	if !slices.Equal(spec.BackupHosts, fallback) {
-		spec.FallbackHosts = fallback
-	}
-	spec.SchemaOnly = options.SchemaOnly.IsTrue()
-	spec.Tables = slices.Clone(options.Tables)
-	spec.SkipTables = slices.Clone(options.SkipTables)
-	spec.SkipTableEngines = slices.Clone(options.SkipTableEngines)
-	spec.Partitions = slices.Clone(options.Partitions)
-}
-
 func BackupRunSpec(chb *api.ClickHouseBackup, topology *Topology) *RunSpec {
 	options := chb.GetBackupOptions()
 	spec := newRunSpec(api.BackupRunOperationBackup, topology, options.GetActiveDeadlineSeconds())
@@ -165,6 +127,44 @@ func BackupRunSpec(chb *api.ClickHouseBackup, topology *Topology) *RunSpec {
 		spec.RetentionHosts = topology.Hosts(options.GetReplicaSelection())
 	}
 	return spec
+}
+
+func newRunSpec(operation api.BackupRunOperation, topology *Topology, deadline int64) *RunSpec {
+	return &RunSpec{
+		Operation:    operation,
+		Cluster:      topology.Cluster(),
+		ConfigSecret: topology.ConfigSecret(),
+		Naming:       topology.BackupNaming(),
+		Deadline:     time.Duration(deadline) * time.Second,
+		Endpoint:     topology.Endpoint,
+		Shard:        topology.ShardOf,
+	}
+}
+
+func (spec *RunSpec) backupHosts(options *api.BackupOptions, topology *Topology) {
+	spec.BackupHosts = topology.BackupHosts(options.GetReplicaSelection())
+	// The fallback replica has the same storage path as the preferred one
+	fallback := topology.Hosts(options.GetReplicaSelection())
+	if !slices.Equal(spec.BackupHosts, fallback) {
+		spec.FallbackHosts = fallback
+	}
+	spec.SchemaOnly = options.SchemaOnly.IsTrue()
+	spec.Tables = slices.Clone(options.Tables)
+	spec.SkipTables = slices.Clone(options.SkipTables)
+	spec.SkipTableEngines = slices.Clone(options.SkipTableEngines)
+	spec.Partitions = slices.Clone(options.Partitions)
+}
+
+// The first value set wins.
+func RunTimeouts(timeouts ...*api.BackupTimeouts) *api.BackupTimeouts {
+	return (*api.BackupTimeouts)(nil).MergeFrom(append(timeouts, operatorTimeouts())...)
+}
+
+func operatorTimeouts() *api.BackupTimeouts {
+	if config := chop.Config(); config != nil {
+		return &config.Backup.Timeouts
+	}
+	return nil
 }
 
 func ScheduledRunSpec(chbs *api.ClickHouseBackupSchedule, topology *Topology, slot time.Time) *RunSpec {

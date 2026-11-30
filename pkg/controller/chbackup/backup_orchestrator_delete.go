@@ -31,6 +31,11 @@ const (
 	stepDelete  api.BackupRunStep = "delete"
 )
 
+func deleteBackupByHand(name string) string {
+	return fmt.Sprintf("delete it by hand with %s and INSERT INTO system.backup_actions(command) VALUES ('%s %s')",
+		deleteByHand(name), commandDeleteRemote, name)
+}
+
 func (o *orchestrator) deleteUnfinished(ctx context.Context) error {
 	o.mu.Lock()
 	hosts := slices.Clone(o.status.Hosts)
@@ -111,9 +116,4 @@ func (o *orchestrator) deleteFrom(ctx context.Context, host, name string, delete
 func isCommandContainsBackupName(command, name string) bool {
 	fields := strings.Fields(command)
 	return (len(fields) > 1) && slices.Contains(fields[1:], name)
-}
-
-func deleteBackupByHand(name string) string {
-	return fmt.Sprintf("delete it by hand with %s and INSERT INTO system.backup_actions(command) VALUES ('%s %s')",
-		deleteByHand(name), commandDeleteRemote, name)
 }

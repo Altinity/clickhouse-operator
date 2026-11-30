@@ -36,12 +36,6 @@ var (
 	retainClusters = metrics.RetainClusters
 )
 
-// retainRequestedClusters drops the last-outcome series of the clusters of an installation, as its last completed
-// reconcile left them, that no longer turn backup on.
-func retainRequestedClusters(namespace, chiName string, chi *api.ClickHouseInstallation) {
-	retainClusters(namespace, chiName, model.BackupRequestedClusters(chi.GetAncestorT()))
-}
-
 func reportBackupOutcome(chb *api.ClickHouseBackup, reported func(cluster string) bool) {
 	for _, cluster := range chb.Status.Clusters {
 		switch {
@@ -85,6 +79,12 @@ func (r *reconciler) reportFinishedBackup(ctx context.Context, chb *api.ClickHou
 		return slices.Contains(requested, cluster)
 	})
 	return nil
+}
+
+// retainRequestedClusters drops the last-outcome series of the clusters of an installation, as its last completed
+// reconcile left them, that no longer turn backup on.
+func retainRequestedClusters(namespace, chiName string, chi *api.ClickHouseInstallation) {
+	retainClusters(namespace, chiName, model.BackupRequestedClusters(chi.GetAncestorT()))
 }
 
 // reportScheduleOutcome sets the last-outcome gauges of the clusters of an installation from the

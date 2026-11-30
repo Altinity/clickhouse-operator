@@ -51,6 +51,9 @@ type ScheduleController struct {
 	*reconciler
 }
 
+// missedSlotsMax caps missedSlots, so a minute entry of a long-stopped schedule is not walked one scheduled time at a time.
+const missedSlotsMax = 10000
+
 // NewScheduleController creates a ScheduleController with its request-independent collaborators
 // initialized once, as controller-runtime shares it across all reconcile goroutines.
 func NewScheduleController(
@@ -93,83 +96,6 @@ func (c *ScheduleController) Reconcile(ctx context.Context, req ctrl.Request) (c
 		result.RequeueAfter = shorterDelay(result.RequeueAfter, delay)
 	}
 	return c.commitStatus(ctx, next, !apiEquality.Semantic.DeepEqual(cur.Status, next.Status), result, out)
-}
-
-func (c *ScheduleController) refreshPhase(chbs *api.ClickHouseBackupSchedule, out *announcements) {
-	previous := chbs.Status.Phase
-	validated := apiMeta.FindStatusCondition(chbs.Status.Conditions, api.BackupConditionValidated)
-	lastRun := apiMeta.FindStatusCondition(chbs.Status.Conditions, api.BackupConditionLastBackupSucceeded)
-	ready := apiMeta.FindStatusCondition(chbs.Status.Conditions, api.BackupConditionReady)
-	phase, reason, message := api.SchedulePhaseActive, reasonScheduleActive, "the schedule runs"
-	switch {
-	case chbs.Spec.IsSuspended():
-		phase, reason, message = api.SchedulePhaseSuspended, api.BackupReasonSuspended, "the schedule is suspended"
-	case (validated != nil) && (validated.Status == meta.ConditionFalse) && abortsSchedule(validated.Reason):
-		phase, reason, message = api.SchedulePhaseAborted, validated.Reason, validated.Message
-	case (ready != nil) && (ready.Status == meta.ConditionFalse) && (ready.Reason == api.BackupReasonSharesSourcePrefix):
-		phase, reason, message = api.SchedulePhaseAborted, ready.Reason, ready.Message
-	case (lastRun != nil) && (lastRun.Status == meta.ConditionFalse):
-		phase, reason, message = api.SchedulePhaseAborted, api.BackupReasonLastBackupFailed, lastRun.Message
-	case ready != nil:
-		reason, message = ready.Reason, ready.Message
-	}
-	chbs.Status.Phase, chbs.Status.Reason, chbs.Status.Message = phase, reason, message
-	if previous == phase {
-		return
-	}
-	switch phase {
-	case api.SchedulePhaseAborted:
-		out.add(c.warning(chbs, a.EventActionUpdate, reasonScheduleAborted, "schedule aborted (%s): %s", reason, message))
-	case api.SchedulePhaseSuspended:
-		out.add(c.info(chbs, a.EventActionUpdate, reasonScheduleSuspended, "schedule suspended"))
-	default:
-		out.add(c.info(chbs, a.EventActionUpdate, reasonScheduleActive, "schedule active: %s", message))
-	}
-}
-
-func (c *ScheduleController) refreshEntries(chbs *api.ClickHouseBackupSchedule) {
-	location, err := chbs.Spec.GetLocation()
-	if (err != nil) || (len(chbs.Spec.Schedules) == 0) {
-		return
-	}
-	type observed struct {
-		scheduled, completed time.Time
-		backupName           string
-	}
-	byPeriod := map[api.BackupPeriod]*observed{}
-	for _, scheduled := range append(slices.Clone(chbs.Status.Active), chbs.Status.RecentRuns...) {
-		slot := scheduled.Slot.Time
-		for _, entry := range model.MatchingEntries(chbs.Spec.Schedules, chbs.Spec.Time, slot.In(location)) {
-			seen := byPeriod[entry.Period]
-			if seen == nil {
-				seen = &observed{}
-				byPeriod[entry.Period] = seen
-			}
-			if slot.After(seen.scheduled) {
-				seen.scheduled = slot
-			}
-			if (scheduled.Phase == api.OperationPhaseCompleted) && slot.After(seen.completed) {
-				seen.completed, seen.backupName = slot, scheduled.BackupName
-			}
-		}
-	}
-	var entries []api.ScheduleEntryStatus
-	for _, entry := range chbs.Spec.Schedules {
-		status := api.ScheduleEntryStatus{Period: entry.Period}
-		if recorded := chbs.Status.GetEntry(entry.Period); recorded != nil {
-			status = *recorded.DeepCopy()
-		}
-		if seen := byPeriod[entry.Period]; seen != nil {
-			if scheduled := (meta.Time{Time: seen.scheduled.UTC()}); later(&scheduled, status.LastScheduleTime) {
-				status.LastScheduleTime = &scheduled
-			}
-			if seen.backupName != "" {
-				status.LastBackupName = seen.backupName
-			}
-		}
-		entries = append(entries, status)
-	}
-	chbs.Status.Entries = entries
 }
 
 func (c *ScheduleController) reconcile(ctx context.Context, chbs *api.ClickHouseBackupSchedule, out *announcements) (ctrl.Result, error) {
@@ -281,225 +207,6 @@ func (c *ScheduleController) reconcile(ctx context.Context, chbs *api.ClickHouse
 	return ctrl.Result{RequeueAfter: shorterDelay(recheck, topologyRecheckInterval)}, nil
 }
 
-func (c *ScheduleController) refreshReady(chbs *api.ClickHouseBackupSchedule, hold *pending, out *announcements) {
-	withoutData := lastBackupWithoutData(chbs)
-	switch {
-	case hold != nil:
-		c.setReady(chbs, meta.ConditionFalse, hold.reason, hold.message, out)
-	case chbs.Spec.IsSuspended():
-		c.setReady(chbs, meta.ConditionFalse, api.BackupReasonSuspended, "the schedule is suspended", out)
-	case lastBackupFailed(chbs):
-		lastRun := apiMeta.FindStatusCondition(chbs.Status.Conditions, api.BackupConditionLastBackupSucceeded)
-		c.setReady(chbs, meta.ConditionFalse, api.BackupReasonLastBackupFailed, fmt.Sprintf(
-			"the last scheduled backup failed, the schedule runs on: %s", lastRun.Message), out)
-	case withoutData != nil:
-		c.setReady(chbs, meta.ConditionTrue, api.BackupReasonLastBackupWithoutData, fmt.Sprintf(
-			"the last scheduled backup holds no data, the schedule runs on: %s", withoutData.Message), out)
-	default:
-		c.setReady(chbs, meta.ConditionTrue, api.BackupReasonScheduled, "the schedule runs", out)
-	}
-}
-
-func dueSlot(chbs *api.ClickHouseBackupSchedule, now time.Time) time.Time {
-	location, err := chbs.Spec.GetLocation()
-	if err != nil {
-		return time.Time{}
-	}
-	var latest time.Time
-	for _, entry := range chbs.Spec.Schedules {
-		if slot := model.LatestSlot(entry, chbs.Spec.Time, location, now); slot.After(latest) {
-			latest = slot
-		}
-	}
-	return latest
-}
-
-// missedSlotsMax caps missedSlots, so a minute entry of a long-stopped schedule is not walked one scheduled time at a time.
-const missedSlotsMax = 10000
-
-func missedSlots(chbs *api.ClickHouseBackupSchedule, after, slot time.Time) (int, time.Time) {
-	location, err := chbs.Spec.GetLocation()
-	if err != nil {
-		return 0, time.Time{}
-	}
-	entries := chbs.Spec.Schedules
-	if created := chbs.GetCreationTimestamp().Time; after.Before(created) {
-		after = created.Add(-time.Nanosecond)
-	}
-	count, first := 0, time.Time{}
-	for count < missedSlotsMax {
-		var next time.Time
-		for _, entry := range entries {
-			if candidate := model.NextSlot(entry, chbs.Spec.Time, location, after); !candidate.IsZero() && (next.IsZero() || candidate.Before(next)) {
-				next = candidate
-			}
-		}
-		if next.IsZero() || !next.Before(slot) {
-			break
-		}
-		if count == 0 {
-			first = next
-		}
-		count++
-		after = next
-	}
-	return count, first
-}
-
-func (c *ScheduleController) warnMissedSlots(
-	chbs *api.ClickHouseBackupSchedule,
-	cluster *api.ScheduleClusterStatus,
-	name string,
-	slot time.Time,
-	out *announcements,
-) {
-	if cluster.LastScheduleTime == nil {
-		return
-	}
-	count, first := missedSlots(chbs, cluster.LastScheduleTime.Time, slot)
-	if count == 0 {
-		return
-	}
-	more := ""
-	if count >= missedSlotsMax {
-		more = " or more"
-	}
-	out.add(c.warning(chbs, a.EventActionReconcile, reasonScheduledRunSkipped,
-		"%d%s scheduled time(s) of cluster %s from %s were missed, as the operator did not run or a run of the cluster was in "+
-			"progress or held: only the latest scheduled time %s runs, the missed ones are not made up",
-		count, more, name, first.UTC().Format(time.RFC3339), slot.UTC().Format(time.RFC3339)))
-}
-
-func (c *ScheduleController) runDueSlot(
-	ctx context.Context,
-	chbs *api.ClickHouseBackupSchedule,
-	target *backupTarget,
-	clusters []string,
-	holds map[string]*pending,
-	out *announcements,
-) (time.Duration, error) {
-	now := c.clock.Now()
-	slot := dueSlot(chbs, now)
-	if slot.IsZero() || slot.Before(chbs.GetCreationTimestamp().Time) {
-		return 0, nil
-	}
-	recheck := time.Duration(0)
-	for _, name := range clusters {
-		cluster := scheduleCluster(chbs, name)
-		switch {
-		case (cluster.LastScheduleTime != nil) && !slot.After(cluster.LastScheduleTime.Time):
-			continue
-		case activeRun(chbs, name) != nil:
-			continue
-		case holds[name] != nil:
-			continue
-		}
-		c.warnMissedSlots(chbs, cluster, name, slot, out)
-		if deadline := chbs.Spec.StartingDeadlineSeconds; (deadline != nil) && (now.Sub(slot) > time.Duration(*deadline)*time.Second) {
-			cluster.LastScheduleTime = &meta.Time{Time: slot.UTC()}
-			out.add(c.warning(chbs, a.EventActionReconcile, reasonScheduledRunSkipped,
-				"the run of scheduled time %s on cluster %s did not start within startingDeadlineSeconds of that time, and is skipped",
-				slot.UTC().Format(time.RFC3339), name))
-			continue
-		}
-		delay, err := c.startScheduledRun(ctx, chbs, target, name, slot, out)
-		if err != nil {
-			return 0, err
-		}
-		recheck = shorterDelay(recheck, delay)
-	}
-	return recheck, nil
-}
-
-func scheduledRunKey(chbs *api.ClickHouseBackupSchedule, cluster string, slot time.Time) runKey {
-	return runKeyOf(chbs, api.ClickHouseBackupScheduleCRDResourceKind, cluster,
-		api.BackupRunOperationBackup+api.BackupRunOperation("@"+strconv.FormatInt(slot.Unix(), 10)))
-}
-
-func (c *ScheduleController) refusedPaths(
-	ctx context.Context,
-	chbs *api.ClickHouseBackupSchedule,
-	target *backupTarget,
-	clusters []string,
-) (string, error) {
-	resolve := c.settingResolver(ctx, chbs.GetNamespace())
-	for _, name := range clusters {
-		topology, err := target.topology.ForCluster(name)
-		if err != nil {
-			return "", err
-		}
-		spec := model.ScheduledRunSpec(chbs, topology, c.clock.Now())
-		if err := spec.CheckPaths(topology, chbs.Spec.GetReplicaSelection(), resolve); err != nil {
-			return "", err
-		}
-		if refusal := refusedPaths(spec); refusal != "" {
-			return refusal, nil
-		}
-	}
-	return "", nil
-}
-
-// startScheduledRun reads the restores again from the API server, so a just-validated restore holds the run.
-func (c *ScheduleController) startScheduledRun(
-	ctx context.Context,
-	chbs *api.ClickHouseBackupSchedule,
-	target *backupTarget,
-	cluster string,
-	slot time.Time,
-	out *announcements,
-) (time.Duration, error) {
-	topology, err := target.topology.ForCluster(cluster)
-	if err != nil {
-		return 0, err
-	}
-	key := scheduledRunKey(chbs, cluster, slot)
-	var spec *model.RunSpec
-	gate := &startGate{check: func(ctx context.Context) (*pending, error) {
-		holds, err := c.restoreHolds(ctx, c.apiReader, chbs, target.chi, []string{cluster})
-		if err != nil {
-			return nil, err
-		}
-		return holds[cluster], nil
-	}}
-	run, wait, err := c.startRun(ctx, chbs, chbs.Spec.ClickHouseInstallation, key, gate, func() (*model.RunSpec, error) {
-		spec = model.ScheduledRunSpec(chbs, topology, slot)
-		if err := spec.CheckPaths(topology, chbs.Spec.GetReplicaSelection(), c.settingResolver(ctx, chbs.GetNamespace())); err != nil {
-			return nil, err
-		}
-		return spec, nil
-	})
-	switch {
-	case err != nil:
-		return 0, err
-	case wait != nil:
-		return wait.requeue, nil
-	}
-	backupName, err := model.ScheduledBackupName(spec.Prefix, spec.Naming, model.SlotTag(slot, chbs.Spec.TimeZone))
-	if err != nil {
-		backupName = ""
-	}
-	scheduled := api.ScheduledRun{Slot: meta.Time{Time: slot.UTC()}, BackupName: backupName}
-	scheduled.Name = cluster
-	startOn(&scheduled.OperationClusterStatus, run, spec.BackupHosts, spec.ConfigSecret, c.clock.Now())
-	chbs.Status.Active = append(chbs.Status.Active, scheduled)
-	status := scheduleCluster(chbs, cluster)
-	status.LastScheduleTime = &meta.Time{Time: slot.UTC()}
-	namespace, chiName := chbs.GetNamespace(), chbs.Spec.ClickHouseInstallation
-	out.add(c.info(chbs, a.EventActionCreate, reasonScheduledBackupStarted, "scheduled backup %s of cluster %s started, scheduled time %s",
-		backupName, cluster, slot.UTC().Format(time.RFC3339)))
-	out.add(func() { metrics.BackupStarted(context.Background(), namespace, chiName, cluster) })
-	return runningRequeueInterval, nil
-}
-
-func activeRun(chbs *api.ClickHouseBackupSchedule, cluster string) *api.ScheduledRun {
-	for i := range chbs.Status.Active {
-		if chbs.Status.Active[i].Name == cluster {
-			return &chbs.Status.Active[i]
-		}
-	}
-	return nil
-}
-
 func (c *ScheduleController) observeActive(ctx context.Context, chbs *api.ClickHouseBackupSchedule, out *announcements) (time.Duration, error) {
 	var recheck time.Duration
 	var active []api.ScheduledRun
@@ -542,6 +249,11 @@ func (c *ScheduleController) observeActive(ctx context.Context, chbs *api.ClickH
 	}
 	chbs.Status.Active = active
 	return recheck, nil
+}
+
+func scheduledRunKey(chbs *api.ClickHouseBackupSchedule, cluster string, slot time.Time) runKey {
+	return runKeyOf(chbs, api.ClickHouseBackupScheduleCRDResourceKind, cluster,
+		api.BackupRunOperationBackup+api.BackupRunOperation("@"+strconv.FormatInt(slot.Unix(), 10)))
 }
 
 func (c *ScheduleController) finishRun(chbs *api.ClickHouseBackupSchedule, scheduled *api.ScheduledRun, outcome runOutcome, out *announcements) {
@@ -600,6 +312,26 @@ func (c *ScheduleController) finishRun(chbs *api.ClickHouseBackupSchedule, sched
 		int(ptr.Deref(chbs.Spec.FailedRunsHistoryLimit, defaultFailedRunsHistoryLimit)))
 }
 
+// recordFailure records a failed run of a cluster that finished at the given time, unless a later
+// failure is recorded already.
+func recordFailure(cluster *api.ScheduleClusterStatus, finished meta.Time, message string) {
+	if !later(&finished, cluster.LastFailureTime) {
+		return
+	}
+	cluster.LastFailureTime = &finished
+	cluster.LastFailureMessage = message
+}
+
+// recordSuccess records a successful run of a cluster that finished at the given time, and the
+// backup it made, unless a later success is recorded already.
+func recordSuccess(cluster *api.ScheduleClusterStatus, finished meta.Time, backupName string) {
+	if later(cluster.LastSuccessfulTime, &finished) {
+		return
+	}
+	cluster.LastSuccessfulTime = &finished
+	cluster.LastBackupName = backupName
+}
+
 func trimRecentRuns(recent []api.ScheduledRun, successful, failed int) []api.ScheduledRun {
 	var kept []api.ScheduledRun
 	succeeded, failures := 0, 0
@@ -617,210 +349,71 @@ func trimRecentRuns(recent []api.ScheduledRun, successful, failed int) []api.Sch
 	return kept
 }
 
-// The operator never deletes them, because the backups of a removed shard can be the last copy of its data.
-func (c *ScheduleController) recordRetentionHosts(chbs *api.ClickHouseBackupSchedule, cluster *api.ScheduleClusterStatus, hosts []string, out *announcements) {
-	var left []string
-	for _, host := range cluster.RetentionHosts {
-		if !slices.Contains(hosts, host) && !slices.Contains(cluster.UnprunedHosts, host) {
-			left = append(left, host)
-		}
-	}
-	cluster.RetentionHosts = slices.DeleteFunc(slices.Clone(cluster.RetentionHosts), func(host string) bool {
-		return !slices.Contains(hosts, host)
-	})
-	for _, host := range cluster.UnprunedHosts {
-		if slices.Contains(hosts, host) && !slices.Contains(cluster.RetentionHosts, host) {
-			cluster.RetentionHosts = append(cluster.RetentionHosts, host)
-		}
-	}
-	cluster.UnprunedHosts = slices.DeleteFunc(append(slices.Clone(cluster.UnprunedHosts), left...), func(host string) bool {
-		return slices.Contains(hosts, host)
-	})
-	if len(left) == 0 {
-		return
-	}
-	out.add(c.warning(chbs, a.EventActionReconcile, api.BackupReasonUnprunedHosts,
-		"%s of cluster %s left the hosts the schedule backs up: retention no longer prunes the backups named %s%s they made, "+
-			"which stay in the storage until deleted by hand, unless a host still backed up shares their storage path",
-		strings.Join(left, ", "), cluster.Name, model.BackupNamePrefix(chbs), api.BackupNameScheduleSuffix))
+func (c *ScheduleController) setCondition(chbs *api.ClickHouseBackupSchedule, conditionType string, status meta.ConditionStatus, reason, message string) {
+	setCondition(&chbs.Status.Conditions, chbs.GetGeneration(), conditionType, status, reason, message)
 }
 
-func (c *ScheduleController) dropLeavingClusters(chbs *api.ClickHouseBackupSchedule, clusters []string, out *announcements) {
-	var kept []api.ScheduleClusterStatus
-	for i := range chbs.Status.Clusters {
-		cluster := chbs.Status.Clusters[i]
-		if !slices.Contains(clusters, cluster.Name) && (activeRun(chbs, cluster.Name) == nil) {
-			c.recordRetentionHosts(chbs, &cluster, nil, out)
-			if len(cluster.UnprunedHosts) == 0 {
-				continue
-			}
-		}
-		kept = append(kept, cluster)
+// setReady records whether scheduled backups run, announcing a suspension for a restore or for the
+// backup name prefix, and the resumption of scheduled backups after it.
+func (c *ScheduleController) setReady(chbs *api.ClickHouseBackupSchedule, status meta.ConditionStatus, reason, message string, out *announcements) {
+	previous := ""
+	if condition := apiMeta.FindStatusCondition(chbs.Status.Conditions, api.BackupConditionReady); condition != nil {
+		previous = condition.Reason
 	}
-	chbs.Status.Clusters = kept
-	var names []string
-	for _, cluster := range kept {
-		names = append(names, cluster.Name)
-	}
-	chbs.Status.Backups = api.KeepStoredBackupsOf(chbs.Status.Backups, names)
-}
+	c.setCondition(chbs, api.BackupConditionReady, status, reason, message)
 
-func (c *ScheduleController) aggregate(chbs *api.ClickHouseBackupSchedule, clusters []string) {
-	var lastSchedule, lastFailure, oldestSuccess *meta.Time
-	failureMessage := ""
-	succeeded := 0
-	lastRunFailed := false
-	var backupNames []string
-	for i := range chbs.Status.Clusters {
-		cluster := &chbs.Status.Clusters[i]
-		if later(cluster.LastScheduleTime, lastSchedule) {
-			lastSchedule = cluster.LastScheduleTime
-		}
-		if later(cluster.LastFailureTime, lastFailure) {
-			lastFailure, failureMessage = cluster.LastFailureTime, cluster.LastFailureMessage
-		}
-		if !slices.Contains(clusters, cluster.Name) {
-			continue
-		}
-		if cluster.LastSuccessfulTime != nil {
-			succeeded++
-			if (oldestSuccess == nil) || cluster.LastSuccessfulTime.Before(oldestSuccess) {
-				oldestSuccess = cluster.LastSuccessfulTime
-			}
-		}
-		lastRunFailed = lastRunFailed || later(cluster.LastFailureTime, cluster.LastSuccessfulTime)
-		if !slices.Contains(backupNames, cluster.LastBackupName) {
-			backupNames = append(backupNames, cluster.LastBackupName)
-		}
-	}
-	everyClusterSucceeded := (len(clusters) > 0) && (succeeded == len(clusters))
-	chbs.Status.LastScheduleTime = lastSchedule.DeepCopy()
-	chbs.Status.LastFailureTime = lastFailure.DeepCopy()
-	chbs.Status.LastFailureMessage = failureMessage
-	chbs.Status.LastSuccessfulTime = nil
-	if everyClusterSucceeded {
-		chbs.Status.LastSuccessfulTime = oldestSuccess.DeepCopy()
-	}
 	switch {
-	case !everyClusterSucceeded:
-		chbs.Status.LastBackupName = ""
-	case len(backupNames) == 1:
-		chbs.Status.LastBackupName = backupNames[0]
-	case lastRunFailed:
-		chbs.Status.LastBackupName = ""
+	case previous == reason:
+	case reason == api.BackupReasonSuspendedForRestore:
+		out.add(c.info(chbs, a.EventActionUpdate, reason, "scheduled backups suspended: %s", message))
+	case (reason == api.BackupReasonSuspendedForFailedRestore) || (reason == api.BackupReasonSharesSourcePrefix):
+		out.add(c.warning(chbs, a.EventActionUpdate, reason, "scheduled backups suspended: %s", message))
+	case reason == api.BackupReasonNameConflict:
+		out.add(c.warning(chbs, a.EventActionUpdate, reason, "%s", message))
+	case !runsSchedule(reason):
+	case holdReason(previous):
+		out.add(c.info(chbs, a.EventActionUpdate, reason, "scheduled backups resumed"))
 	}
-	c.setLastRun(chbs, clusters)
 }
 
-func lastFinished(chbs *api.ClickHouseBackupSchedule, cluster string) *api.ScheduledRun {
-	for i := range chbs.Status.RecentRuns {
-		if chbs.Status.RecentRuns[i].Name == cluster {
-			return &chbs.Status.RecentRuns[i]
-		}
-	}
-	return nil
-}
-
-func (c *ScheduleController) setLastRun(chbs *api.ClickHouseBackupSchedule, clusters []string) {
-	var failed, succeeded []*api.ScheduleClusterStatus
-	for _, name := range clusters {
-		cluster := findScheduleCluster(chbs, name)
-		switch {
-		case cluster == nil:
-		case later(cluster.LastFailureTime, cluster.LastSuccessfulTime):
-			failed = append(failed, cluster)
-		case cluster.LastSuccessfulTime != nil:
-			succeeded = append(succeeded, cluster)
-		}
-	}
-	var messages []string
-	if len(failed) > 0 {
-		newest := failed[0]
-		for _, cluster := range failed {
-			messages = append(messages, clusterMessage(len(clusters), cluster.Name, cluster.LastFailureMessage))
-			if later(cluster.LastFailureTime, newest.LastFailureTime) {
-				newest = cluster
-			}
-		}
-		reason := api.BackupReasonFailed
-		if run := lastFinished(chbs, newest.Name); (run != nil) && failedPhase(run.Phase) {
-			reason = run.Reason
-		}
-		c.setCondition(chbs, api.BackupConditionLastBackupSucceeded, meta.ConditionFalse, reason, strings.Join(messages, "; "))
-		return
-	}
-	if len(succeeded) == 0 {
-		return
-	}
-	withoutData := true
-	for _, cluster := range succeeded {
-		noData := ""
-		if run := lastFinished(chbs, cluster.Name); (run != nil) && (run.Reason == api.BackupReasonCompletedWithoutData) {
-			noData = strings.TrimPrefix(run.Message, "the backup completed, but holds no data: ")
-		}
-		withoutData = withoutData && (noData != "")
-		messages = append(messages, clusterMessage(len(clusters), cluster.Name, successMessage(cluster, noData)))
-	}
-	reason := api.BackupReasonCompleted
-	if withoutData {
-		reason = api.BackupReasonCompletedWithoutData
-	}
-	c.setCondition(chbs, api.BackupConditionLastBackupSucceeded, meta.ConditionTrue, reason, strings.Join(messages, "; "))
-}
-
-func abortsSchedule(reason string) bool {
+func runsSchedule(reason string) bool {
 	switch reason {
-	case api.BackupReasonInvalidSpec, api.BackupReasonCHINotFound, api.BackupReasonCHIStopped, api.BackupReasonClusterNotFound,
-		api.BackupReasonBackupDisabled, api.BackupReasonNoBackupStorage, api.BackupReasonNoTargetHosts,
-		api.BackupReasonNoClickHouseAccess, api.BackupReasonStoragePathConflict:
+	case api.BackupReasonScheduled, api.BackupReasonLastBackupFailed, api.BackupReasonLastBackupWithoutData:
 		return true
 	}
 	return false
 }
 
-func (c *ScheduleController) refreshNextScheduleTime(chbs *api.ClickHouseBackupSchedule) time.Duration {
-	chbs.Status.NextScheduleTime = nil
-	location, err := chbs.Spec.GetLocation()
-	aborted := (chbs.Status.Phase == api.SchedulePhaseAborted) && (chbs.Status.Reason != api.BackupReasonLastBackupFailed)
-	if (chbs.Status.Phase == api.SchedulePhaseSuspended) || (err != nil) || aborted {
-		return 0
+func holdReason(reason string) bool {
+	switch reason {
+	case api.BackupReasonSuspendedForRestore, api.BackupReasonSuspendedForFailedRestore, api.BackupReasonSharesSourcePrefix,
+		api.BackupReasonNameConflict, api.BackupReasonWaitingForGarbageCollection:
+		return true
 	}
-	now := c.clock.Now()
-	next := model.NextScheduleTime(chbs.Spec.Schedules, chbs.Spec.Time, location, now)
-	if next.IsZero() {
-		return 0
-	}
-	chbs.Status.NextScheduleTime = &meta.Time{Time: next.UTC()}
-	return next.Sub(now) + dueRecheckDelay
+	return false
 }
 
-// validated records that the schedule and its installation are valid. Two things are warned about once the
-// schedule is found valid with them, and again only after it was found otherwise meanwhile: an installation
-// restored from a backup typically shares the storage path of the installation the backup came from,
-// where retention tells the backups of the two apart by their name prefix alone, and a schedule of every cluster
-// leaves out the clusters that turn backup on without a storage.
-func (c *ScheduleController) validated(chbs *api.ClickHouseBackupSchedule, target *backupTarget, out *announcements) {
-	reason, message := api.BackupReasonValidated, messageValidated
-	if recoveredFrom := target.chi.GetAnnotations()[api.AnnotationRecoveredFrom]; recoveredFrom != "" {
-		reason = api.BackupReasonCHIRecovered
-		message = fmt.Sprintf("ClickHouseInstallation %s was restored from backup %s and may share the storage path "+
-			"of the installation that made it: retention prunes the backups named %s%s there, so no schedule of that "+
-			"installation may use this backup name prefix", target.chi.GetName(), recoveredFrom, model.BackupNamePrefix(chbs),
-			api.BackupNameScheduleSuffix)
-	}
-	if leftOut := leftOutWithoutStorage(target, chbs.Spec.Cluster); leftOut != "" {
-		if reason == api.BackupReasonValidated {
-			reason, message = api.BackupReasonNoBackupStorage, "the schedule "+leftOut
-		} else {
-			message += "; the schedule " + leftOut
+func (c *ScheduleController) refusedPaths(
+	ctx context.Context,
+	chbs *api.ClickHouseBackupSchedule,
+	target *backupTarget,
+	clusters []string,
+) (string, error) {
+	resolve := c.settingResolver(ctx, chbs.GetNamespace())
+	for _, name := range clusters {
+		topology, err := target.topology.ForCluster(name)
+		if err != nil {
+			return "", err
+		}
+		spec := model.ScheduledRunSpec(chbs, topology, c.clock.Now())
+		if err := spec.CheckPaths(topology, chbs.Spec.GetReplicaSelection(), resolve); err != nil {
+			return "", err
+		}
+		if refusal := refusedPaths(spec); refusal != "" {
+			return refusal, nil
 		}
 	}
-	previous := apiMeta.FindStatusCondition(chbs.Status.Conditions, api.BackupConditionValidated)
-	warned := (previous != nil) && (previous.Reason == reason) && (previous.Message == message)
-	c.setCondition(chbs, api.BackupConditionValidated, meta.ConditionTrue, reason, message)
-	if (reason != api.BackupReasonValidated) && !warned {
-		out.add(c.warning(chbs, a.EventActionReconcile, reason, "%s", message))
-	}
+	return "", nil
 }
 
 // sharesSourcePrefix tells why a schedule is held for the backup name prefix it defaults to, nil when
@@ -969,20 +562,20 @@ func sourceRestoreInProgress(chiName, cluster string, chr *api.ClickHouseRestore
 	}
 }
 
-func restoreInProgress(chiName, cluster string) *pending {
-	return &pending{
-		reason:  api.BackupReasonSuspendedForRestore,
-		message: fmt.Sprintf("a restore of cluster %s of ClickHouseInstallation %s is in progress", cluster, chiName),
-		requeue: pendingRequeueInterval,
-	}
-}
-
 func failedRestoreHold(chiName, cluster, restore string) *pending {
 	return &pending{
 		reason: api.BackupReasonSuspendedForFailedRestore,
 		message: fmt.Sprintf("ClickHouseRestore %s of ClickHouseInstallation %s failed and may have left cluster %s partly restored; "+
 			"scheduled backups stay suspended while that restore remains", restore, chiName, cluster),
 		requeue: targetRequeueInterval,
+	}
+}
+
+func restoreInProgress(chiName, cluster string) *pending {
+	return &pending{
+		reason:  api.BackupReasonSuspendedForRestore,
+		message: fmt.Sprintf("a restore of cluster %s of ClickHouseInstallation %s is in progress", cluster, chiName),
+		requeue: pendingRequeueInterval,
 	}
 }
 
@@ -994,6 +587,128 @@ func recoveryRestoreDecided(restores *api.ClickHouseRestoreList, chi *api.ClickH
 		return (restore.GetName() == recovery.GetName()) && meta.IsControlledBy(&restore, chi) &&
 			((len(restore.Status.Clusters) > 0) || restore.Status.Phase.IsTerminal())
 	})
+}
+
+// validated records that the schedule and its installation are valid. Two things are warned about once the
+// schedule is found valid with them, and again only after it was found otherwise meanwhile: an installation
+// restored from a backup typically shares the storage path of the installation the backup came from,
+// where retention tells the backups of the two apart by their name prefix alone, and a schedule of every cluster
+// leaves out the clusters that turn backup on without a storage.
+func (c *ScheduleController) validated(chbs *api.ClickHouseBackupSchedule, target *backupTarget, out *announcements) {
+	reason, message := api.BackupReasonValidated, messageValidated
+	if recoveredFrom := target.chi.GetAnnotations()[api.AnnotationRecoveredFrom]; recoveredFrom != "" {
+		reason = api.BackupReasonCHIRecovered
+		message = fmt.Sprintf("ClickHouseInstallation %s was restored from backup %s and may share the storage path "+
+			"of the installation that made it: retention prunes the backups named %s%s there, so no schedule of that "+
+			"installation may use this backup name prefix", target.chi.GetName(), recoveredFrom, model.BackupNamePrefix(chbs),
+			api.BackupNameScheduleSuffix)
+	}
+	if leftOut := leftOutWithoutStorage(target, chbs.Spec.Cluster); leftOut != "" {
+		if reason == api.BackupReasonValidated {
+			reason, message = api.BackupReasonNoBackupStorage, "the schedule "+leftOut
+		} else {
+			message += "; the schedule " + leftOut
+		}
+	}
+	previous := apiMeta.FindStatusCondition(chbs.Status.Conditions, api.BackupConditionValidated)
+	warned := (previous != nil) && (previous.Reason == reason) && (previous.Message == message)
+	c.setCondition(chbs, api.BackupConditionValidated, meta.ConditionTrue, reason, message)
+	if (reason != api.BackupReasonValidated) && !warned {
+		out.add(c.warning(chbs, a.EventActionReconcile, reason, "%s", message))
+	}
+}
+
+// scheduleCluster returns the status of the schedule on a cluster, added when it has none.
+func scheduleCluster(chbs *api.ClickHouseBackupSchedule, name string) *api.ScheduleClusterStatus {
+	if cluster := findScheduleCluster(chbs, name); cluster != nil {
+		return cluster
+	}
+	chbs.Status.Clusters = append(chbs.Status.Clusters, api.ScheduleClusterStatus{Name: name})
+	return &chbs.Status.Clusters[len(chbs.Status.Clusters)-1]
+}
+
+// findScheduleCluster returns the status of the schedule on a cluster, nil when it has none.
+func findScheduleCluster(chbs *api.ClickHouseBackupSchedule, name string) *api.ScheduleClusterStatus {
+	for i := range chbs.Status.Clusters {
+		if chbs.Status.Clusters[i].Name == name {
+			return &chbs.Status.Clusters[i]
+		}
+	}
+	return nil
+}
+
+// The operator never deletes them, because the backups of a removed shard can be the last copy of its data.
+func (c *ScheduleController) recordRetentionHosts(chbs *api.ClickHouseBackupSchedule, cluster *api.ScheduleClusterStatus, hosts []string, out *announcements) {
+	var left []string
+	for _, host := range cluster.RetentionHosts {
+		if !slices.Contains(hosts, host) && !slices.Contains(cluster.UnprunedHosts, host) {
+			left = append(left, host)
+		}
+	}
+	cluster.RetentionHosts = slices.DeleteFunc(slices.Clone(cluster.RetentionHosts), func(host string) bool {
+		return !slices.Contains(hosts, host)
+	})
+	for _, host := range cluster.UnprunedHosts {
+		if slices.Contains(hosts, host) && !slices.Contains(cluster.RetentionHosts, host) {
+			cluster.RetentionHosts = append(cluster.RetentionHosts, host)
+		}
+	}
+	cluster.UnprunedHosts = slices.DeleteFunc(append(slices.Clone(cluster.UnprunedHosts), left...), func(host string) bool {
+		return slices.Contains(hosts, host)
+	})
+	if len(left) == 0 {
+		return
+	}
+	out.add(c.warning(chbs, a.EventActionReconcile, api.BackupReasonUnprunedHosts,
+		"%s of cluster %s left the hosts the schedule backs up: retention no longer prunes the backups named %s%s they made, "+
+			"which stay in the storage until deleted by hand, unless a host still backed up shares their storage path",
+		strings.Join(left, ", "), cluster.Name, model.BackupNamePrefix(chbs), api.BackupNameScheduleSuffix))
+}
+
+func (c *ScheduleController) dropLeavingClusters(chbs *api.ClickHouseBackupSchedule, clusters []string, out *announcements) {
+	var kept []api.ScheduleClusterStatus
+	for i := range chbs.Status.Clusters {
+		cluster := chbs.Status.Clusters[i]
+		if !slices.Contains(clusters, cluster.Name) && (activeRun(chbs, cluster.Name) == nil) {
+			c.recordRetentionHosts(chbs, &cluster, nil, out)
+			if len(cluster.UnprunedHosts) == 0 {
+				continue
+			}
+		}
+		kept = append(kept, cluster)
+	}
+	chbs.Status.Clusters = kept
+	var names []string
+	for _, cluster := range kept {
+		names = append(names, cluster.Name)
+	}
+	chbs.Status.Backups = api.KeepStoredBackupsOf(chbs.Status.Backups, names)
+}
+
+func activeRun(chbs *api.ClickHouseBackupSchedule, cluster string) *api.ScheduledRun {
+	for i := range chbs.Status.Active {
+		if chbs.Status.Active[i].Name == cluster {
+			return &chbs.Status.Active[i]
+		}
+	}
+	return nil
+}
+
+// orderClusters orders the status of the schedule by cluster: the clusters it backs up in their order,
+// then the ones it no longer backs up as they were.
+func orderClusters(chbs *api.ClickHouseBackupSchedule, clusters []string) {
+	slices.SortStableFunc(chbs.Status.Clusters, func(x, y api.ScheduleClusterStatus) int {
+		return clusterRank(clusters, x.Name) - clusterRank(clusters, y.Name)
+	})
+}
+
+// clusterRank ranks a cluster by its position among the given clusters, after all of them when it is
+// not one.
+func clusterRank(clusters []string, cluster string) int {
+	if index := slices.Index(clusters, cluster); index >= 0 {
+		return index
+	}
+	return len(clusters)
 }
 
 // combineHolds returns what holds the schedule on the given clusters, nil when nothing does: a hold
@@ -1020,100 +735,271 @@ func combineHolds(clusters []string, holds map[string]*pending) *pending {
 	return combined
 }
 
-// later reports whether a time is set and after another one, which may be unset.
-func later(t, than *meta.Time) bool {
-	return (t != nil) && ((than == nil) || t.After(than.Time))
-}
-
-// lastBackupFailed reports whether the last finished scheduled run failed on a cluster.
-func lastBackupFailed(chbs *api.ClickHouseBackupSchedule) bool {
-	return apiMeta.IsStatusConditionFalse(chbs.Status.Conditions, api.BackupConditionLastBackupSucceeded)
-}
-
-// lastBackupWithoutData returns the LastBackupSucceeded condition of a schedule whose last finished
-// runs made backups that hold no data, nil otherwise.
-func lastBackupWithoutData(chbs *api.ClickHouseBackupSchedule) *meta.Condition {
-	lastRun := apiMeta.FindStatusCondition(chbs.Status.Conditions, api.BackupConditionLastBackupSucceeded)
-	if (lastRun == nil) || (lastRun.Reason != api.BackupReasonCompletedWithoutData) {
-		return nil
-	}
-	return lastRun
-}
-
-// recordSuccess records a successful run of a cluster that finished at the given time, and the
-// backup it made, unless a later success is recorded already.
-func recordSuccess(cluster *api.ScheduleClusterStatus, finished meta.Time, backupName string) {
-	if later(cluster.LastSuccessfulTime, &finished) {
-		return
-	}
-	cluster.LastSuccessfulTime = &finished
-	cluster.LastBackupName = backupName
-}
-
-// recordFailure records a failed run of a cluster that finished at the given time, unless a later
-// failure is recorded already.
-func recordFailure(cluster *api.ScheduleClusterStatus, finished meta.Time, message string) {
-	if !later(&finished, cluster.LastFailureTime) {
-		return
-	}
-	cluster.LastFailureTime = &finished
-	cluster.LastFailureMessage = message
-}
-
-func (c *ScheduleController) setCondition(chbs *api.ClickHouseBackupSchedule, conditionType string, status meta.ConditionStatus, reason, message string) {
-	setCondition(&chbs.Status.Conditions, chbs.GetGeneration(), conditionType, status, reason, message)
-}
-
-// setReady records whether scheduled backups run, announcing a suspension for a restore or for the
-// backup name prefix, and the resumption of scheduled backups after it.
-func (c *ScheduleController) setReady(chbs *api.ClickHouseBackupSchedule, status meta.ConditionStatus, reason, message string, out *announcements) {
-	previous := ""
-	if condition := apiMeta.FindStatusCondition(chbs.Status.Conditions, api.BackupConditionReady); condition != nil {
-		previous = condition.Reason
-	}
-	c.setCondition(chbs, api.BackupConditionReady, status, reason, message)
-
-	switch {
-	case previous == reason:
-	case reason == api.BackupReasonSuspendedForRestore:
-		out.add(c.info(chbs, a.EventActionUpdate, reason, "scheduled backups suspended: %s", message))
-	case (reason == api.BackupReasonSuspendedForFailedRestore) || (reason == api.BackupReasonSharesSourcePrefix):
-		out.add(c.warning(chbs, a.EventActionUpdate, reason, "scheduled backups suspended: %s", message))
-	case reason == api.BackupReasonNameConflict:
-		out.add(c.warning(chbs, a.EventActionUpdate, reason, "%s", message))
-	case !runsSchedule(reason):
-	case holdReason(previous):
-		out.add(c.info(chbs, a.EventActionUpdate, reason, "scheduled backups resumed"))
-	}
-}
-
-func holdReason(reason string) bool {
-	switch reason {
-	case api.BackupReasonSuspendedForRestore, api.BackupReasonSuspendedForFailedRestore, api.BackupReasonSharesSourcePrefix,
-		api.BackupReasonNameConflict, api.BackupReasonWaitingForGarbageCollection:
-		return true
-	}
-	return false
-}
-
 func holdNeedsAction(reason string) bool {
 	return (reason == api.BackupReasonSuspendedForFailedRestore) || (reason == api.BackupReasonNameConflict)
 }
 
-func runsSchedule(reason string) bool {
-	switch reason {
-	case api.BackupReasonScheduled, api.BackupReasonLastBackupFailed, api.BackupReasonLastBackupWithoutData:
-		return true
+func (c *ScheduleController) runDueSlot(
+	ctx context.Context,
+	chbs *api.ClickHouseBackupSchedule,
+	target *backupTarget,
+	clusters []string,
+	holds map[string]*pending,
+	out *announcements,
+) (time.Duration, error) {
+	now := c.clock.Now()
+	slot := dueSlot(chbs, now)
+	if slot.IsZero() || slot.Before(chbs.GetCreationTimestamp().Time) {
+		return 0, nil
 	}
-	return false
+	recheck := time.Duration(0)
+	for _, name := range clusters {
+		cluster := scheduleCluster(chbs, name)
+		switch {
+		case (cluster.LastScheduleTime != nil) && !slot.After(cluster.LastScheduleTime.Time):
+			continue
+		case activeRun(chbs, name) != nil:
+			continue
+		case holds[name] != nil:
+			continue
+		}
+		c.warnMissedSlots(chbs, cluster, name, slot, out)
+		if deadline := chbs.Spec.StartingDeadlineSeconds; (deadline != nil) && (now.Sub(slot) > time.Duration(*deadline)*time.Second) {
+			cluster.LastScheduleTime = &meta.Time{Time: slot.UTC()}
+			out.add(c.warning(chbs, a.EventActionReconcile, reasonScheduledRunSkipped,
+				"the run of scheduled time %s on cluster %s did not start within startingDeadlineSeconds of that time, and is skipped",
+				slot.UTC().Format(time.RFC3339), name))
+			continue
+		}
+		delay, err := c.startScheduledRun(ctx, chbs, target, name, slot, out)
+		if err != nil {
+			return 0, err
+		}
+		recheck = shorterDelay(recheck, delay)
+	}
+	return recheck, nil
 }
 
-// shorterDelay returns the shorter of two requeue delays, zero meaning none.
-func shorterDelay(x, y time.Duration) time.Duration {
-	if (x == 0) || ((y > 0) && (y < x)) {
-		return y
+func dueSlot(chbs *api.ClickHouseBackupSchedule, now time.Time) time.Time {
+	location, err := chbs.Spec.GetLocation()
+	if err != nil {
+		return time.Time{}
 	}
-	return x
+	var latest time.Time
+	for _, entry := range chbs.Spec.Schedules {
+		if slot := model.LatestSlot(entry, chbs.Spec.Time, location, now); slot.After(latest) {
+			latest = slot
+		}
+	}
+	return latest
+}
+
+func (c *ScheduleController) warnMissedSlots(
+	chbs *api.ClickHouseBackupSchedule,
+	cluster *api.ScheduleClusterStatus,
+	name string,
+	slot time.Time,
+	out *announcements,
+) {
+	if cluster.LastScheduleTime == nil {
+		return
+	}
+	count, first := missedSlots(chbs, cluster.LastScheduleTime.Time, slot)
+	if count == 0 {
+		return
+	}
+	more := ""
+	if count >= missedSlotsMax {
+		more = " or more"
+	}
+	out.add(c.warning(chbs, a.EventActionReconcile, reasonScheduledRunSkipped,
+		"%d%s scheduled time(s) of cluster %s from %s were missed, as the operator did not run or a run of the cluster was in "+
+			"progress or held: only the latest scheduled time %s runs, the missed ones are not made up",
+		count, more, name, first.UTC().Format(time.RFC3339), slot.UTC().Format(time.RFC3339)))
+}
+
+func missedSlots(chbs *api.ClickHouseBackupSchedule, after, slot time.Time) (int, time.Time) {
+	location, err := chbs.Spec.GetLocation()
+	if err != nil {
+		return 0, time.Time{}
+	}
+	entries := chbs.Spec.Schedules
+	if created := chbs.GetCreationTimestamp().Time; after.Before(created) {
+		after = created.Add(-time.Nanosecond)
+	}
+	count, first := 0, time.Time{}
+	for count < missedSlotsMax {
+		var next time.Time
+		for _, entry := range entries {
+			if candidate := model.NextSlot(entry, chbs.Spec.Time, location, after); !candidate.IsZero() && (next.IsZero() || candidate.Before(next)) {
+				next = candidate
+			}
+		}
+		if next.IsZero() || !next.Before(slot) {
+			break
+		}
+		if count == 0 {
+			first = next
+		}
+		count++
+		after = next
+	}
+	return count, first
+}
+
+// startScheduledRun reads the restores again from the API server, so a just-validated restore holds the run.
+func (c *ScheduleController) startScheduledRun(
+	ctx context.Context,
+	chbs *api.ClickHouseBackupSchedule,
+	target *backupTarget,
+	cluster string,
+	slot time.Time,
+	out *announcements,
+) (time.Duration, error) {
+	topology, err := target.topology.ForCluster(cluster)
+	if err != nil {
+		return 0, err
+	}
+	key := scheduledRunKey(chbs, cluster, slot)
+	var spec *model.RunSpec
+	gate := &startGate{check: func(ctx context.Context) (*pending, error) {
+		holds, err := c.restoreHolds(ctx, c.apiReader, chbs, target.chi, []string{cluster})
+		if err != nil {
+			return nil, err
+		}
+		return holds[cluster], nil
+	}}
+	run, wait, err := c.startRun(ctx, chbs, chbs.Spec.ClickHouseInstallation, key, gate, func() (*model.RunSpec, error) {
+		spec = model.ScheduledRunSpec(chbs, topology, slot)
+		if err := spec.CheckPaths(topology, chbs.Spec.GetReplicaSelection(), c.settingResolver(ctx, chbs.GetNamespace())); err != nil {
+			return nil, err
+		}
+		return spec, nil
+	})
+	switch {
+	case err != nil:
+		return 0, err
+	case wait != nil:
+		return wait.requeue, nil
+	}
+	backupName, err := model.ScheduledBackupName(spec.Prefix, spec.Naming, model.SlotTag(slot, chbs.Spec.TimeZone))
+	if err != nil {
+		backupName = ""
+	}
+	scheduled := api.ScheduledRun{Slot: meta.Time{Time: slot.UTC()}, BackupName: backupName}
+	scheduled.Name = cluster
+	startOn(&scheduled.OperationClusterStatus, run, spec.BackupHosts, spec.ConfigSecret, c.clock.Now())
+	chbs.Status.Active = append(chbs.Status.Active, scheduled)
+	status := scheduleCluster(chbs, cluster)
+	status.LastScheduleTime = &meta.Time{Time: slot.UTC()}
+	namespace, chiName := chbs.GetNamespace(), chbs.Spec.ClickHouseInstallation
+	out.add(c.info(chbs, a.EventActionCreate, reasonScheduledBackupStarted, "scheduled backup %s of cluster %s started, scheduled time %s",
+		backupName, cluster, slot.UTC().Format(time.RFC3339)))
+	out.add(func() { metrics.BackupStarted(context.Background(), namespace, chiName, cluster) })
+	return runningRequeueInterval, nil
+}
+
+func (c *ScheduleController) aggregate(chbs *api.ClickHouseBackupSchedule, clusters []string) {
+	var lastSchedule, lastFailure, oldestSuccess *meta.Time
+	failureMessage := ""
+	succeeded := 0
+	lastRunFailed := false
+	var backupNames []string
+	for i := range chbs.Status.Clusters {
+		cluster := &chbs.Status.Clusters[i]
+		if later(cluster.LastScheduleTime, lastSchedule) {
+			lastSchedule = cluster.LastScheduleTime
+		}
+		if later(cluster.LastFailureTime, lastFailure) {
+			lastFailure, failureMessage = cluster.LastFailureTime, cluster.LastFailureMessage
+		}
+		if !slices.Contains(clusters, cluster.Name) {
+			continue
+		}
+		if cluster.LastSuccessfulTime != nil {
+			succeeded++
+			if (oldestSuccess == nil) || cluster.LastSuccessfulTime.Before(oldestSuccess) {
+				oldestSuccess = cluster.LastSuccessfulTime
+			}
+		}
+		lastRunFailed = lastRunFailed || later(cluster.LastFailureTime, cluster.LastSuccessfulTime)
+		if !slices.Contains(backupNames, cluster.LastBackupName) {
+			backupNames = append(backupNames, cluster.LastBackupName)
+		}
+	}
+	everyClusterSucceeded := (len(clusters) > 0) && (succeeded == len(clusters))
+	chbs.Status.LastScheduleTime = lastSchedule.DeepCopy()
+	chbs.Status.LastFailureTime = lastFailure.DeepCopy()
+	chbs.Status.LastFailureMessage = failureMessage
+	chbs.Status.LastSuccessfulTime = nil
+	if everyClusterSucceeded {
+		chbs.Status.LastSuccessfulTime = oldestSuccess.DeepCopy()
+	}
+	switch {
+	case !everyClusterSucceeded:
+		chbs.Status.LastBackupName = ""
+	case len(backupNames) == 1:
+		chbs.Status.LastBackupName = backupNames[0]
+	case lastRunFailed:
+		chbs.Status.LastBackupName = ""
+	}
+	c.setLastRun(chbs, clusters)
+}
+
+func (c *ScheduleController) setLastRun(chbs *api.ClickHouseBackupSchedule, clusters []string) {
+	var failed, succeeded []*api.ScheduleClusterStatus
+	for _, name := range clusters {
+		cluster := findScheduleCluster(chbs, name)
+		switch {
+		case cluster == nil:
+		case later(cluster.LastFailureTime, cluster.LastSuccessfulTime):
+			failed = append(failed, cluster)
+		case cluster.LastSuccessfulTime != nil:
+			succeeded = append(succeeded, cluster)
+		}
+	}
+	var messages []string
+	if len(failed) > 0 {
+		newest := failed[0]
+		for _, cluster := range failed {
+			messages = append(messages, clusterMessage(len(clusters), cluster.Name, cluster.LastFailureMessage))
+			if later(cluster.LastFailureTime, newest.LastFailureTime) {
+				newest = cluster
+			}
+		}
+		reason := api.BackupReasonFailed
+		if run := lastFinished(chbs, newest.Name); (run != nil) && failedPhase(run.Phase) {
+			reason = run.Reason
+		}
+		c.setCondition(chbs, api.BackupConditionLastBackupSucceeded, meta.ConditionFalse, reason, strings.Join(messages, "; "))
+		return
+	}
+	if len(succeeded) == 0 {
+		return
+	}
+	withoutData := true
+	for _, cluster := range succeeded {
+		noData := ""
+		if run := lastFinished(chbs, cluster.Name); (run != nil) && (run.Reason == api.BackupReasonCompletedWithoutData) {
+			noData = strings.TrimPrefix(run.Message, "the backup completed, but holds no data: ")
+		}
+		withoutData = withoutData && (noData != "")
+		messages = append(messages, clusterMessage(len(clusters), cluster.Name, successMessage(cluster, noData)))
+	}
+	reason := api.BackupReasonCompleted
+	if withoutData {
+		reason = api.BackupReasonCompletedWithoutData
+	}
+	c.setCondition(chbs, api.BackupConditionLastBackupSucceeded, meta.ConditionTrue, reason, strings.Join(messages, "; "))
+}
+
+func lastFinished(chbs *api.ClickHouseBackupSchedule, cluster string) *api.ScheduledRun {
+	for i := range chbs.Status.RecentRuns {
+		if chbs.Status.RecentRuns[i].Name == cluster {
+			return &chbs.Status.RecentRuns[i]
+		}
+	}
+	return nil
 }
 
 // successMessage tells the last successful run of a cluster, and why the backup it made holds no data
@@ -1130,57 +1016,159 @@ func successMessage(cluster *api.ScheduleClusterStatus, noData string) string {
 	return message
 }
 
-// findScheduleCluster returns the status of the schedule on a cluster, nil when it has none.
-func findScheduleCluster(chbs *api.ClickHouseBackupSchedule, name string) *api.ScheduleClusterStatus {
-	for i := range chbs.Status.Clusters {
-		if chbs.Status.Clusters[i].Name == name {
-			return &chbs.Status.Clusters[i]
+func (c *ScheduleController) refreshReady(chbs *api.ClickHouseBackupSchedule, hold *pending, out *announcements) {
+	withoutData := lastBackupWithoutData(chbs)
+	switch {
+	case hold != nil:
+		c.setReady(chbs, meta.ConditionFalse, hold.reason, hold.message, out)
+	case chbs.Spec.IsSuspended():
+		c.setReady(chbs, meta.ConditionFalse, api.BackupReasonSuspended, "the schedule is suspended", out)
+	case lastBackupFailed(chbs):
+		lastRun := apiMeta.FindStatusCondition(chbs.Status.Conditions, api.BackupConditionLastBackupSucceeded)
+		c.setReady(chbs, meta.ConditionFalse, api.BackupReasonLastBackupFailed, fmt.Sprintf(
+			"the last scheduled backup failed, the schedule runs on: %s", lastRun.Message), out)
+	case withoutData != nil:
+		c.setReady(chbs, meta.ConditionTrue, api.BackupReasonLastBackupWithoutData, fmt.Sprintf(
+			"the last scheduled backup holds no data, the schedule runs on: %s", withoutData.Message), out)
+	default:
+		c.setReady(chbs, meta.ConditionTrue, api.BackupReasonScheduled, "the schedule runs", out)
+	}
+}
+
+// lastBackupWithoutData returns the LastBackupSucceeded condition of a schedule whose last finished
+// runs made backups that hold no data, nil otherwise.
+func lastBackupWithoutData(chbs *api.ClickHouseBackupSchedule) *meta.Condition {
+	lastRun := apiMeta.FindStatusCondition(chbs.Status.Conditions, api.BackupConditionLastBackupSucceeded)
+	if (lastRun == nil) || (lastRun.Reason != api.BackupReasonCompletedWithoutData) {
+		return nil
+	}
+	return lastRun
+}
+
+// lastBackupFailed reports whether the last finished scheduled run failed on a cluster.
+func lastBackupFailed(chbs *api.ClickHouseBackupSchedule) bool {
+	return apiMeta.IsStatusConditionFalse(chbs.Status.Conditions, api.BackupConditionLastBackupSucceeded)
+}
+
+func (c *ScheduleController) refreshEntries(chbs *api.ClickHouseBackupSchedule) {
+	location, err := chbs.Spec.GetLocation()
+	if (err != nil) || (len(chbs.Spec.Schedules) == 0) {
+		return
+	}
+	type observed struct {
+		scheduled, completed time.Time
+		backupName           string
+	}
+	byPeriod := map[api.BackupPeriod]*observed{}
+	for _, scheduled := range append(slices.Clone(chbs.Status.Active), chbs.Status.RecentRuns...) {
+		slot := scheduled.Slot.Time
+		for _, entry := range model.MatchingEntries(chbs.Spec.Schedules, chbs.Spec.Time, slot.In(location)) {
+			seen := byPeriod[entry.Period]
+			if seen == nil {
+				seen = &observed{}
+				byPeriod[entry.Period] = seen
+			}
+			if slot.After(seen.scheduled) {
+				seen.scheduled = slot
+			}
+			if (scheduled.Phase == api.OperationPhaseCompleted) && slot.After(seen.completed) {
+				seen.completed, seen.backupName = slot, scheduled.BackupName
+			}
 		}
 	}
-	return nil
-}
-
-// scheduleCluster returns the status of the schedule on a cluster, added when it has none.
-func scheduleCluster(chbs *api.ClickHouseBackupSchedule, name string) *api.ScheduleClusterStatus {
-	if cluster := findScheduleCluster(chbs, name); cluster != nil {
-		return cluster
+	var entries []api.ScheduleEntryStatus
+	for _, entry := range chbs.Spec.Schedules {
+		status := api.ScheduleEntryStatus{Period: entry.Period}
+		if recorded := chbs.Status.GetEntry(entry.Period); recorded != nil {
+			status = *recorded.DeepCopy()
+		}
+		if seen := byPeriod[entry.Period]; seen != nil {
+			if scheduled := (meta.Time{Time: seen.scheduled.UTC()}); later(&scheduled, status.LastScheduleTime) {
+				status.LastScheduleTime = &scheduled
+			}
+			if seen.backupName != "" {
+				status.LastBackupName = seen.backupName
+			}
+		}
+		entries = append(entries, status)
 	}
-	chbs.Status.Clusters = append(chbs.Status.Clusters, api.ScheduleClusterStatus{Name: name})
-	return &chbs.Status.Clusters[len(chbs.Status.Clusters)-1]
+	chbs.Status.Entries = entries
 }
 
-// orderClusters orders the status of the schedule by cluster: the clusters it backs up in their order,
-// then the ones it no longer backs up as they were.
-func orderClusters(chbs *api.ClickHouseBackupSchedule, clusters []string) {
-	slices.SortStableFunc(chbs.Status.Clusters, func(x, y api.ScheduleClusterStatus) int {
-		return clusterRank(clusters, x.Name) - clusterRank(clusters, y.Name)
-	})
+// later reports whether a time is set and after another one, which may be unset.
+func later(t, than *meta.Time) bool {
+	return (t != nil) && ((than == nil) || t.After(than.Time))
 }
 
-// clusterRank ranks a cluster by its position among the given clusters, after all of them when it is
-// not one.
-func clusterRank(clusters []string, cluster string) int {
-	if index := slices.Index(clusters, cluster); index >= 0 {
-		return index
+func (c *ScheduleController) refreshPhase(chbs *api.ClickHouseBackupSchedule, out *announcements) {
+	previous := chbs.Status.Phase
+	validated := apiMeta.FindStatusCondition(chbs.Status.Conditions, api.BackupConditionValidated)
+	lastRun := apiMeta.FindStatusCondition(chbs.Status.Conditions, api.BackupConditionLastBackupSucceeded)
+	ready := apiMeta.FindStatusCondition(chbs.Status.Conditions, api.BackupConditionReady)
+	phase, reason, message := api.SchedulePhaseActive, reasonScheduleActive, "the schedule runs"
+	switch {
+	case chbs.Spec.IsSuspended():
+		phase, reason, message = api.SchedulePhaseSuspended, api.BackupReasonSuspended, "the schedule is suspended"
+	case (validated != nil) && (validated.Status == meta.ConditionFalse) && abortsSchedule(validated.Reason):
+		phase, reason, message = api.SchedulePhaseAborted, validated.Reason, validated.Message
+	case (ready != nil) && (ready.Status == meta.ConditionFalse) && (ready.Reason == api.BackupReasonSharesSourcePrefix):
+		phase, reason, message = api.SchedulePhaseAborted, ready.Reason, ready.Message
+	case (lastRun != nil) && (lastRun.Status == meta.ConditionFalse):
+		phase, reason, message = api.SchedulePhaseAborted, api.BackupReasonLastBackupFailed, lastRun.Message
+	case ready != nil:
+		reason, message = ready.Reason, ready.Message
 	}
-	return len(clusters)
+	chbs.Status.Phase, chbs.Status.Reason, chbs.Status.Message = phase, reason, message
+	if previous == phase {
+		return
+	}
+	switch phase {
+	case api.SchedulePhaseAborted:
+		out.add(c.warning(chbs, a.EventActionUpdate, reasonScheduleAborted, "schedule aborted (%s): %s", reason, message))
+	case api.SchedulePhaseSuspended:
+		out.add(c.info(chbs, a.EventActionUpdate, reasonScheduleSuspended, "schedule suspended"))
+	default:
+		out.add(c.info(chbs, a.EventActionUpdate, reasonScheduleActive, "schedule active: %s", message))
+	}
+}
+
+func abortsSchedule(reason string) bool {
+	switch reason {
+	case api.BackupReasonInvalidSpec, api.BackupReasonCHINotFound, api.BackupReasonCHIStopped, api.BackupReasonClusterNotFound,
+		api.BackupReasonBackupDisabled, api.BackupReasonNoBackupStorage, api.BackupReasonNoTargetHosts,
+		api.BackupReasonNoClickHouseAccess, api.BackupReasonStoragePathConflict:
+		return true
+	}
+	return false
+}
+
+func (c *ScheduleController) refreshNextScheduleTime(chbs *api.ClickHouseBackupSchedule) time.Duration {
+	chbs.Status.NextScheduleTime = nil
+	location, err := chbs.Spec.GetLocation()
+	aborted := (chbs.Status.Phase == api.SchedulePhaseAborted) && (chbs.Status.Reason != api.BackupReasonLastBackupFailed)
+	if (chbs.Status.Phase == api.SchedulePhaseSuspended) || (err != nil) || aborted {
+		return 0
+	}
+	now := c.clock.Now()
+	next := model.NextScheduleTime(chbs.Spec.Schedules, chbs.Spec.Time, location, now)
+	if next.IsZero() {
+		return 0
+	}
+	chbs.Status.NextScheduleTime = &meta.Time{Time: next.UTC()}
+	return next.Sub(now) + dueRecheckDelay
+}
+
+// shorterDelay returns the shorter of two requeue delays, zero meaning none.
+func shorterDelay(x, y time.Duration) time.Duration {
+	if (x == 0) || ((y > 0) && (y < x)) {
+		return y
+	}
+	return x
 }
 
 func (c *ScheduleController) SchedulesForCHI(ctx context.Context, obj client.Object) []reconcile.Request {
 	return c.schedules(ctx, obj.GetNamespace(), func(chbs *api.ClickHouseBackupSchedule) bool {
 		return chbs.Spec.ClickHouseInstallation == obj.GetName()
-	})
-}
-
-// SchedulesForRestore maps a restore to the schedules of its installation, which it holds, and to those of the
-// installation of its namespace whose backup it reads, which it holds as well.
-func (c *ScheduleController) SchedulesForRestore(ctx context.Context, obj client.Object) []reconcile.Request {
-	chr, ok := obj.(*api.ClickHouseRestore)
-	if !ok {
-		return nil
-	}
-	return c.schedules(ctx, obj.GetNamespace(), func(chbs *api.ClickHouseBackupSchedule) bool {
-		return (chbs.Spec.ClickHouseInstallation == chr.Spec.ClickHouseInstallation) || (chbs.Spec.ClickHouseInstallation == chr.LocalSource())
 	})
 }
 
@@ -1200,4 +1188,16 @@ func (c *ScheduleController) schedules(ctx context.Context, namespace string, ma
 		}
 	}
 	return requests
+}
+
+// SchedulesForRestore maps a restore to the schedules of its installation, which it holds, and to those of the
+// installation of its namespace whose backup it reads, which it holds as well.
+func (c *ScheduleController) SchedulesForRestore(ctx context.Context, obj client.Object) []reconcile.Request {
+	chr, ok := obj.(*api.ClickHouseRestore)
+	if !ok {
+		return nil
+	}
+	return c.schedules(ctx, obj.GetNamespace(), func(chbs *api.ClickHouseBackupSchedule) bool {
+		return (chbs.Spec.ClickHouseInstallation == chr.Spec.ClickHouseInstallation) || (chbs.Spec.ClickHouseInstallation == chr.LocalSource())
+	})
 }

@@ -100,6 +100,11 @@ func (c *BackupController) rerunUnfinished(chb *api.ClickHouseBackup, id string,
 		"replacing the copies of it the runs there left", id, chb.Status.BackupName, clusterList(clusters)))
 }
 
+// A backup rerun replaces the backups the earlier run created.
+func createdBackup(action api.BackupRunAction) bool {
+	return (action.Step == stepCreate) && (action.TimeFrom != "")
+}
+
 // A run that recorded no hosts made the backup only where it sent a command. A backup of that name on the other
 // hosts belongs to another backup.
 func runOfBackup(chb *api.ClickHouseBackup, cluster *api.OperationClusterStatus) *api.BackupRunStatus {
@@ -110,61 +115,6 @@ func runOfBackup(chb *api.ClickHouseBackup, cluster *api.OperationClusterStatus)
 	run = run.DeepCopy()
 	run.Hosts = hostsOfInsertedCommands(chb, cluster, run)
 	return run
-}
-
-// rerun sends every cluster the operation did not complete back to Pending, and returns their names. The previous
-// runs keep the actions of the ended run that the rerun needs. The run gives the ended run of a cluster and its key.
-func rerun(op *operation, previous *[]api.BackupPreviousRun, keep func(api.BackupRunAction) bool,
-	run func(*api.OperationClusterStatus) (*api.BackupRunStatus, runKey)) []string {
-	var clusters []string
-	for i := range *op.clusters {
-		cluster := &(*op.clusters)[i]
-		if cluster.Phase == api.OperationPhaseCompleted {
-			continue
-		}
-		ended, key := run(cluster)
-		*previous = api.MergePreviousRun(*previous, cluster.Name, ended, keep)
-		// Forget the ended run, so the rerun does not treat it as its own.
-		runs.forget(key)
-		*cluster = api.OperationClusterStatus{Name: cluster.Name, Phase: api.OperationPhasePending}
-		clusters = append(clusters, cluster.Name)
-	}
-	restartOperation(op)
-	return clusters
-}
-
-// A backup rerun replaces the backups the earlier run created.
-func createdBackup(action api.BackupRunAction) bool {
-	return (action.Step == stepCreate) && (action.TimeFrom != "")
-}
-
-// A restore rerun resumes the downloads the earlier run started.
-func startedDownload(action api.BackupRunAction) bool {
-	return strings.HasPrefix(action.Command, commandDownload+" ") && (action.TimeFrom != "")
-}
-
-func restartOperation(op *operation) {
-	*op.phase = api.OperationPhasePending
-	*op.startTime = nil
-	*op.completionTime = nil
-	*op.duration = 0
-	if !op.validated() {
-		*op.conditions = nil
-		return
-	}
-	apiMeta.RemoveStatusCondition(op.conditions, api.BackupConditionReady)
-	for _, cluster := range *op.clusters {
-		if (cluster.StartTime != nil) && ((*op.startTime == nil) || cluster.StartTime.Before(*op.startTime)) {
-			*op.startTime = cluster.StartTime.DeepCopy()
-		}
-	}
-}
-
-func previousActions(runs []api.BackupPreviousRun, cluster string) []api.BackupRunAction {
-	if previous := api.FindPreviousRun(runs, cluster); previous != nil {
-		return previous.Actions
-	}
-	return nil
 }
 
 // A completed restore is not rerun, because that would drop and recreate its tables.
@@ -203,6 +153,49 @@ func (c *RestoreController) applyTaskID(chr *api.ClickHouseRestore, out *announc
 		"resuming the downloads the runs there made", id, restoredBackupName(chr), clusterList(clusters)))
 }
 
+// rerun sends every cluster the operation did not complete back to Pending, and returns their names. The previous
+// runs keep the actions of the ended run that the rerun needs. The run gives the ended run of a cluster and its key.
+func rerun(op *operation, previous *[]api.BackupPreviousRun, keep func(api.BackupRunAction) bool,
+	run func(*api.OperationClusterStatus) (*api.BackupRunStatus, runKey)) []string {
+	var clusters []string
+	for i := range *op.clusters {
+		cluster := &(*op.clusters)[i]
+		if cluster.Phase == api.OperationPhaseCompleted {
+			continue
+		}
+		ended, key := run(cluster)
+		*previous = api.MergePreviousRun(*previous, cluster.Name, ended, keep)
+		// Forget the ended run, so the rerun does not treat it as its own.
+		runs.forget(key)
+		*cluster = api.OperationClusterStatus{Name: cluster.Name, Phase: api.OperationPhasePending}
+		clusters = append(clusters, cluster.Name)
+	}
+	restartOperation(op)
+	return clusters
+}
+
+func restartOperation(op *operation) {
+	*op.phase = api.OperationPhasePending
+	*op.startTime = nil
+	*op.completionTime = nil
+	*op.duration = 0
+	if !op.validated() {
+		*op.conditions = nil
+		return
+	}
+	apiMeta.RemoveStatusCondition(op.conditions, api.BackupConditionReady)
+	for _, cluster := range *op.clusters {
+		if (cluster.StartTime != nil) && ((*op.startTime == nil) || cluster.StartTime.Before(*op.startTime)) {
+			*op.startTime = cluster.StartTime.DeepCopy()
+		}
+	}
+}
+
+// A restore rerun resumes the downloads the earlier run started.
+func startedDownload(action api.BackupRunAction) bool {
+	return strings.HasPrefix(action.Command, commandDownload+" ") && (action.TimeFrom != "")
+}
+
 func (c *ScheduleController) applyTaskID(chbs *api.ClickHouseBackupSchedule, out *announcements) {
 	task := &chbs.Status.BackupTaskStatus
 	id := newTaskID(chbs.Spec.TaskID, task)
@@ -219,4 +212,11 @@ func (c *ScheduleController) applyTaskID(chbs *api.ClickHouseBackupSchedule, out
 	chbs.Status.Phase, chbs.Status.Reason, chbs.Status.Message = "", "", ""
 	out.add(c.info(chbs, a.EventActionUpdate, reasonTaskIDReset, "spec.taskID %s resets the schedule, aborted (%s): it is "+
 		"validated again", id, reason))
+}
+
+func previousActions(runs []api.BackupPreviousRun, cluster string) []api.BackupRunAction {
+	if previous := api.FindPreviousRun(runs, cluster); previous != nil {
+		return previous.Actions
+	}
+	return nil
 }
