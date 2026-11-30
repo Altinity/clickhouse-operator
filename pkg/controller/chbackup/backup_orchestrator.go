@@ -199,12 +199,9 @@ func (o *orchestrator) insertAction(ctx context.Context, host, command string) e
 	return err
 }
 
-// sidecarBusyText is the clickhouse-backup HTTP 500 text for ErrAPILocked.
-const sidecarBusyText = "another operation is currently running"
-
 // isBusyError matches the text only, because a status code alone could match digits of a backup name or date.
 func isBusyError(err error) bool {
-	return strings.Contains(err.Error(), sidecarBusyText)
+	return strings.Contains(err.Error(), "another operation is currently running")
 }
 
 func getInsertSQL(command string, receiveTimeout time.Duration) string {
@@ -224,7 +221,7 @@ func (o *orchestrator) kill(ctx context.Context, host, command string) error {
 	o.eventf(core.EventTypeNormal, "OrchestratorCommand", "%s: %s", host, kill)
 	pushErr := o.insertAction(ctx, host, kill)
 	polls := max(o.errorResponsesMax(), 1)
-	for attempt := 0; attempt < polls; attempt++ {
+	for attempt := range polls {
 		if (attempt > 0) && !o.sleep(ctx) {
 			return ctx.Err()
 		}
@@ -816,7 +813,7 @@ func (o *orchestrator) cleanupCommand(ctx context.Context, step api.BackupRunSte
 		return errors.New("the sidecar runs another command")
 	}
 	polls := max(o.errorResponsesMax(), 1)
-	for attempt := 0; attempt < polls; attempt++ {
+	for attempt := range polls {
 		if (attempt > 0) && !o.sleep(ctx) {
 			return ctx.Err()
 		}
@@ -1131,8 +1128,7 @@ func describeQueryError(err error) string {
 	text := err.Error()
 	var details []string
 	code := 0
-	var driverErr *chdriver.Error
-	if errors.As(err, &driverErr) {
+	if driverErr, ok := errors.AsType[*chdriver.Error](err); ok {
 		code = driverErr.Code
 	} else {
 		for _, match := range clickHouseCodeRegexp.FindAllStringSubmatch(text, -1) {
