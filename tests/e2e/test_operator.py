@@ -2442,12 +2442,18 @@ def test_010016(self):
             )
 
         with Then("Custom macro 'layer' should change the value"):
-            out = clickhouse.query(chi, sql="select substitution from system.macros where macro='layer'")
-            assert out == "03"
+            def layer_reloaded():
+                out = clickhouse.query(chi, sql="select substitution from system.macros where macro='layer'")
+                assert out == "03", error(f"macro layer is {out!r}")
+
+            retry_for(30, 2, "ClickHouse has not reloaded macro layer yet", layer_reloaded)
 
         with And("Dictionary 'three' should exist"):
-            out = clickhouse.query(chi, sql="select dictGet('three', 'three', toUInt64(0))")
-            assert out == "0"
+            def dictionary_loaded():
+                out = clickhouse.query_with_error(chi, sql="select dictGet('three', 'three', toUInt64(0))")
+                assert out == "0", error(f"dictGet('three') returned {out!r}")
+
+            retry_for(30, 2, "ClickHouse has not loaded dictionary three yet", dictionary_loaded)
 
         with And("ClickHouse SHOULD NOT BE restarted"):
             new_start_time = kubectl.get_clickhouse_start(chi)
@@ -2544,14 +2550,17 @@ def test_010016(self):
                     "do_not_delete": 1,
                 },
             )
+            with Then("The operator wrote the setting into chop-generated-settings.xml"):
+                kubectl.wait_command(
+                    f"exec chi-{chi}-default-0-0-0 -- bash -c 'grep -F \"<max_concurrent_select_queries>50</max_concurrent_select_queries>\" /etc/clickhouse-server/config.d/chop-generated-settings.xml | wc -l'",
+                    "1",
+                )
             with Then("Confirm that the setting is loaded"):
-                out = ""
-                for i in range(1, 10):
+                def setting_loaded():
                     out = clickhouse.query(chi, f"SELECT value FROM system.server_settings WHERE name = '{test_setting}'")
-                    if out == "50":
-                        break
-                    retry_sleep(i, 5, f"{test_setting} is {out}, waiting for 50")
-                assert out == "50", error(f"expected {test_setting} = 50, got {out}")
+                    assert out == "50", error(f"expected {test_setting} = 50, got {out}")
+
+                retry_for(200, 5, f"{test_setting} is not 50 yet", setting_loaded)
             with And("ClickHouse SHOULD NOT be restarted"):
                 new_start_time = kubectl.get_clickhouse_start(chi)
                 assert start_time == new_start_time, error(
