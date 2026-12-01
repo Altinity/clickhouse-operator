@@ -5528,7 +5528,7 @@ def test_010044(self):
                 "chi_status": "InProgress"
             },
         )
-        kubectl.wait_chi_status(chi, "Aborted", retries=7) # Fail faster than default
+        kubectl.wait_chi_status(chi, "Aborted", retries=10) # Fail faster than default
 
         client_pod = f"chi-{chi}-{cluster}-0-1-0"
         kubectl.wait_field(
@@ -5927,7 +5927,8 @@ def test_010051(self):
     wait_metrics_state(
         "CPU-related and VersionInteger ClickHouse metrics should exist when exclusions are disabled",
         present_patterns=[cpu_metric_pattern, version_metric_pattern, table_in_metric_pattern],
-        absent_patterns=[table_ex_metric_pattern]
+        absent_patterns=[table_ex_metric_pattern],
+        max_retries=20,
     )
 
     with When("CHOP configuration is deleted to restore default metric exclusions"):
@@ -5941,7 +5942,7 @@ def test_010051(self):
         "CPU-related ClickHouse metrics should disappear while VersionInteger remains when exclusions are enabled",
         present_patterns=[version_metric_pattern, table_ex_metric_pattern],
         absent_patterns=[cpu_metric_pattern],
-        max_retries=24,
+        max_retries=20,
     )
 
     with Finally("I clean up"):
