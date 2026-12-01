@@ -25,7 +25,7 @@ To disable automatic CRD updates, set `crdHook.enabled: false` in values.yaml. W
 
 ## Maintainers
 
-| Name | Email | Url |
+| Name | Email | URL |
 | ---- | ------ | --- |
 | altinity | <support@altinity.com> |  |
 
