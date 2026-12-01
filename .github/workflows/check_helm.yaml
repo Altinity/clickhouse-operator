@@ -27,7 +27,7 @@ jobs:
 
       - uses: gabe565/setup-helm-docs-action@v1
         with:
-          version: latest
+          version: "v1.14.2"
 
       # Renders the chart under value combinations `helm install` with defaults never reaches -
       # the ServiceMonitor templates are gated off by default. Needs no cluster, so it runs first
