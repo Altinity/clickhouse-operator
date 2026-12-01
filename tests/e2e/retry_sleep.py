@@ -30,3 +30,17 @@ def retry_sleep(attempt_index, step_sec, reason=None):
 
     with Then(msg):
         time.sleep(delay)
+
+
+def retry_for(timeout, step, reason, check):
+    """Runs check until it returns. A failure before timeout sleeps with retry_sleep and tries again."""
+    deadline = time.time() + timeout
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            return check()
+        except Exception:
+            if time.time() >= deadline:
+                raise
+            retry_sleep(attempt, step, reason)
