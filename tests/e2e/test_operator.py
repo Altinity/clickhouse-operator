@@ -8734,11 +8734,12 @@ def check_backup_events(kind, name, operator_reasons, orchestrator_reasons, time
     """Checks that the operator posted Events of every reason of operator_reasons on a backup resource, and of every
     reason of orchestrator_reasons, those of the steps of its runs."""
     with Then(f"{kind} {name} carries Events {sorted(operator_reasons)} and of its runs {sorted(orchestrator_reasons)}"):
-        for attempt in retries(timeout=timeout, delay=5):
-            with attempt:
-                reasons = {e.get("reason") for e in backup_events(kind, name)}
-                assert set(operator_reasons) <= reasons, error(f"{kind} {name}: Events {sorted(reasons)}")
-                assert set(orchestrator_reasons) <= reasons, error(f"{kind} {name}: Events {sorted(reasons)}")
+        def has_events():
+            reasons = {e.get("reason") for e in backup_events(kind, name)}
+            assert set(operator_reasons) <= reasons, error(f"{kind} {name}: Events {sorted(reasons)}")
+            assert set(orchestrator_reasons) <= reasons, error(f"{kind} {name}: Events {sorted(reasons)}")
+
+        retry_for(timeout, 2, f"{kind} {name} lacks some Events yet", has_events)
 
 
 def check_no_backup_workloads():
@@ -8751,15 +8752,16 @@ def check_no_backup_workloads():
 def check_integration_tables(chi, pod_name):
     """Checks that the sidecar of the pod created the integration tables in its ClickHouse, which the operator drives
     it through, and that they answer."""
-    for attempt in retries(timeout=300, delay=10):
-        with attempt:
-            out = clickhouse.query(
-                chi,
-                "SELECT count() FROM system.tables WHERE database = 'system' AND name IN ('backup_actions', 'backup_list')",
-                pod=pod_name,
-            )
-            assert out == "2", error(f"{pod_name}: integration tables {out}")
-            clickhouse.query(chi, "SELECT count() FROM system.backup_actions", pod=pod_name)
+    def tables_created():
+        out = clickhouse.query(
+            chi,
+            "SELECT count() FROM system.tables WHERE database = 'system' AND name IN ('backup_actions', 'backup_list')",
+            pod=pod_name,
+        )
+        assert out == "2", error(f"{pod_name}: integration tables {out}")
+        clickhouse.query(chi, "SELECT count() FROM system.backup_actions", pod=pod_name)
+
+    retry_for(300, 2, f"{pod_name}: the integration tables are not there yet", tables_created)
 
 
 def backup_actions(chi, pod_name):
@@ -9084,20 +9086,21 @@ def test_010087(self):
         # request made in between connects with credentials ClickHouse refuses and never answers.
         for cluster, shard, replica in enabled_hosts:
             name = pod(cluster, shard, replica)
-            for attempt in retries(timeout=300, delay=10):
-                with attempt:
-                    mounted = kubectl.launch(
-                        f"exec {name} -c {backup_sidecar} -- cat {backup_config_dir}/config.yml", ok_to_fail=True
-                    )
-                    section = (yaml.safe_load(mounted) or {}).get("clickhouse") or {}
-                    assert section.get("username") == username, error(
-                        f"{name}: the sidecar reads ClickHouse username {section.get('username')!r}"
-                    )
-                    assert section.get("password") == password, error(f"{name}: the sidecar reads another password")
-                    out = clickhouse.query_with_error(
-                        chi, "SELECT 1", user=username, pwd=shlex.quote(password), pod=name
-                    )
-                    assert out == "1", error(f"{name}: ClickHouse does not let {username} in yet: {out}")
+            def credentials_taken():
+                mounted = kubectl.launch(
+                    f"exec {name} -c {backup_sidecar} -- cat {backup_config_dir}/config.yml", ok_to_fail=True
+                )
+                section = (yaml.safe_load(mounted) or {}).get("clickhouse") or {}
+                assert section.get("username") == username, error(
+                    f"{name}: the sidecar reads ClickHouse username {section.get('username')!r}"
+                )
+                assert section.get("password") == password, error(f"{name}: the sidecar reads another password")
+                out = clickhouse.query_with_error(
+                    chi, "SELECT 1", user=username, pwd=shlex.quote(password), pod=name
+                )
+                assert out == "1", error(f"{name}: ClickHouse does not let {username} in yet: {out}")
+
+            retry_for(300, 2, f"{name}: the sidecar has not taken the credentials yet", credentials_taken)
 
     def query(sql, cluster, shard, replica, **kwargs):
         return clickhouse.query(chi, sql, pod=pod(cluster, shard, replica), **kwargs)
@@ -9125,9 +9128,7 @@ def test_010087(self):
 
     def wait_rows(kept, restored=False):
         # Rows land on the first replica of each shard; the second one catches up through replication.
-        for attempt in retries(timeout=180, delay=5):
-            with attempt:
-                check_rows(kept, restored)
+        retry_for(180, 2, "rows have not replicated yet", lambda: check_rows(kept, restored))
 
     def check_backup_rows_once(restored):
         # After a restore with overwrite: the rows of the backup, each once, and none of those it replaced.
@@ -9541,11 +9542,12 @@ def test_010087(self):
             kubectl.apply(util.get_full_path(schedule_manifest))
 
         with Then("The schedule is Active, with the minute entry scheduled next, and runs in the operator: no CronJob, Job or Pod"):
-            for attempt in retries(timeout=120, delay=5):
-                with attempt:
-                    status = backup_status(schedule_kind, schedule)
-                    assert status.get("phase") == "Active", error(f"{schedule}: status {status}")
-                    assert not backup_unset(status.get("nextScheduleTime")), error(f"{schedule}: status {status}")
+            def schedule_active():
+                status = backup_status(schedule_kind, schedule)
+                assert status.get("phase") == "Active", error(f"{schedule}: status {status}")
+                assert not backup_unset(status.get("nextScheduleTime")), error(f"{schedule}: status {status}")
+
+            retry_for(120, 2, f"{schedule} is not Active yet", schedule_active)
             check_no_backup_workloads()
 
         with When("A backup that names the schedule is given a backupName of its own"):
@@ -9573,75 +9575,78 @@ def test_010087(self):
             )
 
         with And(f"At least {keep + 1} scheduled runs succeed on every backup-enabled cluster, each recorded in the status of the schedule"):
-            for attempt in retries(timeout=900, delay=15):
-                with attempt:
-                    status = backup_status(schedule_kind, schedule)
-                    entries = {entry["name"]: entry for entry in status.get("clusters") or []}
-                    assert sorted(entries) == backup_clusters, error(f"{schedule}: status.clusters {sorted(entries)}")
-                    for cluster in backup_clusters:
-                        names = [
-                            name for name in backup_remote_names(pod(cluster, 0, 0), api_auth)
-                            if re.fullmatch(scheduled_name_pattern, name)
-                        ]
-                        assert entries[cluster].get("lastBackupName") in names, error(
-                            f"{schedule}: cluster {cluster} last backup {entries[cluster].get('lastBackupName')} of {names}"
-                        )
-                    recent = status.get("recentRuns") or []
-                    assert len(recent) >= 2, error(f"{schedule}: status.recentRuns {recent}")
-                    assert all(run.get("phase") == "Completed" for run in recent), error(f"{schedule}: status.recentRuns {recent}")
-                    assert all(not run.get("run") for run in recent), error(f"{schedule}: a finished run keeps its state {recent}")
-                    last_run = backup_condition(schedule_kind, schedule, "LastBackupSucceeded")
-                    assert last_run.get("status") == "True", error(f"{schedule}: LastBackupSucceeded {last_run}")
-                    runs_made = [
-                        event for event in backup_events(schedule_kind, schedule) if event.get("reason") == "ScheduledBackupSucceeded"
+            def runs_recorded():
+                status = backup_status(schedule_kind, schedule)
+                entries = {entry["name"]: entry for entry in status.get("clusters") or []}
+                assert sorted(entries) == backup_clusters, error(f"{schedule}: status.clusters {sorted(entries)}")
+                for cluster in backup_clusters:
+                    names = [
+                        name for name in backup_remote_names(pod(cluster, 0, 0), api_auth)
+                        if re.fullmatch(scheduled_name_pattern, name)
                     ]
-                    assert sum(event.get("count") or 1 for event in runs_made) >= (keep + 1) * len(backup_clusters), error(
-                        f"{schedule}: {len(runs_made)} successful runs"
+                    assert entries[cluster].get("lastBackupName") in names, error(
+                        f"{schedule}: cluster {cluster} last backup {entries[cluster].get('lastBackupName')} of {names}"
                     )
+                recent = status.get("recentRuns") or []
+                assert len(recent) >= 2, error(f"{schedule}: status.recentRuns {recent}")
+                assert all(run.get("phase") == "Completed" for run in recent), error(f"{schedule}: status.recentRuns {recent}")
+                assert all(not run.get("run") for run in recent), error(f"{schedule}: a finished run keeps its state {recent}")
+                last_run = backup_condition(schedule_kind, schedule, "LastBackupSucceeded")
+                assert last_run.get("status") == "True", error(f"{schedule}: LastBackupSucceeded {last_run}")
+                runs_made = [
+                    event for event in backup_events(schedule_kind, schedule) if event.get("reason") == "ScheduledBackupSucceeded"
+                ]
+                assert sum(event.get("count") or 1 for event in runs_made) >= (keep + 1) * len(backup_clusters), error(
+                    f"{schedule}: {len(runs_made)} successful runs"
+                )
+
+            retry_for(900, 2, f"{schedule} has not recorded {keep + 1} runs on every cluster yet", runs_recorded)
             check_no_backup_workloads()
 
         with And(f"Every (cluster, shard) path keeps the {keep} newest scheduled backups; the one-off backup survives"):
-            for attempt in retries(timeout=300, delay=15):
-                with attempt:
-                    for cluster in backup_clusters:
-                        shards, _ = layout[cluster]
-                        for shard in range(shards):
-                            names = backup_remote_names(pod(cluster, shard, 0), api_auth)
-                            series = sorted(name for name in names if re.fullmatch(scheduled_name_pattern, name))
-                            assert len(series) == keep, error(f"{cluster} shard {shard}: scheduled backups {series}")
-                            assert backup_name in names, error(f"{cluster} shard {shard}: the one-off backup is gone: {names}")
+            def series_pruned():
+                for cluster in backup_clusters:
+                    shards, _ = layout[cluster]
+                    for shard in range(shards):
+                        names = backup_remote_names(pod(cluster, shard, 0), api_auth)
+                        series = sorted(name for name in names if re.fullmatch(scheduled_name_pattern, name))
+                        assert len(series) == keep, error(f"{cluster} shard {shard}: scheduled backups {series}")
+                        assert backup_name in names, error(f"{cluster} shard {shard}: the one-off backup is gone: {names}")
+
+            retry_for(300, 2, "retention has not pruned the scheduled backups yet", series_pruned)
 
         with And("status.backups of the schedule lists, per cluster, the backups of its series that the storage holds, newest first"):
             # The series of retention: the scheduled runs and the backup made at once by a backup that names the schedule
             series_pattern = re.escape(schedule_prefix) + r"-\d{8}T?\d{6}"
-            for attempt in retries(timeout=180, delay=5):
-                with attempt:
-                    status = backup_status(schedule_kind, schedule)
-                    stored = status.get("backups") or []
-                    entries = {entry["name"]: entry for entry in status.get("clusters") or []}
-                    for cluster in backup_clusters:
-                        assert not backup_unset(entries[cluster].get("backupsListTime")), error(
-                            f"{schedule}: cluster {cluster} {entries[cluster]}"
-                        )
-                        shards, _ = layout[cluster]
-                        held = set()
-                        for shard in range(shards):
-                            held |= {
-                                name for name in backup_remote_names(pod(cluster, shard, 0), api_auth)
-                                if re.fullmatch(series_pattern, name)
-                            }
-                        listed = [item for item in stored if item.get("cluster") == cluster]
-                        assert sorted(item.get("name") for item in listed) == sorted(held), error(
-                            f"{schedule}: cluster {cluster} status.backups {listed}, the storage holds {sorted(held)}"
-                        )
-                        assert all(item.get("state") == "Complete" and int(item.get("size") or 0) > 0 for item in listed), error(
-                            f"{schedule}: cluster {cluster} status.backups {listed}"
-                        )
-                    assert backup_name not in [item.get("name") for item in stored], error(
-                        f"{schedule}: the one-off backup is no backup of the schedule: {stored}"
+            def backups_listed():
+                status = backup_status(schedule_kind, schedule)
+                stored = status.get("backups") or []
+                entries = {entry["name"]: entry for entry in status.get("clusters") or []}
+                for cluster in backup_clusters:
+                    assert not backup_unset(entries[cluster].get("backupsListTime")), error(
+                        f"{schedule}: cluster {cluster} {entries[cluster]}"
                     )
-                    created = [item.get("created") or "" for item in stored]
-                    assert created == sorted(created, reverse=True), error(f"{schedule}: status.backups not newest first {created}")
+                    shards, _ = layout[cluster]
+                    held = set()
+                    for shard in range(shards):
+                        held |= {
+                            name for name in backup_remote_names(pod(cluster, shard, 0), api_auth)
+                            if re.fullmatch(series_pattern, name)
+                        }
+                    listed = [item for item in stored if item.get("cluster") == cluster]
+                    assert sorted(item.get("name") for item in listed) == sorted(held), error(
+                        f"{schedule}: cluster {cluster} status.backups {listed}, the storage holds {sorted(held)}"
+                    )
+                    assert all(item.get("state") == "Complete" and int(item.get("size") or 0) > 0 for item in listed), error(
+                        f"{schedule}: cluster {cluster} status.backups {listed}"
+                    )
+                assert backup_name not in [item.get("name") for item in stored], error(
+                    f"{schedule}: the one-off backup is no backup of the schedule: {stored}"
+                )
+                created = [item.get("created") or "" for item in stored]
+                assert created == sorted(created, reverse=True), error(f"{schedule}: status.backups not newest first {created}")
+
+            retry_for(180, 2, f"{schedule}: status.backups does not list the stored backups yet", backups_listed)
 
         check_backup_events(schedule_kind, schedule, ("ScheduleActive", "ScheduledBackupStarted", "ScheduledBackupSucceeded"),
                             ("OrchestratorBackupStarted", "OrchestratorBackupCompleted", "OrchestratorRetentionDeleted"))
@@ -9669,9 +9674,7 @@ def test_010087(self):
 
         with Then("The restored tables hold the rows of the backup once, and the rest was left alone"):
             check_restored(restore_again, cold)
-            for attempt in retries(timeout=180, delay=5):
-                with attempt:
-                    check_backup_rows_once(cold)
+            retry_for(180, 2, f"{cold}: the rows of the backup are not restored yet", lambda: check_backup_rows_once(cold))
             check_rows(kept_rows_backed_up + kept_rows_added, restored=True)
 
         with When(f"{replaced_rows} rows the backup does not hold are added to {local_table} of the {cold} cluster"):
@@ -9686,9 +9689,7 @@ def test_010087(self):
 
         with Then(f"Every replica of the {cold} cluster holds the rows of the backup once, and none it replaced"):
             check_restored(restore_overwrite, cold)
-            for attempt in retries(timeout=180, delay=5):
-                with attempt:
-                    check_backup_rows_once(cold)
+            retry_for(180, 2, f"{cold}: the rows of the backup are not restored yet", lambda: check_backup_rows_once(cold))
             actions = (backup_cluster_status(restore_kind, restore_overwrite)[cold].get("run") or {}).get("actions") or []
             schema = [a.get("command") or "" for a in actions if a.get("step") == "schema"]
             # The restore names tables: it recreates those of the backup, never a whole database
@@ -9711,9 +9712,7 @@ def test_010087(self):
 
         with Then(f"Every shard of the {hot} cluster holds the rows of its backup once, and none it replaced"):
             check_restored(restore_hot, hot)
-            for attempt in retries(timeout=180, delay=5):
-                with attempt:
-                    check_backup_rows_once(hot)
+            retry_for(180, 2, f"{hot}: the rows of the backup are not restored yet", lambda: check_backup_rows_once(hot))
 
         with When("The targets of the restore and of the schedule, and the backup name prefix of the schedule, are edited"):
             outs = [
@@ -9730,11 +9729,12 @@ def test_010087(self):
 
         with And("The schedule is suspended, and no run is left in flight"):
             backup_patch(schedule_kind, schedule, '{"spec":{"suspend":true}}')
-            for attempt in retries(timeout=600, delay=10):
-                with attempt:
-                    status = backup_status(schedule_kind, schedule)
-                    assert status.get("phase") == "Suspended", error(f"{schedule}: status {status}")
-                    assert not status.get("active"), error(f"{schedule}: status.active {status.get('active')}")
+            def schedule_suspended():
+                status = backup_status(schedule_kind, schedule)
+                assert status.get("phase") == "Suspended", error(f"{schedule}: status {status}")
+                assert not status.get("active"), error(f"{schedule}: status.active {status.get('active')}")
+
+            retry_for(600, 2, f"{schedule} is not Suspended yet", schedule_suspended)
 
         with When("The storage path loses its {cluster} macro, and the whole installation is backed up"):
             # The operator regenerates the configuration files of the sidecars within a minute, without restarting them.
@@ -10117,20 +10117,22 @@ def test_010088(self):
             check_reader(recovered_chi)
 
         with And(f"Schedule {source_schedule} of the source, whose backup the recovery read, is released"):
-            for attempt in retries(timeout=120, delay=5):
-                with attempt:
-                    ready = backup_condition(schedule_kind, source_schedule, "Ready")
-                    assert ready.get("reason") == "Scheduled", error(f"{source_schedule}: Ready condition {ready}")
-                    phase = backup_status(schedule_kind, source_schedule).get("phase")
-                    assert phase == "Active", error(f"{source_schedule}: phase {phase}")
+            def source_released():
+                ready = backup_condition(schedule_kind, source_schedule, "Ready")
+                assert ready.get("reason") == "Scheduled", error(f"{source_schedule}: Ready condition {ready}")
+                phase = backup_status(schedule_kind, source_schedule).get("phase")
+                assert phase == "Active", error(f"{source_schedule}: phase {phase}")
+
+            retry_for(120, 2, f"{source_schedule} is not released yet", source_released)
 
         with And(f"Schedule {archive}, with a backup name prefix of its own, is released"):
-            for attempt in retries(timeout=120, delay=5):
-                with attempt:
-                    ready = backup_condition(schedule_kind, archive, "Ready")
-                    assert ready.get("reason") == "Scheduled", error(f"{archive}: Ready condition {ready}")
-                    phase = backup_status(schedule_kind, archive).get("phase")
-                    assert phase == "Active", error(f"{archive}: phase {phase}")
+            def archive_released():
+                ready = backup_condition(schedule_kind, archive, "Ready")
+                assert ready.get("reason") == "Scheduled", error(f"{archive}: Ready condition {ready}")
+                phase = backup_status(schedule_kind, archive).get("phase")
+                assert phase == "Active", error(f"{archive}: phase {phase}")
+
+            retry_for(120, 2, f"{archive} is not released yet", archive_released)
             validated = backup_condition(schedule_kind, archive, "Validated")
             assert validated.get("reason") == "CHIRecovered", error(f"{archive}: Validated condition {validated}")
 
@@ -10139,31 +10141,31 @@ def test_010088(self):
             "only starts like it, stay held on every cluster"
         ):
             for schedule in default_prefixed:
-                for attempt in retries(timeout=120, delay=5):
-                    with attempt:
-                        check_held_for_prefix(schedule)
+                retry_for(120, 2, f"{schedule} is not held yet", lambda: check_held_for_prefix(schedule))
 
         with When(f"Schedule {nightly} is edited without giving it a prefix"):
             backup_patch(schedule_kind, nightly, {"spec": {"failedRunsHistoryLimit": 2}})
 
         with Then("It stays held"):
-            for attempt in retries(timeout=120, delay=5):
-                with attempt:
-                    check_held_for_prefix(nightly)
-                    generation = backup_status(schedule_kind, nightly)
-                    assert kubectl.get_field(schedule_kind, nightly, ".spec.failedRunsHistoryLimit") == "2", error(f"{nightly}: {generation}")
+            def still_held():
+                check_held_for_prefix(nightly)
+                generation = backup_status(schedule_kind, nightly)
+                assert kubectl.get_field(schedule_kind, nightly, ".spec.failedRunsHistoryLimit") == "2", error(f"{nightly}: {generation}")
+
+            retry_for(120, 2, f"{nightly} is not held after the edit yet", still_held)
 
         with When(f"Schedule {nightly} is given its prefix explicitly, even the default one"):
             # A schedule without a prefix can be given one, once: the API server refuses any change of it after.
             backup_patch(schedule_kind, nightly, {"spec": {"backupNamePrefix": nightly_default_prefix}})
 
         with Then(f"That informed choice releases it, and it alone: {hourly} stays held"):
-            for attempt in retries(timeout=120, delay=5):
-                with attempt:
-                    ready = backup_condition(schedule_kind, nightly, "Ready")
-                    assert ready.get("reason") == "Scheduled", error(f"{nightly}: Ready condition {ready}")
-                    phase = backup_status(schedule_kind, nightly).get("phase")
-                    assert phase == "Active", error(f"{nightly}: phase {phase}")
+            def nightly_released():
+                ready = backup_condition(schedule_kind, nightly, "Ready")
+                assert ready.get("reason") == "Scheduled", error(f"{nightly}: Ready condition {ready}")
+                phase = backup_status(schedule_kind, nightly).get("phase")
+                assert phase == "Active", error(f"{nightly}: phase {phase}")
+
+            retry_for(120, 2, f"{nightly} is not released yet", nightly_released)
             check_held_for_prefix(hourly)
 
         with And("Each hold was announced once, by one warning event"):
@@ -10308,12 +10310,13 @@ def test_010089(self):
 
     def check_event_naming(reason, name, timeout=120):
         with Then(f"{schedule} carries an Event {reason} naming {name}"):
-            for attempt in retries(timeout=timeout, delay=5):
-                with attempt:
-                    assert events_naming(reason, name), error(
-                        f"{schedule}: no {reason} naming {name}: "
-                        f"{[(e.get('reason'), e.get('message')) for e in backup_events(schedule_kind, schedule)]}"
-                    )
+            def has_event():
+                assert events_naming(reason, name), error(
+                    f"{schedule}: no {reason} naming {name}: "
+                    f"{[(e.get('reason'), e.get('message')) for e in backup_events(schedule_kind, schedule)]}"
+                )
+
+            retry_for(timeout, 2, f"{schedule} has no Event {reason} naming {name} yet", has_event)
 
     def set_pins(pins):
         backup_patch(schedule_kind, schedule, {"spec": {"retention": {"keepBackups": pins}}})
@@ -10364,24 +10367,26 @@ def test_010089(self):
             )
 
         with Then(f"The sidecar reads them, ClickHouse lets {backup_user} in, and the sidecar API reaches ClickHouse"):
-            for attempt in retries(timeout=420, delay=10):
-                with attempt:
-                    mounted = kubectl.launch(
-                        f"exec {pod_name} -c {backup_sidecar} -- cat {backup_config_dir}/config.yml", ok_to_fail=True
-                    )
-                    section = (yaml.safe_load(mounted) or {}).get("clickhouse") or {}
-                    assert section.get("username") == backup_user, error(
-                        f"{pod_name}: the sidecar reads ClickHouse username {section.get('username')!r}"
-                    )
-                    assert section.get("password") == backup_password, error(f"{pod_name}: the sidecar reads another password")
-                    out = clickhouse.query_with_error(
-                        chi, "SELECT 1", user=backup_user, pwd=shlex.quote(backup_password), pod=pod_name
-                    )
-                    assert out == "1", error(f"{pod_name}: ClickHouse does not let {backup_user} in yet: {out}")
-            for attempt in retries(timeout=120, delay=5):
-                with attempt:
-                    code, body = backup_api_get(pod_name, "/backup/tables", api_auth)
-                    assert code == "200", error(f"{pod_name}: /backup/tables answered {code}: {body}")
+            def credentials_taken():
+                mounted = kubectl.launch(
+                    f"exec {pod_name} -c {backup_sidecar} -- cat {backup_config_dir}/config.yml", ok_to_fail=True
+                )
+                section = (yaml.safe_load(mounted) or {}).get("clickhouse") or {}
+                assert section.get("username") == backup_user, error(
+                    f"{pod_name}: the sidecar reads ClickHouse username {section.get('username')!r}"
+                )
+                assert section.get("password") == backup_password, error(f"{pod_name}: the sidecar reads another password")
+                out = clickhouse.query_with_error(
+                    chi, "SELECT 1", user=backup_user, pwd=shlex.quote(backup_password), pod=pod_name
+                )
+                assert out == "1", error(f"{pod_name}: ClickHouse does not let {backup_user} in yet: {out}")
+
+            retry_for(420, 2, f"{pod_name}: the sidecar has not taken the credentials yet", credentials_taken)
+            def tables_ready():
+                code, body = backup_api_get(pod_name, "/backup/tables", api_auth)
+                assert code == "200", error(f"{pod_name}: /backup/tables answered {code}: {body}")
+
+            retry_for(120, 2, f"{pod_name}: /backup/tables is not ready", tables_ready)
 
         with And(f"A table with {rows} rows to back up: retention leaves alone a backup that holds no data"):
             clickhouse.query(chi, f"CREATE DATABASE IF NOT EXISTS {database}", pod=pod_name)
@@ -10392,10 +10397,11 @@ def test_010089(self):
             kubectl.apply(util.get_full_path(schedule_manifest))
 
         with Then("The schedule is Active"):
-            for attempt in retries(timeout=120, delay=5):
-                with attempt:
-                    status = backup_status(schedule_kind, schedule)
-                    assert status.get("phase") == "Active", error(f"{schedule}: status {status}")
+            def schedule_active():
+                status = backup_status(schedule_kind, schedule)
+                assert status.get("phase") == "Active", error(f"{schedule}: status {status}")
+
+            retry_for(120, 2, f"{schedule} is not Active yet", schedule_active)
 
         wait_for("The schedule made its first backup", lambda names, status: len(series(names)) >= 1, timeout=300)
 
@@ -10444,10 +10450,12 @@ def test_010089(self):
 
         change_id, change_time, change_expires = "", None, None
         with Then(f"status.retention.previous records the entries before the change, expiring {old_keep} minutes after it"):
-            for attempt in retries(timeout=60, delay=5):
-                with attempt:
-                    changes = previous(backup_status(schedule_kind, schedule))
-                    assert len(changes) == 1, error(f"{schedule}: status.retention.previous {changes}")
+            def change_recorded():
+                changes = previous(backup_status(schedule_kind, schedule))
+                assert len(changes) == 1, error(f"{schedule}: status.retention.previous {changes}")
+                return changes
+
+            changes = retry_for(60, 2, f"{schedule}: status.retention.previous does not record the change yet", change_recorded)
             change = changes[0]
             change_id = change.get("changeID") or ""
             change_time = parse_rfc3339(change_id)
@@ -10564,10 +10572,11 @@ def test_010089(self):
 
         check_backup_events(schedule_kind, schedule, ("RetentionHeldExpired",), ())
         with Then("The change leaves status.retention.previous"):
-            for attempt in retries(timeout=60, delay=5):
-                with attempt:
-                    changes = previous(backup_status(schedule_kind, schedule))
-                    assert changes == [], error(f"{schedule}: status.retention.previous {changes}")
+            def change_left():
+                changes = previous(backup_status(schedule_kind, schedule))
+                assert changes == [], error(f"{schedule}: status.retention.previous {changes}")
+
+            retry_for(60, 2, f"{schedule}: the change is still in status.retention.previous", change_left)
 
         wait_for(
             f"The next run deletes the run-now backup {run_now_name}, listed no more; {control_pin} stays",
