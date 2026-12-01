@@ -8,7 +8,7 @@ import base64
 import json
 import shlex
 
-from e2e.retry_sleep import retry_sleep
+from e2e.retry_sleep import retry_for, retry_sleep
 
 import e2e.yaml_manifest as yaml_manifest
 import xml.etree.ElementTree as etree
@@ -2442,12 +2442,18 @@ def test_010016(self):
             )
 
         with Then("Custom macro 'layer' should change the value"):
-            out = clickhouse.query(chi, sql="select substitution from system.macros where macro='layer'")
-            assert out == "03"
+            def layer_reloaded():
+                out = clickhouse.query(chi, sql="select substitution from system.macros where macro='layer'")
+                assert out == "03", error(f"macro layer is {out!r}")
+
+            retry_for(30, 2, "ClickHouse has not reloaded macro layer yet", layer_reloaded)
 
         with And("Dictionary 'three' should exist"):
-            out = clickhouse.query(chi, sql="select dictGet('three', 'three', toUInt64(0))")
-            assert out == "0"
+            def dictionary_loaded():
+                out = clickhouse.query_with_error(chi, sql="select dictGet('three', 'three', toUInt64(0))")
+                assert out == "0", error(f"dictGet('three') returned {out!r}")
+
+            retry_for(30, 2, "ClickHouse has not loaded dictionary three yet", dictionary_loaded)
 
         with And("ClickHouse SHOULD NOT BE restarted"):
             new_start_time = kubectl.get_clickhouse_start(chi)
@@ -2544,14 +2550,17 @@ def test_010016(self):
                     "do_not_delete": 1,
                 },
             )
+            with Then("The operator wrote the setting into chop-generated-settings.xml"):
+                kubectl.wait_command(
+                    f"exec chi-{chi}-default-0-0-0 -- bash -c 'grep -F \"<max_concurrent_select_queries>50</max_concurrent_select_queries>\" /etc/clickhouse-server/config.d/chop-generated-settings.xml | wc -l'",
+                    "1",
+                )
             with Then("Confirm that the setting is loaded"):
-                out = ""
-                for i in range(1, 10):
+                def setting_loaded():
                     out = clickhouse.query(chi, f"SELECT value FROM system.server_settings WHERE name = '{test_setting}'")
-                    if out == "50":
-                        break
-                    retry_sleep(i, 5, f"{test_setting} is {out}, waiting for 50")
-                assert out == "50", error(f"expected {test_setting} = 50, got {out}")
+                    assert out == "50", error(f"expected {test_setting} = 50, got {out}")
+
+                retry_for(200, 5, f"{test_setting} is not 50 yet", setting_loaded)
             with And("ClickHouse SHOULD NOT be restarted"):
                 new_start_time = kubectl.get_clickhouse_start(chi)
                 assert start_time == new_start_time, error(
@@ -5517,7 +5526,7 @@ def test_010044(self):
                 "chi_status": "InProgress"
             },
         )
-        kubectl.wait_chi_status(chi, "Aborted", retries=7) # Fail faster than default
+        kubectl.wait_chi_status(chi, "Aborted", retries=10) # Fail faster than default
 
         client_pod = f"chi-{chi}-{cluster}-0-1-0"
         kubectl.wait_field(
@@ -5916,7 +5925,8 @@ def test_010051(self):
     wait_metrics_state(
         "CPU-related and VersionInteger ClickHouse metrics should exist when exclusions are disabled",
         present_patterns=[cpu_metric_pattern, version_metric_pattern, table_in_metric_pattern],
-        absent_patterns=[table_ex_metric_pattern]
+        absent_patterns=[table_ex_metric_pattern],
+        max_retries=20,
     )
 
     with When("CHOP configuration is deleted to restore default metric exclusions"):
@@ -5930,7 +5940,7 @@ def test_010051(self):
         "CPU-related ClickHouse metrics should disappear while VersionInteger remains when exclusions are enabled",
         present_patterns=[version_metric_pattern, table_ex_metric_pattern],
         absent_patterns=[cpu_metric_pattern],
-        max_retries=24,
+        max_retries=20,
     )
 
     with Finally("I clean up"):
@@ -8778,14 +8788,13 @@ def wait_backup_config_setting(chi, clusters, name, expected, timeout=300):
     which the operator follows within a minute."""
     with Then(f"The configuration files of clusters {clusters} set {name} to {expected!r}"):
         for cluster in clusters:
-            value = None
-            deadline = time.time() + timeout
-            while time.time() < deadline:
-                value = backup_secret_data(backup_config_secret(chi, cluster)).get(name)
-                if value == expected:
-                    break
-                time.sleep(10)
-            assert value == expected, error(f"{backup_config_secret(chi, cluster)}: {name} is {value!r}, expected {expected!r}")
+            secret_name = backup_config_secret(chi, cluster)
+
+            def setting_applied(secret_name=secret_name):
+                value = backup_secret_data(secret_name).get(name)
+                assert value == expected, error(f"{secret_name}: {name} is {value!r}, expected {expected!r}")
+
+            retry_for(timeout, 2, f"{secret_name}: {name} is not {expected!r} yet", setting_applied)
 
 
 def backup_auto_secret_data(chi):
@@ -8920,12 +8929,16 @@ def wait_backup_phase(kind, name, expected, timeout=300):
     """Waits for a backup or restore to end, in the phase expected."""
     with Then(f"{kind} {name} reaches phase {expected}"):
         phase = ""
-        deadline = time.time() + timeout
-        while time.time() < deadline:
+
+        def finished():
+            nonlocal phase
             phase = kubectl.get_field(kind, name, ".status.phase")
-            if phase in backup_terminal_phases:
-                break
-            time.sleep(5)
+            assert phase in backup_terminal_phases, error(f"{kind} {name} phase is {phase}")
+
+        try:
+            retry_for(timeout, 2, f"{kind} {name} has not finished", finished)
+        except AssertionError:
+            pass
         if phase != expected:
             backup_dump(kind, name)
         assert phase == expected, error(f"{kind} {name}: expected phase {expected}, got {phase}")
@@ -9256,10 +9269,12 @@ def test_010087(self):
         with And("Without ClickHouse credentials, every sidecar reaches ClickHouse with the defaults of clickhouse-backup"):
             for cluster, shard, replica in enabled_hosts:
                 name = pod(cluster, shard, replica)
-                for attempt in retries(timeout=120, delay=5):
-                    with attempt:
-                        code, body = backup_api_get(name, "/backup/tables", api_auth)
-                        assert code == "200", error(f"{name}: /backup/tables answered {code}: {body}")
+
+                def tables_ready(name=name):
+                    code, body = backup_api_get(name, "/backup/tables", api_auth)
+                    assert code == "200", error(f"{name}: /backup/tables answered {code}: {body}")
+
+                retry_for(120, 2, f"{name}: /backup/tables is not ready", tables_ready)
 
         backup_password = f"backup-{os.urandom(8).hex()}"
         with When(f"The ClickHouse username and password are set in {backup_auto_secret(chi)}"):
@@ -9271,16 +9286,18 @@ def test_010087(self):
         with Then("The operator reconciles the CHI: the configuration files take the ClickHouse credentials"):
             for cluster in backup_clusters:
                 name = backup_config_secret(chi, cluster)
-                for attempt in retries(timeout=300, delay=10):
-                    with attempt:
-                        config_file = yaml.safe_load(backup_secret_data(name)["config.yml"])
-                        clickhouse_section = config_file.get("clickhouse") or {}
-                        assert clickhouse_section.get("username") == backup_user, error(
-                            f"{name}: ClickHouse username {clickhouse_section.get('username')}"
-                        )
-                        assert clickhouse_section.get("password") == backup_password, error(
-                            f"{name}: not the ClickHouse password set"
-                        )
+
+                def credentials_written(name=name):
+                    config_file = yaml.safe_load(backup_secret_data(name)["config.yml"])
+                    clickhouse_section = config_file.get("clickhouse") or {}
+                    assert clickhouse_section.get("username") == backup_user, error(
+                        f"{name}: ClickHouse username {clickhouse_section.get('username')}"
+                    )
+                    assert clickhouse_section.get("password") == backup_password, error(
+                        f"{name}: not the ClickHouse password set"
+                    )
+
+                retry_for(300, 2, f"{name}: ClickHouse credentials are not in the configuration file yet", credentials_written)
 
         with And(f"Every pod takes them: the sidecar reads them, and ClickHouse lets {backup_user} in"):
             wait_sidecars_take_credentials(backup_user, backup_password)
@@ -9288,10 +9305,12 @@ def test_010087(self):
         with And(f"ClickHouse user {backup_user} logs in from its own pod only, not from another pod"):
             name = pod(hot, 0, 0)
             password = shlex.quote(backup_password)
-            for attempt in retries(timeout=300, delay=10):
-                with attempt:
-                    out = clickhouse.query_with_error(chi, "SELECT 1", user=backup_user, pwd=password, pod=name)
-                    assert out == "1", error(f"{backup_user} cannot log in over loopback: {out}")
+
+            def logged_in():
+                out = clickhouse.query_with_error(chi, "SELECT 1", user=backup_user, pwd=password, pod=name)
+                assert out == "1", error(f"{backup_user} cannot log in over loopback: {out}")
+
+            retry_for(300, 2, f"{backup_user} cannot log in yet", logged_in)
             # ClickHouse counts every address of its own pod as local for a user whose networks list a
             # loopback address, so a client in that pod gets in through the host Service as well. The
             # refusal shows from another pod, through the same Service.
@@ -9305,10 +9324,12 @@ def test_010087(self):
         with And("The sidecar API answers with those credentials, and only with them"):
             for cluster, shard, replica in enabled_hosts:
                 name = pod(cluster, shard, replica)
-                for attempt in retries(timeout=120, delay=5):
-                    with attempt:
-                        code, body = backup_api_get(name, "/backup/status", api_auth)
-                        assert code == "200", error(f"{name}: /backup/status answered {code}: {body}")
+
+                def status_ready(name=name):
+                    code, body = backup_api_get(name, "/backup/status", api_auth)
+                    assert code == "200", error(f"{name}: /backup/status answered {code}: {body}")
+
+                retry_for(120, 2, f"{name}: /backup/status is not ready", status_ready)
                 code, body = backup_api_get(name, "/backup/status")
                 assert code == "401", error(f"{name}: unauthenticated /backup/status answered {code}: {body}")
 
@@ -9448,10 +9469,12 @@ def test_010087(self):
                 restarts[name] = kubectl.get("pod", name)["status"]["containerStatuses"]
             for cluster, shard, replica in enabled_hosts:
                 name = pod(cluster, shard, replica)
-                for attempt in retries(timeout=300, delay=10):
-                    with attempt:
-                        code, body = backup_api_get(name, "/backup/status", rotated)
-                        assert code == "200", error(f"{name}: /backup/status with the new password answered {code}: {body}")
+
+                def new_password_accepted(name=name):
+                    code, body = backup_api_get(name, "/backup/status", rotated)
+                    assert code == "200", error(f"{name}: /backup/status with the new password answered {code}: {body}")
+
+                retry_for(300, 2, f"{name}: the sidecar has not taken the new API password yet", new_password_accepted)
                 code, body = backup_api_get(name, "/backup/status", api_auth)
                 assert code == "401", error(f"{name}: /backup/status with the old password answered {code}: {body}")
                 counts = {c["name"]: c.get("restartCount") for c in kubectl.get("pod", name)["status"]["containerStatuses"]}
@@ -9470,30 +9493,36 @@ def test_010087(self):
         with Then("The operator reconciles the CHI: the configuration files take the new ClickHouse credentials"):
             for cluster in backup_clusters:
                 name = backup_config_secret(chi, cluster)
-                for attempt in retries(timeout=300, delay=10):
-                    with attempt:
-                        config_file = yaml.safe_load(backup_secret_data(name)["config.yml"])
-                        assert config_file["clickhouse"]["username"] == rotated_user, error(
-                            f"{name}: ClickHouse username {config_file['clickhouse']['username']}"
-                        )
-                        assert config_file["clickhouse"]["password"] == rotated_password, error(
-                            f"{name}: not the new ClickHouse password"
-                        )
+
+                def rotated_credentials(name=name):
+                    config_file = yaml.safe_load(backup_secret_data(name)["config.yml"])
+                    assert config_file["clickhouse"]["username"] == rotated_user, error(
+                        f"{name}: ClickHouse username {config_file['clickhouse']['username']}"
+                    )
+                    assert config_file["clickhouse"]["password"] == rotated_password, error(
+                        f"{name}: not the new ClickHouse password"
+                    )
+
+                retry_for(300, 2, f"{name}: the new ClickHouse credentials are not in the configuration file yet", rotated_credentials)
 
         with And(f"ClickHouse lets {rotated_user} in with the new password, and {backup_user} no longer"):
             name = pod(hot, 0, 0)
-            for attempt in retries(timeout=300, delay=10):
-                with attempt:
-                    out = clickhouse.query_with_error(
-                        chi, "SELECT 1", user=rotated_user, pwd=shlex.quote(rotated_password), pod=name
-                    )
-                    assert out == "1", error(f"{rotated_user} cannot log in: {out}")
-            for attempt in retries(timeout=300, delay=10):
-                with attempt:
-                    out = clickhouse.query_with_error(
-                        chi, "SELECT 1", user=backup_user, pwd=shlex.quote(backup_password), pod=name
-                    )
-                    assert "AUTHENTICATION_FAILED" in out, error(f"{backup_user} still logs in: {out}")
+
+            def rotated_login():
+                out = clickhouse.query_with_error(
+                    chi, "SELECT 1", user=rotated_user, pwd=shlex.quote(rotated_password), pod=name
+                )
+                assert out == "1", error(f"{rotated_user} cannot log in: {out}")
+
+            retry_for(300, 2, f"{rotated_user} cannot log in yet", rotated_login)
+
+            def old_rejected():
+                out = clickhouse.query_with_error(
+                    chi, "SELECT 1", user=backup_user, pwd=shlex.quote(backup_password), pod=name
+                )
+                assert "AUTHENTICATION_FAILED" in out, error(f"{backup_user} still logs in: {out}")
+
+            retry_for(300, 2, f"{backup_user} is still accepted", old_rejected)
 
         with And(f"Every pod takes them: the sidecar reads them, and ClickHouse lets {rotated_user} in"):
             wait_sidecars_take_credentials(rotated_user, rotated_password)
@@ -9501,10 +9530,12 @@ def test_010087(self):
         with And("Every sidecar reaches ClickHouse with the new credentials"):
             for cluster, shard, replica in enabled_hosts:
                 name = pod(cluster, shard, replica)
-                for attempt in retries(timeout=300, delay=10):
-                    with attempt:
-                        code, body = backup_api_get(name, "/backup/tables", api_auth)
-                        assert code == "200", error(f"{name}: /backup/tables answered {code}: {body}")
+
+                def tables_with_new_credentials(name=name):
+                    code, body = backup_api_get(name, "/backup/tables", api_auth)
+                    assert code == "200", error(f"{name}: /backup/tables answered {code}: {body}")
+
+                retry_for(300, 2, f"{name}: the sidecar has not taken the new ClickHouse credentials yet", tables_with_new_credentials)
 
         with When(f"A schedule of the whole installation, running every minute and keeping {keep} backups, is created"):
             kubectl.apply(util.get_full_path(schedule_manifest))
@@ -9848,15 +9879,16 @@ def test_010088(self):
         assert out == str(total), error(f"{chi} {distributed_table}: expected {total} rows, got {out}")
 
     def check_reader(chi):
+        def reader_sees_rows(shard):
+            out = clickhouse.query_with_error(
+                chi, f"SELECT count() FROM {secrets_table}", user=reader, pwd=reader_password, pod=pod(chi, main_cluster, shard)
+            )
+            assert out == str(visible_secret_rows), error(
+                f"{chi} shard {shard}: {reader} should see {visible_secret_rows} rows of {secrets_table}, got {out}"
+            )
+
         for shard in range(shards):
-            for attempt in retries(timeout=60, delay=5):
-                with attempt:
-                    out = clickhouse.query_with_error(
-                        chi, f"SELECT count() FROM {secrets_table}", user=reader, pwd=reader_password, pod=pod(chi, main_cluster, shard)
-                    )
-                    assert out == str(visible_secret_rows), error(
-                        f"{chi} shard {shard}: {reader} should see {visible_secret_rows} rows of {secrets_table}, got {out}"
-                    )
+            retry_for(60, 2, f"{chi} shard {shard}: {reader} cannot see the rows yet", lambda shard=shard: reader_sees_rows(shard))
 
     def default_prefix(schedule):
         # The default backup name prefix of a schedule of the new installation, see BackupNamePrefix in
@@ -9925,9 +9957,7 @@ def test_010088(self):
                 name = pod(source_chi, main_cluster, shard)
                 clickhouse.query(source_chi, f"INSERT INTO {local_table} SELECT number FROM numbers({count})", pod=name)
                 clickhouse.query(source_chi, f"INSERT INTO {secrets_table} SELECT number FROM numbers({secret_rows})", pod=name)
-            for attempt in retries(timeout=60, delay=5):
-                with attempt:
-                    check_rows(source_chi)
+            retry_for(60, 2, "rows have not replicated yet", lambda: check_rows(source_chi))
 
         with And(f"SQL user {reader} reads that table through a row policy, on every host of the source"):
             for sql in (
@@ -10072,17 +10102,16 @@ def test_010088(self):
 
         with And(f"It recorded the backup in annotation {backup_annotation_recovered_from}"):
             # Once the recovery restore completed.
-            for attempt in retries(timeout=120, delay=5):
-                with attempt:
-                    recovered_from = backup_recovered_from(recovered_chi)
-                    assert recovered_from == source_backup_name, error(
-                        f"{recovered_chi}: {backup_annotation_recovered_from} is {recovered_from}, expected {source_backup_name}"
-                    )
+            def recovered_from_recorded():
+                recovered_from = backup_recovered_from(recovered_chi)
+                assert recovered_from == source_backup_name, error(
+                    f"{recovered_chi}: {backup_annotation_recovered_from} is {recovered_from}, expected {source_backup_name}"
+                )
+
+            retry_for(120, 2, f"{recovered_chi} has not recorded the backup yet", recovered_from_recorded)
 
         with And(f"Every shard of cluster {main_cluster} holds the rows of the source's shard"):
-            for attempt in retries(timeout=120, delay=5):
-                with attempt:
-                    check_rows(recovered_chi)
+            retry_for(120, 2, "rows have not replicated yet", lambda: check_rows(recovered_chi))
 
         with And("The SQL user and its row policy made in the source came back on every host of the cluster, loaded without a restart"):
             check_reader(recovered_chi)

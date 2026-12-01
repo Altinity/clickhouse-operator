@@ -96,7 +96,7 @@ def restart_operator(ns=None, timeout=600, shell=None):
     print(f"new operator pod: {new_pod_name} ip: {new_pod_ip}")
 
 
-def require_keeper(keeper_manifest="", keeper_type=settings.keeper_type, force_install=False):
+def require_keeper(keeper_manifest="", keeper_type=settings.keeper_type, force_install=False, backoff=2):
     if force_install or kubectl.get_count("service", name=keeper_type) == 0:
 
         if keeper_type == "zookeeper":
@@ -143,14 +143,14 @@ def require_keeper(keeper_manifest="", keeper_type=settings.keeper_type, force_i
                     pod_name = f"{expected_pod_prefix[keeper_type]}-{pod_num}-0"
                 else:
                     pod_name = f"{expected_pod_prefix[keeper_type]}-{pod_num}"
-                kubectl.wait_object("pod", pod_name, retries=10)
+                kubectl.wait_object("pod", pod_name, retries=10, backoff=backoff)
 
             for pod_num in range(keeper_nodes):
-                kubectl.wait_pod_status(pod_name, "Running")
-                kubectl.wait_container_status(pod_name, "true")
+                kubectl.wait_pod_status(pod_name, "Running", backoff=backoff)
+                kubectl.wait_container_status(pod_name, "true", backoff=backoff)
 
             if keeper_type == "chk":
-                kubectl.wait_chk_status("clickhouse-keeper", 'Completed')
+                kubectl.wait_chk_status("clickhouse-keeper", 'Completed', backoff=backoff)
 
 
 def install_clickhouse_and_keeper(
