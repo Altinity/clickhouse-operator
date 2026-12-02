@@ -163,11 +163,11 @@ echo "security context"
 # user, so runAsNonRoot is only verifiable by the kubelet when runAsUser is set by number.
 expect_contains "pod runs as non-root uid 65534 by default" "runAsUser: 65534"
 expect_contains "pod uses the RuntimeDefault seccomp profile" "type: RuntimeDefault"
-restricted_containers="$(render | grep -c "readOnlyRootFilesystem: true")"
+restricted_containers="$(render | awk '/Deployment-clickhouse-operator.yaml/{f=1} /^---/{f=0} f' | grep -c "allowPrivilegeEscalation: false")"
 if [[ "${restricted_containers}" == "2" ]]; then
     report "both containers get the restricted container defaults" yes
 else
-    report "both containers get the restricted container defaults" no "expected 2 containers with readOnlyRootFilesystem, got ${restricted_containers}"
+    report "both containers get the restricted container defaults" no "expected 2 containers with allowPrivilegeEscalation false, got ${restricted_containers}"
 fi
 # A user with an image that needs another uid drops a single default by nulling it.
 if render --set podSecurityContext.runAsUser=null | awk '/Deployment-clickhouse-operator.yaml/{f=1} /^---/{f=0} f' | grep -qF "runAsUser: 65534"; then
