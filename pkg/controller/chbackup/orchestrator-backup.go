@@ -678,6 +678,11 @@ func writes(command, name string) bool {
 	return ((verb == commandCreate) || (verb == commandUpload)) && isCommandContainsBackupName(command, name)
 }
 
+func isCommandContainsBackupName(command, name string) bool {
+	fields := strings.Fields(command)
+	return (len(fields) > 1) && slices.Contains(fields[1:], name)
+}
+
 func (o *orchestrator) listed(ctx context.Context, host, location, name string) (bool, error) {
 	rows, err := o.list(ctx, host, location)
 	return findBackup(rows, name) != nil, err

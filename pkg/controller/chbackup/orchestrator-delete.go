@@ -75,7 +75,7 @@ func (o *orchestrator) deleteFrom(ctx context.Context, host, name string, delete
 	for _, row := range rows {
 		// Never kill a command of another backup or tool, even one of the same backup name. The delete that follows
 		// is then refused.
-		if !row.running() || !o.sentCommand(host, row) {
+		if !row.running() || !o.isCommandSentFromOrchestrator(host, row) {
 			continue
 		}
 		if err := o.kill(ctx, host, row.Command); err != nil {
@@ -154,9 +154,9 @@ func killCommand(command string) string {
 	return commandKill + ` "` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(command) + `"`
 }
 
-// sentCommand reports whether a row of the sidecar is a command the backup deleted sent: the same command on the same
-// host, started no earlier than the time of ClickHouse read before its insert.
-func (o *orchestrator) sentCommand(host string, row actionRow) bool {
+// isCommandSentFromOrchestrator reports whether a row of the sidecar is a command the orchestrator sent for the backup
+// deleted: the same command on the same host, started no earlier than the time of ClickHouse read before its insert.
+func (o *orchestrator) isCommandSentFromOrchestrator(host string, row actionRow) bool {
 	return slices.ContainsFunc(o.spec.PreviousActions, func(action api.BackupRunAction) bool {
 		if (action.Host != host) || (action.Command != row.Command) {
 			return false
@@ -164,9 +164,4 @@ func (o *orchestrator) sentCommand(host string, row actionRow) bool {
 		timeFrom, err := time.ParseInLocation(clickHouseTimeLayout, action.TimeFrom, time.UTC)
 		return (err == nil) && !row.Start.Before(timeFrom)
 	})
-}
-
-func isCommandContainsBackupName(command, name string) bool {
-	fields := strings.Fields(command)
-	return (len(fields) > 1) && slices.Contains(fields[1:], name)
 }

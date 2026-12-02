@@ -240,12 +240,12 @@ func TestDeletionKillsOnlyTheCommandsItsBackupSent(t *testing.T) {
 		{Step: stepCreate, Host: host, Command: command, TimeFrom: "2026-11-11 00:00:01"},
 	}}}
 	row := actionRow{Command: command, Start: clickHouseTime("2026-11-11 00:00:00"), Status: actionInProgress}
-	require.False(t, o.sentCommand(host, row), "started before the backup inserted its command: another tool's")
+	require.False(t, o.isCommandSentFromOrchestrator(host, row), "started before the backup inserted its command: another tool's")
 	o.spec.PreviousActions[0].TimeFrom = "2026-11-11 00:00:00"
-	require.True(t, o.sentCommand(host, row))
-	require.False(t, o.sentCommand("chi-demo-main-1-0", row), "another host")
+	require.True(t, o.isCommandSentFromOrchestrator(host, row))
+	require.False(t, o.isCommandSentFromOrchestrator("chi-demo-main-1-0", row), "another host")
 	row.Command = "create_remote --rbac --tables=db.* manual"
-	require.False(t, o.sentCommand(host, row), "another command of the same backup name")
+	require.False(t, o.isCommandSentFromOrchestrator(host, row), "another command of the same backup name")
 }
 
 // A host that does not answer is retried for the unreachable timeout of the backup, then what the backup left there is
@@ -415,8 +415,12 @@ func TestDeletedScheduleStartsNoSlotAndWaitsForItsRun(t *testing.T) {
 func TestKillCommandQuotesTheCommand(t *testing.T) {
 	require.Equal(t, `kill "create_remote --rbac b1"`, killCommand("create_remote --rbac b1"))
 	require.Equal(t, `kill "upload --env=X=\"a\\b\" b1"`, killCommand(`upload --env=X="a\b" b1`))
+}
+
+// A command holds a backup name as an argument after its verb, not as the value of a flag.
+func TestIsCommandContainsBackupName(t *testing.T) {
 	require.True(t, isCommandContainsBackupName("create_remote --rbac --diff-from-remote=b0 b1", "b1"))
-	require.False(t, isCommandContainsBackupName("create_remote --rbac --diff-from-remote=b1 b2", "b1"), "a base is no backup of the deletion")
+	require.False(t, isCommandContainsBackupName("create_remote --rbac --diff-from-remote=b1 b2", "b1"), "a base is not the backup the command makes")
 	require.False(t, isCommandContainsBackupName("b1", "b1"))
 }
 
