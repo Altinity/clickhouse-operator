@@ -52,6 +52,13 @@ clickhouse_operator_install_manifest = (
     "../../deploy/operator/clickhouse-operator-install-template.yaml"
 )
 image_pull_policy = os.getenv("IMAGE_PULL_POLICY") if "IMAGE_PULL_POLICY" in os.environ else "Always"
+e2e_coverage = os.getenv("E2E_COVERAGE", "").lower() in ("1", "yes", "true")
+if e2e_coverage:
+    # Instrumented binaries the tests run on the host (FIPS host-run checks) print
+    # "warning: GOCOVERDIR not set" without it, which breaks output parsing. Set it before any
+    # shell is spawned so every child inherits it; tests/e2e/coverage.sh collects this dir too.
+    os.environ.setdefault("GOCOVERDIR", str(pathlib.Path(__file__).resolve().parents[2] / "_coverage_" / "e2e-host"))
+    os.makedirs(os.environ["GOCOVERDIR"], exist_ok=True)
 clickhouse_template = (
     os.getenv("CLICKHOUSE_TEMPLATE")
     if "CLICKHOUSE_TEMPLATE" in os.environ else

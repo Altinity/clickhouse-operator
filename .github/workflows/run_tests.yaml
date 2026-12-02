@@ -35,7 +35,16 @@ jobs:
       # -vet=off is the project convention: plain `go test` fails to build a few packages
       # on pre-existing vet noise unrelated to the tests.
       - name: go test -race
-        run: go test -vet=off -race -count=1 ./pkg/...
+        run: go test -vet=off -race -count=1 -cover -covermode=atomic -coverpkg=./pkg/...,./cmd/... -coverprofile=unit.out ./pkg/... ./cmd/...
+
+      - name: Report unit test coverage
+        uses: coverallsapp/github-action@v2
+        with:
+          fail-on-error: false
+          file: unit.out
+          format: golang
+          parallel: true
+          flag-name: unit
 
   run_tests:
     name: Run Tests
@@ -106,6 +115,11 @@ jobs:
           sudo apt update
           sudo apt install -y conntrack clickhouse-client
 
+      # Needed by tests/e2e/coverage.sh collect (go tool covdata).
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
       # test_010084 render-tests the Helm chart. The runner image happens to preinstall helm,
       # but declaring it keeps the suite from silently skipping that scenario if that changes.
       - uses: azure/setup-helm@v5
@@ -129,8 +143,8 @@ jobs:
           echo "current release=$CHO_RELEASE"
           echo "current go version=$GO_VERSION"
 
-          docker build -f dockerfile/operator/Dockerfile         --build-arg GO_VERSION=${GO_VERSION} --build-arg GIT_SHA=$(git rev-parse --short HEAD) --build-arg GOFIPS140=${GOFIPS140} -t altinity/clickhouse-operator:${CHO_RELEASE} --pull .
-          docker build -f dockerfile/metrics-exporter/Dockerfile --build-arg GO_VERSION=${GO_VERSION} --build-arg GIT_SHA=$(git rev-parse --short HEAD) --build-arg GOFIPS140=${GOFIPS140} -t altinity/metrics-exporter:${CHO_RELEASE}    --pull .
+          docker build -f dockerfile/operator/Dockerfile         --build-arg GO_VERSION=${GO_VERSION} --build-arg GIT_SHA=$(git rev-parse --short HEAD) --build-arg GOFIPS140=${GOFIPS140} --build-arg GO_COVER=yes -t altinity/clickhouse-operator:${CHO_RELEASE} --pull .
+          docker build -f dockerfile/metrics-exporter/Dockerfile --build-arg GO_VERSION=${GO_VERSION} --build-arg GIT_SHA=$(git rev-parse --short HEAD) --build-arg GOFIPS140=${GOFIPS140} --build-arg GO_COVER=yes -t altinity/metrics-exporter:${CHO_RELEASE}    --pull .
 
           docker image save altinity/clickhouse-operator:${CHO_RELEASE} -o operator.tar
           docker image save altinity/metrics-exporter:${CHO_RELEASE}    -o metrics-exporter.tar
@@ -162,6 +176,9 @@ jobs:
         run: |
           bash ./deploy/zookeeper/zookeeper-with-zookeeper-operator/install-zookeeper-operator.sh
 
+      - name: Reset e2e coverage
+        run: ./tests/e2e/coverage.sh reset
+
       - name: Run Tests
         id: run-tests
         continue-on-error: true
@@ -177,6 +194,8 @@ jobs:
 
           sudo ln -snvf ~/venv/qa/bin/tfs /bin/tfs
           export IMAGE_PULL_POLICY="IfNotPresent"
+          # Operator pods run the GO_COVER=yes images and flush Go coverage counters to a node hostPath.
+          export E2E_COVERAGE=yes
           echo "  image pull policy: ${IMAGE_PULL_POLICY}"
           echo
 
@@ -208,6 +227,20 @@ jobs:
           echo "test_result=$test_result" >> $GITHUB_OUTPUT
           exit "$test_result"
 
+      - name: Collect e2e coverage
+        if: always()
+        run: ./tests/e2e/coverage.sh collect _coverage_/e2e
+
+      - name: Report e2e coverage
+        if: always()
+        uses: coverallsapp/github-action@v2
+        with:
+          fail-on-error: false
+          file: _coverage_/e2e/e2e.out
+          format: golang
+          parallel: true
+          flag-name: e2e
+
       - uses: actions/upload-artifact@v7
         with:
           name: testflows-logs
@@ -231,3 +264,16 @@ jobs:
         with:
           script: |
             core.setFailed('Test suite has failures! Check test run status and logs.')
+
+  # Merges the parallel unit + e2e coverage reports into one Coveralls build.
+  coverage:
+    name: Coverage
+    needs: [go_unit_tests, run_tests]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Coveralls finished
+        uses: coverallsapp/github-action@v2
+        with:
+          fail-on-error: false
+          parallel-finished: true
