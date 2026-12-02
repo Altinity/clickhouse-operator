@@ -1,8 +1,16 @@
 name: publish_redhat_bundle
 
 on:
+  # Propose the bundle once the UBI images of a release are pushed and submitted to Red Hat
+  workflow_run:
+    workflows:
+      - release_ubi9
+    types:
+      - completed
+  # Red Hat certifies and publishes the submitted images asynchronously, hours after release_ubi9,
+  # so a daily run proposes the bundles whose images were not yet published at the release time
   schedule:
-    - cron: "17 */6 * * *"
+    - cron: "17 6 * * *"
   workflow_dispatch:
     inputs:
       release_tag:
@@ -21,7 +29,12 @@ concurrency:
 jobs:
   discover:
     name: Find releases needing certification
-    if: ${{ github.event_name == 'workflow_dispatch' || vars.RED_HAT_CERTIFICATION_ENABLED == 'true' }}
+    if: >-
+      ${{
+        github.event_name == 'workflow_dispatch' ||
+        (vars.RED_HAT_CERTIFICATION_ENABLED == 'true' &&
+          (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'))
+      }}
     runs-on: ubuntu-latest
     outputs:
       releases: ${{ steps.releases.outputs.matrix }}
@@ -78,8 +91,6 @@ jobs:
       CERTIFIED_OPERATORS_FORK: ${{ vars.RED_HAT_CERTIFIED_OPERATORS_FORK }}
       OPERATOR_COMPONENT_ID: ${{ secrets.RED_HAT_OPERATOR_CERTIFICATION_COMPONENT_ID }}
       METRICS_COMPONENT_ID: ${{ secrets.RED_HAT_METRICS_CERTIFICATION_COMPONENT_ID }}
-      RED_HAT_PYXIS_API_TOKEN: ${{ secrets.RED_HAT_PYXIS_API_TOKEN }}
-      GH_TOKEN: ${{ secrets.RED_HAT_CERTIFIED_OPERATORS_TOKEN }}
 
     steps:
       - name: Checkout release
@@ -89,6 +100,9 @@ jobs:
 
       - name: Resolve configuration and immutable images
         id: images
+        env:
+          RED_HAT_PYXIS_API_TOKEN: ${{ secrets.RED_HAT_PYXIS_API_TOKEN }}
+          GH_TOKEN: ${{ secrets.RED_HAT_CERTIFIED_OPERATORS_TOKEN }}
         run: |
           set -euo pipefail
           : "${REGISTRY:?Set the RED_HAT_REGISTRY repository variable}"
@@ -138,6 +152,8 @@ jobs:
       - name: Check Red Hat image publication
         if: ${{ steps.images.outputs.available == 'true' }}
         id: publication
+        env:
+          RED_HAT_PYXIS_API_TOKEN: ${{ secrets.RED_HAT_PYXIS_API_TOKEN }}
         run: |
           set -euo pipefail
           ready=true
@@ -171,6 +187,8 @@ jobs:
       - name: Prepare certified-operators change
         if: ${{ steps.publication.outputs.ready == 'true' }}
         id: prepare
+        env:
+          GH_TOKEN: ${{ secrets.RED_HAT_CERTIFIED_OPERATORS_TOKEN }}
         run: |
           set -euo pipefail
           [[ "${CERTIFIED_OPERATORS_FORK}" =~ ^[^/]+/[^/]+$ ]]
@@ -220,6 +238,8 @@ jobs:
       - name: Open certified-operators pull request
         if: ${{ steps.publication.outputs.ready == 'true' && steps.prepare.outputs.exists == 'false' }}
         working-directory: /tmp/certified-operators
+        env:
+          GH_TOKEN: ${{ secrets.RED_HAT_CERTIFIED_OPERATORS_TOKEN }}
         run: |
           set -euo pipefail
           existing=$(gh pr list \
