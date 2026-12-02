@@ -32,8 +32,6 @@ permissions:
   id-token: write
 
 env:
-  GO_TOOLSET_IMAGE: registry.access.redhat.com/ubi9/go-toolset:1.26.5
-  UBI_IMAGE: registry.access.redhat.com/ubi9/ubi:9.8
   OPERATOR_IMAGE_NAME: clickhouse-operator
   METRICS_IMAGE_NAME: metrics-exporter
   IMAGE_RELEASE: "1"
@@ -115,8 +113,7 @@ jobs:
             --file dockerfile/ubi9/operator/Dockerfile \
             --tag "${OPERATOR_IMAGE}" \
             --build-arg "GO_VERSION=${GO_VERSION}" \
-            --build-arg "GO_TOOLSET_IMAGE=${GO_TOOLSET_IMAGE}" \
-            --build-arg "UBI_IMAGE=${UBI_IMAGE}" \
+            --build-arg "GIT_SHA=$(git rev-parse --short HEAD)" \
             --build-arg "VERSION=${VERSION}" \
             --build-arg "RELEASE=${IMAGE_RELEASE}" \
             --build-arg "GOFIPS140=${GOFIPS140}" \
@@ -138,8 +135,7 @@ jobs:
             --file dockerfile/ubi9/metrics-exporter/Dockerfile \
             --tag "${METRICS_IMAGE}" \
             --build-arg "GO_VERSION=${GO_VERSION}" \
-            --build-arg "GO_TOOLSET_IMAGE=${GO_TOOLSET_IMAGE}" \
-            --build-arg "UBI_IMAGE=${UBI_IMAGE}" \
+            --build-arg "GIT_SHA=$(git rev-parse --short HEAD)" \
             --build-arg "VERSION=${VERSION}" \
             --build-arg "RELEASE=${IMAGE_RELEASE}" \
             --build-arg "GOFIPS140=${GOFIPS140}" \

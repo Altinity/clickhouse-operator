@@ -24,8 +24,6 @@ permissions:
 env:
   REGISTRY: localhost
   REGISTRY_NAMESPACE: ubi9-check
-  GO_TOOLSET_IMAGE: registry.access.redhat.com/ubi9/go-toolset:1.26.5
-  UBI_IMAGE: registry.access.redhat.com/ubi9/ubi:9.8
   OPERATOR_IMAGE_NAME: clickhouse-operator
   METRICS_IMAGE_NAME: metrics-exporter
   IMAGE_RELEASE: "1"
@@ -50,9 +48,13 @@ jobs:
             dockerfile/ubi9/operator/Dockerfile
             dockerfile/ubi9/metrics-exporter/Dockerfile
           )
+          # Both images must ship on the same Red Hat base
+          ubi_images=$(grep -h '^ARG UBI_IMAGE=' "${files[@]}" | sort -u)
+          if [[ $(wc -l <<< "${ubi_images}") -ne 1 || "${ubi_images}" != "ARG UBI_IMAGE=registry.access.redhat.com/"* ]]; then
+            echo "UBI Dockerfiles must declare one Red Hat UBI_IMAGE, got: ${ubi_images}" >&2
+            exit 1
+          fi
           for file in "${files[@]}"; do
-            grep -Fxq "ARG GO_TOOLSET_IMAGE=${GO_TOOLSET_IMAGE}" "${file}"
-            grep -Fxq "ARG UBI_IMAGE=${UBI_IMAGE}" "${file}"
             if grep -nE '^FROM .*\b(golang|docker\.io|gcr\.io|quay\.io)/?' "${file}"; then
               echo "Non-Red Hat base image declared in ${file}" >&2
               exit 1
@@ -123,8 +125,7 @@ jobs:
             --file "${DOCKERFILE}" \
             --tag "${IMAGE}" \
             --build-arg "GO_VERSION=${GO_VERSION}" \
-            --build-arg "GO_TOOLSET_IMAGE=${GO_TOOLSET_IMAGE}" \
-            --build-arg "UBI_IMAGE=${UBI_IMAGE}" \
+            --build-arg "GIT_SHA=$(git rev-parse --short HEAD)" \
             --build-arg "VERSION=${VERSION}" \
             --build-arg "RELEASE=${IMAGE_RELEASE}" \
             --build-arg "GOFIPS140=${GOFIPS140}" \
@@ -142,7 +143,7 @@ jobs:
           configured_user=$(docker image inspect "${IMAGE}" --format '{{.Config.User}}')
           base_label=$(docker image inspect "${IMAGE}" --format '{{index .Config.Labels "altinity.image.base"}}')
           test "${configured_user}" = nobody
-          test "${base_label}" = "${UBI_IMAGE}"
+          test "ARG UBI_IMAGE=${base_label}" = "$(grep '^ARG UBI_IMAGE=' dockerfile/ubi9/operator/Dockerfile)"
           actual_version=$(docker run --rm --platform "${PLATFORM}" "${IMAGE}" -version)
           test "${actual_version}" = "${expected_version}"
           docker run --rm --platform "${PLATFORM}" --user 0 --entrypoint /bin/bash "${IMAGE}" -lc \
