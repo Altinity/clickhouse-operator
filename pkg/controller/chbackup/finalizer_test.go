@@ -30,6 +30,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	api "github.com/altinity/clickhouse-operator/pkg/apis/clickhouse.altinity.com/v1"
+	model "github.com/altinity/clickhouse-operator/pkg/model/chbackup"
 )
 
 // The backup hosts of the ready installation of the tests: the first replica of each of its two shards.
@@ -177,15 +178,16 @@ func TestDeletedCompletedBackupKeepsItsRemoteBackup(t *testing.T) {
 	require.Contains(t, kept[0], "keeps the remote backup")
 }
 
-// The deletion of a backup never kills a command of anything else the sidecar runs: the delete of the local copy the
-// sidecar then refuses as busy is left, told in a Warning with how to delete it by hand, and the backup goes.
-func TestDeletedBackupNeverKillsAnUnrelatedCommand(t *testing.T) {
+// The deletion of a backup never kills a command it did not send, even one of the same backup name another tool runs,
+// nor deletes what that command makes: the backup, deleted while it waits for the busy sidecar, sent no command, so it
+// leaves every host alone and goes.
+func TestDeletedBackupNeverKillsAForeignCommandOfTheSameName(t *testing.T) {
 	ch := newFakeClickHouse()
 	ch.any = true
 	withSidecars(t, ch)
-	other := "create_remote --rbac other"
+	foreign := "create_remote --rbac manual"
 	ch.hosts["chi-demo-main-0-0"] = &fakeHost{
-		actions: []actionRow{{Command: other, Start: clickHouseTime("2026-11-11 00:00:00"), Status: actionInProgress}},
+		actions: []actionRow{{Command: foreign, Start: clickHouseTime("2026-11-11 00:00:00"), Status: actionInProgress}},
 		local:   []backupRow{{Name: "manual"}},
 	}
 	chb := newBackupCR("b1")
@@ -193,7 +195,7 @@ func TestDeletedBackupNeverKillsAnUnrelatedCommand(t *testing.T) {
 	c := newClient(t, nil, chb)
 	controller := NewBackupController(c, c, newScheme(t), newFakeCR(readyInstallation(t)))
 	reconcile := func() (ctrl.Result, error) { return controller.Reconcile(context.Background(), request("b1")) }
-	// The backup waits for the sidecar of the first host, busy with the other command
+	// The backup planned its hosts and waits for the sidecar of the first host, busy with the foreign command
 	reconcileUntil(t, reconcile, func() bool {
 		clusters := getBackup(t, c, "b1").Status.Clusters
 		return (len(clusters) == 1) && (clusters[0].Run != nil) && (len(clusters[0].Run.Hosts) == 2)
@@ -201,19 +203,49 @@ func TestDeletedBackupNeverKillsAnUnrelatedCommand(t *testing.T) {
 
 	require.NoError(t, c.Delete(context.Background(), getBackup(t, c, "b1")))
 	reconcileUntil(t, reconcile, func() bool { return gone(t, c, &api.ClickHouseBackup{}, "b1") })
-	require.Empty(t, commandsHolding(ch, "kill"), "the other command is not the backup's")
-	require.Empty(t, commandsHolding(ch, "delete"), "the busy sidecar refuses the delete")
+	require.Empty(t, ch.commands(), "nothing is killed or deleted: the backup sent no command")
 	ch.mu.Lock()
-	require.True(t, ch.hosts["chi-demo-main-0-0"].actions[0].running(), "the other command still runs")
+	require.True(t, ch.hosts["chi-demo-main-0-0"].actions[0].running(), "the foreign command still runs")
+	require.Len(t, ch.hosts["chi-demo-main-0-0"].local, 1, "what it makes stays")
 	ch.mu.Unlock()
-	left := eventMessagesOfType(t, c, reasonDeletionLeftover, core.EventTypeWarning)
-	require.Len(t, left, 1)
-	require.Contains(t, left[0], "chi-demo-main-0-0=manual")
-	require.Contains(t, left[0], "INSERT INTO system.backup_actions(command) VALUES ('delete local manual')")
-	require.Contains(t, left[0], "INSERT INTO system.backup_actions(command) VALUES ('delete remote manual')")
-	hostLeft := eventMessages(t, c, "OrchestratorDeletionLeft")
-	require.Len(t, hostLeft, 1)
-	require.Contains(t, hostLeft[0], "the sidecar runs another command")
+	require.Empty(t, eventMessages(t, c, reasonDeletionCleanup))
+	cleaned := eventMessages(t, c, reasonDeletionCleanedUp)
+	require.Len(t, cleaned, 1)
+	require.Contains(t, cleaned[0], "it sent no command to any sidecar")
+}
+
+// An insert the busy sidecar refused sent nothing: its action stays planned, without a time, and a deletion of the backup
+// leaves the host alone.
+func TestARefusedInsertIsNoSentCommand(t *testing.T) {
+	ch := newFakeClickHouse("h0")
+	ch.hosts["h0"].busy = 1 << 30
+	spec := backupSpec("b1", "h0")
+	spec.Deadline = 50 * time.Millisecond
+	outcome, status, _ := runOf(t, ch, spec, nil)
+	require.True(t, outcome.deadline, outcome.message)
+	require.NotEmpty(t, status.Actions)
+	require.Empty(t, sentActions(status.Actions))
+	chb := newBackupCR("b1")
+	chb.Status.BackupName = "b1"
+	hosts, _ := unfinishedHosts(chb, &api.OperationClusterStatus{Name: "main", Hosts: []string{"h0"}, Run: status})
+	require.Empty(t, hosts)
+}
+
+// A deletion kills a command of the backup's name only when the backup sent it: the same command on the same host, started
+// no earlier than the time read before its insert.
+func TestDeletionKillsOnlyTheCommandsItsBackupSent(t *testing.T) {
+	host := "chi-demo-main-0-0"
+	command := "create_remote --rbac manual"
+	o := &orchestrator{spec: &model.RunSpec{PreviousActions: []api.BackupRunAction{
+		{Step: stepCreate, Host: host, Command: command, TimeFrom: "2026-11-11 00:00:01"},
+	}}}
+	row := actionRow{Command: command, Start: clickHouseTime("2026-11-11 00:00:00"), Status: actionInProgress}
+	require.False(t, o.sentCommand(host, row), "started before the backup inserted its command: another tool's")
+	o.spec.PreviousActions[0].TimeFrom = "2026-11-11 00:00:00"
+	require.True(t, o.sentCommand(host, row))
+	require.False(t, o.sentCommand("chi-demo-main-1-0", row), "another host")
+	row.Command = "create_remote --rbac --tables=db.* manual"
+	require.False(t, o.sentCommand(host, row), "another command of the same backup name")
 }
 
 // A host that does not answer is retried for the unreachable timeout of the backup, then what the backup left there is
@@ -398,6 +430,10 @@ func TestUnfinishedHostsOfARunThatRecordedNoHosts(t *testing.T) {
 		return &api.OperationClusterStatus{Name: "main", Hosts: []string{"h0", "h1"}, Run: run}
 	}
 	op := api.BackupRunOperationBackup
+	unfinishedHosts := func(chb *api.ClickHouseBackup, cluster *api.OperationClusterStatus) []api.BackupRunHost {
+		hosts, _ := unfinishedHosts(chb, cluster)
+		return hosts
+	}
 	require.Empty(t, unfinishedHosts(chb, cluster(&api.BackupRunStatus{Operation: op})), "refused in preflight")
 	require.Empty(t, unfinishedHosts(chb, cluster(&api.BackupRunStatus{Operation: op,
 		Actions: []api.BackupRunAction{{Step: stepCreate, Host: "h0", Command: "create_remote --rbac manual"}}})), "planned, never inserted")
@@ -410,6 +446,39 @@ func TestUnfinishedHostsOfARunThatRecordedNoHosts(t *testing.T) {
 		}})), "a command inserted before the hosts were recorded")
 	require.Equal(t, []api.BackupRunHost{{Host: "h0", Backup: "manual"}, {Host: "h1", Backup: "manual"}},
 		unfinishedHosts(chb, cluster(&api.BackupRunStatus{Operation: op, Mutated: true})), "a command whose record was lost")
+}
+
+// A run that recorded its hosts cleans up only those it sent a command to, and the deletion kills only the commands sent:
+// a host the run waits for, its command only planned while another tool runs one of the same backup name, is left alone.
+func TestUnfinishedHostsAreTheHostsACommandWasSentTo(t *testing.T) {
+	chb := newBackupCR("b1")
+	chb.Status.BackupName = "manual"
+	sent := api.BackupRunAction{Step: stepCreate, Host: "h0", Command: "create_remote --rbac manual", TimeFrom: "2026-11-12 00:00:01"}
+	planned := api.BackupRunAction{Step: stepCreate, Host: "h1", Command: "create_remote --rbac manual"}
+	cluster := &api.OperationClusterStatus{Name: "main", Hosts: []string{"h0", "h1"}, Run: &api.BackupRunStatus{
+		Operation: api.BackupRunOperationBackup,
+		Mutated:   true,
+		Hosts:     []api.BackupRunHost{{Host: "h0", Backup: "manual"}, {Host: "h1", Backup: "manual"}},
+		Actions:   []api.BackupRunAction{sent, planned},
+	}}
+	hosts, actions := unfinishedHosts(chb, cluster)
+	require.Equal(t, []api.BackupRunHost{{Host: "h0", Backup: "manual"}}, hosts)
+	require.Equal(t, []api.BackupRunAction{sent}, actions)
+
+	cluster.Run.Actions = []api.BackupRunAction{planned}
+	hosts, actions = unfinishedHosts(chb, cluster)
+	require.Empty(t, hosts, "only planned: nothing was sent")
+	require.Empty(t, actions)
+
+	cluster.Run = nil
+	chb.Status.PreviousRuns = []api.BackupPreviousRun{{
+		Cluster: "main",
+		Hosts:   []api.BackupRunHost{{Host: "h0", Backup: "manual"}, {Host: "h1", Backup: "manual"}},
+		Actions: []api.BackupRunAction{sent},
+	}}
+	hosts, actions = unfinishedHosts(chb, cluster)
+	require.Equal(t, []api.BackupRunHost{{Host: "h0", Backup: "manual"}}, hosts, "an earlier run, also only where it sent a command")
+	require.Equal(t, []api.BackupRunAction{sent}, actions)
 }
 
 // The announcement that a deletion waits for its runs is made once, and only as it is emitted: a status write that

@@ -97,7 +97,7 @@ func (c *BackupController) finalize(ctx context.Context, chb *api.ClickHouseBack
 		if cluster.Phase == api.OperationPhaseCompleted {
 			continue
 		}
-		hosts := unfinishedHosts(chb, cluster)
+		hosts, sent := unfinishedHosts(chb, cluster)
 		if len(hosts) == 0 {
 			continue
 		}
@@ -106,7 +106,7 @@ func (c *BackupController) finalize(ctx context.Context, chb *api.ClickHouseBack
 		if run == nil {
 			var givenUp string
 			var err error
-			run, givenUp, err = c.startDeletion(ctx, chb, cluster.Name, key, hosts, targets)
+			run, givenUp, err = c.startDeletion(ctx, chb, cluster.Name, key, hosts, sent, targets)
 			switch {
 			case err != nil:
 				return ctrl.Result{}, err
@@ -196,28 +196,45 @@ func hostBackupPairs(hosts []api.BackupRunHost) string {
 	return strings.Join(names, " ")
 }
 
-// unfinishedHosts returns none when the run sent no command: a backup of that name belongs to another backup.
-func unfinishedHosts(chb *api.ClickHouseBackup, cluster *api.OperationClusterStatus) []api.BackupRunHost {
+// unfinishedHosts returns the hosts the runs of a backup sent a command to, and the commands sent. A backup of that
+// name on another host, or on a host a run only planned, belongs to another backup.
+func unfinishedHosts(chb *api.ClickHouseBackup, cluster *api.OperationClusterStatus) ([]api.BackupRunHost, []api.BackupRunAction) {
 	status := cluster.Run
 	if run := runs.get(runKeyOf(chb, api.ClickHouseBackupCRDResourceKind, cluster.Name, api.BackupRunOperationBackup)); run != nil {
 		status = run.snapshot()
 	}
 	var hosts []api.BackupRunHost
-	switch {
-	case status == nil:
-	case len(status.Hosts) > 0:
-		hosts = slices.Clone(status.Hosts)
-	default:
-		hosts = hostsOfInsertedCommands(chb, cluster, status)
+	var sent []api.BackupRunAction
+	if status != nil {
+		sent = sentActions(status.Actions)
+		if len(status.Hosts) > 0 {
+			hosts = hostsSentTo(status.Hosts, sent)
+		} else {
+			hosts = hostsOfInsertedCommands(chb, cluster, status)
+		}
 	}
 	if previous := api.FindPreviousRun(chb.Status.PreviousRuns, cluster.Name); previous != nil {
-		for _, host := range previous.Hosts {
+		previousSent := sentActions(previous.Actions)
+		sent = append(sent, previousSent...)
+		for _, host := range hostsSentTo(previous.Hosts, previousSent) {
 			if !slices.Contains(hosts, host) {
 				hosts = append(hosts, host)
 			}
 		}
 	}
-	return hosts
+	return hosts, sent
+}
+
+// sentActions returns the actions whose commands were inserted: an action recorded without a time was only planned.
+func sentActions(actions []api.BackupRunAction) []api.BackupRunAction {
+	return slices.DeleteFunc(slices.Clone(actions), func(action api.BackupRunAction) bool { return action.TimeFrom == "" })
+}
+
+// hostsSentTo returns the hosts a command was sent to.
+func hostsSentTo(hosts []api.BackupRunHost, sent []api.BackupRunAction) []api.BackupRunHost {
+	return slices.DeleteFunc(slices.Clone(hosts), func(host api.BackupRunHost) bool {
+		return !slices.ContainsFunc(sent, func(action api.BackupRunAction) bool { return action.Host == host.Host })
+	})
 }
 
 // hostsOfInsertedCommands returns every host when a changing command is marked sent but its record is lost.
@@ -251,6 +268,7 @@ func (c *BackupController) startDeletion(
 	cluster string,
 	key runKey,
 	hosts []api.BackupRunHost,
+	sent []api.BackupRunAction,
 	targets *targetResolver,
 ) (*run, string, error) {
 	target, wait, err := targets.forCluster(cluster)
@@ -263,6 +281,7 @@ func (c *BackupController) startDeletion(
 	spec := model.BackupRunSpec(chb, target.topology)
 	spec.Operation = api.BackupRunOperationDelete
 	spec.Deadline = 0
+	spec.PreviousActions = sent
 	status := &api.BackupRunStatus{Operation: api.BackupRunOperationDelete, Hosts: hosts}
 	if deleting(target.chi) {
 		status.Plan = &api.BackupRunPlan{GiveUp: true}

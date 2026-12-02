@@ -376,6 +376,9 @@ func (o *orchestrator) submit(ctx context.Context, step api.BackupRunStep, host,
 		o.update(func(status *api.BackupRunStatus) { status.Mutated = status.Mutated || mutates })
 		pushErr := o.executeCommand(ctx, action)
 		if errors.Is(pushErr, errSidecarBusy) {
+			// The sidecar refused the command: it is planned again, not sent.
+			action.TimeFrom = ""
+			o.record(action)
 			o.log.Info("%s: sidecar busy, queueing %s", host, command)
 			if !o.sleepFor(ctx, busyBackoff(o.poll, tries)) {
 				return nil, ctx.Err()

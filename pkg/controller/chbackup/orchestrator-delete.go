@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	core "k8s.io/api/core/v1"
 
@@ -72,8 +73,9 @@ func (o *orchestrator) deleteFrom(ctx context.Context, host, name string, delete
 		return true, err
 	}
 	for _, row := range rows {
-		// Never kill a command of another backup or tool. The delete that follows is then refused.
-		if !row.running() || !isCommandContainsBackupName(row.Command, name) {
+		// Never kill a command of another backup or tool, even one of the same backup name. The delete that follows
+		// is then refused.
+		if !row.running() || !o.sentCommand(host, row) {
 			continue
 		}
 		if err := o.kill(ctx, host, row.Command); err != nil {
@@ -150,6 +152,18 @@ func (o *orchestrator) kill(ctx context.Context, host, command string) error {
 // The sidecar splits the command like a shell, so the target command is quoted.
 func killCommand(command string) string {
 	return commandKill + ` "` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(command) + `"`
+}
+
+// sentCommand reports whether a row of the sidecar is a command the backup deleted sent: the same command on the same
+// host, started no earlier than the time of ClickHouse read before its insert.
+func (o *orchestrator) sentCommand(host string, row actionRow) bool {
+	return slices.ContainsFunc(o.spec.PreviousActions, func(action api.BackupRunAction) bool {
+		if (action.Host != host) || (action.Command != row.Command) {
+			return false
+		}
+		timeFrom, err := time.ParseInLocation(clickHouseTimeLayout, action.TimeFrom, time.UTC)
+		return (err == nil) && !row.Start.Before(timeFrom)
+	})
 }
 
 func isCommandContainsBackupName(command, name string) bool {

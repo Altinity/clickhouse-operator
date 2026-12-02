@@ -74,7 +74,8 @@ type RunSpec struct {
 	// Without ResumeDownload, a rerun deletes the local copies and downloads again
 	ResumeDownload bool
 
-	// A backup rerun replaces the backups of PreviousActions. A restore rerun resumes their downloads
+	// A backup rerun replaces the backups of PreviousActions. A deletion kills only their commands. A restore rerun
+	// resumes their downloads
 	PreviousActions []api.BackupRunAction
 }
 
