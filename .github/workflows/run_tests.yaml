@@ -3,6 +3,10 @@ on:
   pull_request:
     branches:
       - '*'
+  # master runs feed the Coveralls badge (README), which shows the default branch's coverage.
+  push:
+    branches:
+      - master
   workflow_dispatch:
     inputs:
       test_mode:
