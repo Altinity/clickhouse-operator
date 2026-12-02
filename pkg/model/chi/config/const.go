@@ -15,9 +15,8 @@
 package config
 
 import (
-	"os"
-
 	api "github.com/altinity/clickhouse-operator/pkg/apis/clickhouse.altinity.com/v1"
+	"github.com/altinity/clickhouse-operator/pkg/util"
 )
 
 const (
@@ -87,20 +86,15 @@ const (
 	ClickHouseBackupContainerName = "clickhouse-backup"
 )
 
+// Default images can be overridden through the operator's environment, so that an OLM bundle (Red Hat certified
+// operator) can pin them by digest to the images listed in the CSV relatedImages, as disconnected clusters require
 var (
 	// DefaultClickHouseDockerImage specifies default ClickHouse docker image to be used.
-	DefaultClickHouseDockerImage = imageFromEnv("CLICKHOUSE_OPERATOR_DEFAULT_CLICKHOUSE_IMAGE", "clickhouse/clickhouse-server:latest")
+	DefaultClickHouseDockerImage = util.GetEnvOrDefault("CLICKHOUSE_OPERATOR_DEFAULT_CLICKHOUSE_IMAGE", "clickhouse/clickhouse-server:latest")
 
 	// DefaultUbiDockerImage specifies default UBI image to be used.
-	DefaultUbiDockerImage = imageFromEnv("CLICKHOUSE_OPERATOR_DEFAULT_LOG_IMAGE", "registry.access.redhat.com/ubi8/ubi-minimal:latest")
+	DefaultUbiDockerImage = util.GetEnvOrDefault("CLICKHOUSE_OPERATOR_DEFAULT_LOG_IMAGE", "registry.access.redhat.com/ubi8/ubi-minimal:latest")
 )
-
-func imageFromEnv(name, fallback string) string {
-	if image := os.Getenv(name); image != "" {
-		return image
-	}
-	return fallback
-}
 
 // ClickHouseSidecarContainerNames are the containers the operator runs next to ClickHouse in a pod, none of which is
 // ever ClickHouse: a pod template that names no container ClickHouseContainerName runs ClickHouse in its first other one

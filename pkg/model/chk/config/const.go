@@ -15,9 +15,8 @@
 package config
 
 import (
-	"os"
-
 	api "github.com/altinity/clickhouse-operator/pkg/apis/clickhouse.altinity.com/v1"
+	"github.com/altinity/clickhouse-operator/pkg/util"
 )
 
 const (
@@ -72,15 +71,10 @@ const (
 	KeeperContainerName = "clickhouse-keeper"
 )
 
-// DefaultKeeperDockerImage specifies the default ClickHouse Keeper image.
-var DefaultKeeperDockerImage = imageFromEnv("CLICKHOUSE_OPERATOR_DEFAULT_KEEPER_IMAGE", "clickhouse/clickhouse-keeper:latest")
-
-func imageFromEnv(name, fallback string) string {
-	if image := os.Getenv(name); image != "" {
-		return image
-	}
-	return fallback
-}
+// DefaultKeeperDockerImage specifies the default ClickHouse Keeper image. The operator's environment can override it, so
+// that an OLM bundle (Red Hat certified operator) pins it by digest to an image of the CSV relatedImages, as disconnected
+// clusters require
+var DefaultKeeperDockerImage = util.GetEnvOrDefault("CLICKHOUSE_OPERATOR_DEFAULT_KEEPER_IMAGE", "clickhouse/clickhouse-keeper:latest")
 
 const (
 	configServerId  = "server-id"
