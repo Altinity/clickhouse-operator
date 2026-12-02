@@ -20,6 +20,8 @@ import (
 	"fmt"
 	"time"
 
+	apps "k8s.io/api/apps/v1"
+	core "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -28,6 +30,7 @@ import (
 	"github.com/altinity/clickhouse-operator/pkg/apis/common/types"
 	"github.com/altinity/clickhouse-operator/pkg/apis/swversion"
 	"github.com/altinity/clickhouse-operator/pkg/chop"
+	"github.com/altinity/clickhouse-operator/pkg/controller"
 	"github.com/altinity/clickhouse-operator/pkg/controller/chi/metrics"
 	"github.com/altinity/clickhouse-operator/pkg/controller/common"
 	a "github.com/altinity/clickhouse-operator/pkg/controller/common/announcer"
@@ -49,8 +52,12 @@ func (w *worker) reconcileCR(ctx context.Context, old, new *api.ClickHouseInstal
 
 	common.LogOldAndNew("non-normalized yet (native)", old, new)
 
-	switch {
-	case w.isAfterFinalizerInstalled(old, new):
+	// Capture from the raw informer pair, before buildCR replaces `new` with the normalized CR:
+	// the finalizer transition is only visible here. Installing a finalizer does not bump
+	// metadata.generation, so without this the event that carries an accompanying spec change
+	// looks like a no-op and gets skipped.
+	afterFinalizerInstalled := w.isAfterFinalizerInstalled(old, new)
+	if afterFinalizerInstalled {
 		w.a.M(new).F().Info("isAfterFinalizerInstalled - continue reconcile-1")
 	}
 
@@ -64,15 +71,36 @@ func (w *worker) reconcileCR(ctx context.Context, old, new *api.ClickHouseInstal
 	// Capture before buildCR: normalize/fillStatus overwrites status.chop-ip with
 	// the current operator pod IP, which would hide an IP change.
 	prevCHOpIP := new.Status.GetCHOpIP()
+	// Same class of loss, and total: normalization never carries status.status forward at all, so
+	// a scope resolved after buildCR is always empty. Capture it as a local - writing it back onto
+	// the normalized CR would make a previous pass's Aborted latch at the check below and freeze
+	// the CR permanently.
 
-	new = w.buildCR(ctx, new)
+	raw := new
+	new = w.buildCR(ctx, raw)
+	new, backupSecretChanged := w.prepareBackupSecret(ctx, new, func() *api.ClickHouseInstallation {
+		return w.buildCR(ctx, raw)
+	})
 
 	// If buildCR's normalize already aborted the CR (e.g. FIPS strict rejected
 	// plain-text ZooKeeper), persist the abort and skip reconcile — otherwise
 	// markReconcileStart below would overwrite Status=Aborted with InProgress.
 	// Recovery is via spec edit: informer UpdateFunc re-enqueues on next apply.
 	if new.EnsureStatus().GetStatus() == api.StatusAborted {
-		w.a.M(new).F().Info("Normalize marked CR Aborted — skipping reconcile (recovery via spec edit)")
+		// Errors are prepended and normalization never carries status.status forward, so an Aborted
+		// status here was raised by this pass, with its error first.
+		abortErr := ""
+		if errs := new.EnsureStatus().GetErrors(); len(errs) > 0 {
+			abortErr = errs[0]
+		}
+		// Warning + event, not Info: the only other trace of a normalize abort is status.status,
+		// so without an event `kubectl describe chi` shows nothing at all and a rejected manifest
+		// looks like an operator that simply stopped reconciling.
+		w.a.V(1).
+			WithEvent(new, a.EventActionReconcile, a.EventReasonReconcileFailed).
+			WithAction(new).
+			M(new).F().
+			Warning("Normalize marked CR Aborted — skipping reconcile (recovery via spec edit): %s", abortErr)
 		_ = w.c.updateCRObjectStatus(ctx, new, types.UpdateStatusOptions{
 			CopyStatusOptions: types.CopyStatusOptions{
 				CopyStatusFieldGroup: types.CopyStatusFieldGroup{
@@ -112,39 +140,66 @@ func (w *worker) reconcileCR(ctx context.Context, old, new *api.ClickHouseInstal
 			metrics.CRReconcilesCompleted(ctx, new)
 		}
 		return nil
-	case generationTheSame && !hasUnhealthyHosts && operatorIPTheSame:
-		// Spec unchanged, hosts healthy, operator IP the same — nothing to do.
-		// Do not skip when unhealthy (#1704) or when operator IP changed (need to
-		// refresh clickhouse-operator user networks).
-		w.a.M(new).F().Info("isGenerationTheSame(), all hosts healthy, operator IP the same - nothing to do, exit")
-		metrics.CRReconcilesCompleted(ctx, new)
-		return nil
-	case generationTheSame && !hasUnhealthyHosts && !operatorIPTheSame:
-		w.a.M(new).F().Info("Operator IP changed - continue reconcile to refresh clickhouse-operator user networks")
-	case new.HasReconcileWork():
-		w.a.M(new).F().Info("CR has reconcile work - continue reconcile")
-	case w.isAfterFinalizerInstalled(new.GetAncestorT(), new):
-		w.a.M(new).F().Info("isAfterFinalizerInstalled - continue reconcile-2")
-	case w.crHasHostNeedingStuckRecovery(ctx, new):
-		w.a.M(new).F().Info("CR has a sustained-NotReady host - continue reconcile for stuck-host recovery")
-	case hasUnhealthyHosts:
-		w.a.M(new).F().Warning("Unhealthy hosts detected - continue reconcile for recovery")
-	default:
-		w.a.M(new).F().Info("No reconcile work - abort reconcile")
-		metrics.CRReconcilesCompleted(ctx, new)
-		return nil
 	}
+
+	// The ordering of the remaining checks lives in decideReconcileGate so it can be tested
+	// exhaustively - getting it wrong drops reconciles silently.
+	switch decision := decideReconcileGate(reconcileGateInputs{
+		hasReconcileWork:                new.HasReconcileWork(),
+		afterFinalizerInstalled:         afterFinalizerInstalled,
+		afterFinalizerInstalledAncestor: w.isAfterFinalizerInstalled(new.GetAncestorT(), new),
+		generationTheSame:               generationTheSame,
+		hasUnhealthyHosts:               hasUnhealthyHosts,
+		operatorIPTheSame:               operatorIPTheSame,
+		backupSecretChanged:             backupSecretChanged,
+		hasHostNeedingStuckRecovery:     func() bool { return w.crHasHostNeedingStuckRecovery(ctx, new) },
+		passwordSecretChanged:           passwordSecretReconcile(ctx),
+	}); decision {
+	case gateReconcileWork:
+		w.a.M(new).F().Info("CR has reconcile work - continue reconcile")
+	case gateFinalizerInstalled:
+		w.a.M(new).F().Info("isAfterFinalizerInstalled - continue reconcile-2")
+	case gateOperatorIPChanged:
+		w.a.M(new).F().Info("Operator IP changed - continue reconcile to refresh clickhouse-operator user networks")
+	case gatePasswordSecretChanged:
+		w.a.M(new).F().Info("Referenced password Secret changed - continue reconcile to refresh users configuration")
+	case gateBackupSecretChanged:
+		w.a.M(new).F().Info("Backup Secret created or completed - continue reconcile to give the sidecars its new REST API credentials")
+	case gateStuckHostRecovery:
+		w.a.M(new).F().Info("CR has a sustained-NotReady host - continue reconcile for stuck-host recovery")
+	case gateUnhealthyHosts:
+		w.a.M(new).F().Warning("Unhealthy hosts detected - continue reconcile for recovery")
+	case gateNothingToDo:
+		w.a.M(new).F().Info("No reconcile work - abort reconcile. Decision: %s", decision)
+		metrics.CRReconcilesCompleted(ctx, new)
+		return nil
+	default:
+		// Fail open. An unrecognised decision means the enum grew and this switch was not
+		// updated; reconciling redundantly is recoverable, silently dropping the event is the
+		// exact failure this gate exists to prevent.
+		w.a.M(new).F().Warning("Unhandled reconcile gate decision, continuing reconcile: %s", decision)
+	}
+
+	// Carry the scope resolved from the pre-buildCR status into the walk: past this point the
+	// in-memory status is InProgress and the original is gone.
 
 	w.markReconcileStart(ctx, new)
 	w.prepareMonitoring(new)
 	w.setHostStatusesPreliminary(ctx, new)
 
 	if err := w.reconcile(ctx, new); err != nil {
-		// Something went wrong
-		w.a.WithEvent(new, a.EventActionReconcile, a.EventReasonReconcileFailed).
-			WithError(new).
-			M(new).F().
-			Error("FAILED to reconcile CR %s, err: %v", util.NamespaceNameString(new), err)
+		if errors.Is(err, common.ErrCRUDDeferred) {
+			// A deferral is a postponement, not a failure. The host-level branch already recorded
+			// WHY; this records WHAT the skipped success block left behind, which is otherwise
+			// invisible: the removed hosts keep their StatefulSets, PVCs and ZooKeeper replicas.
+			w.announceCleanupPostponed(new)
+		} else {
+			// Something went wrong
+			w.a.WithEvent(new, a.EventActionReconcile, a.EventReasonReconcileFailed).
+				WithError(new).
+				M(new).F().
+				Error("FAILED to reconcile CR %s, err: %v", util.NamespaceNameString(new), err)
+		}
 		err = common.ErrCRUDAbort
 		w.markReconcileCompletedUnsuccessfully(ctx, new, err)
 		if errors.Is(err, common.ErrCRUDAbort) {
@@ -179,7 +234,8 @@ func (w *worker) reconcileCR(ctx context.Context, old, new *api.ClickHouseInstal
 
 func (w *worker) buildCR(ctx context.Context, _cr *api.ClickHouseInstallation) *api.ClickHouseInstallation {
 	// Resolve all keeper references before normalization — populates ZookeeperConfig.Nodes from KeeperRef
-	if err := w.resolveAllKeeperReferences(ctx, _cr); err != nil {
+	_cr, err := w.resolveAllKeeperReferences(ctx, _cr)
+	if err != nil {
 		w.a.V(1).M(_cr).F().
 			WithEvent(_cr, a.EventActionReconcile, a.EventReasonReconcileFailed).
 			Warning("Failed to resolve keeper references: %v", err)
@@ -194,8 +250,8 @@ func (w *worker) buildCR(ctx context.Context, _cr *api.ClickHouseInstallation) *
 	// a different fingerprint than the one computed later during reconcileHostStatefulSet
 	// (where CurStatefulSet IS available). This hash mismatch can cause unnecessary STS
 	// updates that cascade into STS deletion via the recreate-on-update-failure path.
-	w.fillCurSTS(ctx, cr)
-	w.findMinMaxVersions(ctx, cr)
+	listed := w.fillCurSTS(ctx, cr)
+	w.findMinMaxVersions(ctx, cr, listed)
 	common.LogOldAndNew("norm stage 1:", cr.GetAncestorT(), cr)
 
 	templates := w.buildTemplates(cr)
@@ -209,8 +265,8 @@ func (w *worker) buildCR(ctx context.Context, _cr *api.ClickHouseInstallation) *
 		cr = w.createTemplatedCR(_cr, opts)
 		w.newTask(cr, cr.GetAncestorT())
 		// fillCurSTS again because createTemplatedCR creates new host objects
-		w.fillCurSTS(ctx, cr)
-		w.findMinMaxVersions(ctx, cr)
+		listed = w.fillCurSTS(ctx, cr)
+		w.findMinMaxVersions(ctx, cr, listed)
 		common.LogOldAndNew("norm stage 2:", cr.GetAncestorT(), cr)
 	}
 
@@ -219,7 +275,7 @@ func (w *worker) buildCR(ctx context.Context, _cr *api.ClickHouseInstallation) *
 	actionPlan := api.MakeActionPlan(cr.GetAncestorT(), cr)
 	cr.EnsureRuntime().ActionPlan = actionPlan
 	cr.EnsureStatus().SetActionPlan(actionPlan)
-	w.a.V(1).M(cr).Info(actionPlan.Log("buildCR"))
+	w.a.V(1).M(cr).Info("%s", actionPlan.Log("buildCR"))
 
 	return cr
 }
@@ -242,10 +298,10 @@ func (w *worker) buildTemplates(chi *api.ClickHouseInstallation) (templates []*a
 	return templates
 }
 
-func (w *worker) findMinMaxVersions(ctx context.Context, cr *api.ClickHouseInstallation) {
+func (w *worker) findMinMaxVersions(ctx context.Context, cr *api.ClickHouseInstallation, listed map[string]*apps.StatefulSet) {
 	// Create artifacts
 	cr.WalkHosts(func(host *api.Host) error {
-		w.stsReconciler.PrepareHostStatefulSetWithStatus(ctx, host, host.IsStopped())
+		w.stsReconciler.PrepareHostStatefulSetWithListedStatus(ctx, host, host.IsStopped(), listed)
 		version := w.getHostSoftwareVersion(ctx, host)
 		host.Runtime.Version = version
 		return nil
@@ -253,11 +309,25 @@ func (w *worker) findMinMaxVersions(ctx context.Context, cr *api.ClickHouseInsta
 	cr.FindMinMaxVersions()
 }
 
-func (w *worker) fillCurSTS(ctx context.Context, cr *api.ClickHouseInstallation) {
+// fillCurSTS reads the CR's StatefulSets with one live List and returns them by name. A host the
+// List misses (e.g. its StatefulSet lost its labels), or every host if the List fails, is read by name.
+func (w *worker) fillCurSTS(ctx context.Context, cr *api.ClickHouseInstallation) map[string]*apps.StatefulSet {
+	listed := map[string]*apps.StatefulSet{}
+	opts := controller.NewListOptions(getLabeler(cr).Selector(interfaces.SelectorCRScope))
+	if list, err := w.c.kube.STS().List(ctx, cr.GetNamespace(), opts); err == nil {
+		for i := range list {
+			listed[list[i].Name] = &list[i]
+		}
+	}
 	cr.WalkHosts(func(host *api.Host) error {
-		host.Runtime.CurStatefulSet, _ = w.c.kube.STS().Get(ctx, host)
+		if sts, found := listed[w.c.namer.Name(interfaces.NameStatefulSet, host)]; found {
+			host.Runtime.CurStatefulSet = sts
+		} else {
+			host.Runtime.CurStatefulSet, _ = w.c.kube.STS().Get(ctx, host)
+		}
 		return nil
 	})
+	return listed
 }
 
 func (w *worker) logSWVersion(ctx context.Context, cr *api.ClickHouseInstallation) {
@@ -288,12 +358,33 @@ func (w *worker) reconcile(ctx context.Context, cr *api.ClickHouseInstallation) 
 		w.a.V(1).M(cr).Info("Unable to use full fan-out mode. Counters: %s. CR: %s", counters, util.NamespaceNameString(cr))
 	}
 
-	return cr.WalkTillError(
+	// A deferral must not cost the CR its final phase. WalkTillError stops before fCRFinal on ANY
+	// error, and reconcileCRAuxObjectsFinal owns the final common-ConfigMap write,
+	// includeAllHostsIntoCluster and restartNewlyAddedHosts - the last of which is the recovery for
+	// a newly added host that boots before its remote_servers has synced and so cannot create its
+	// Distributed tables. Letting a deferred host suppress it turns that self-healing scale-up into
+	// a permanently broken replica. Hard errors still stop the walk; a deferral is carried past it
+	// and surfaced once the pass has finished its cleanup.
+	var deferred error
+	err := cr.WalkTillError(
 		ctx,
 		w.reconcileCRAuxObjectsPreliminary,
-		w.reconcileCluster,
-		w.reconcileCRAuxObjectsFinal,
+		func(ctx context.Context, cluster *api.Cluster) error {
+			e := w.reconcileCluster(ctx, cluster)
+			if errors.Is(e, common.ErrCRUDDeferred) {
+				deferred = e
+				return nil
+			}
+			return e
+		},
+		func(ctx context.Context, cr *api.ClickHouseInstallation) error {
+			return w.reconcileCRAuxObjectsFinal(ctx, cr, deferred != nil)
+		},
 	)
+	if err != nil {
+		return err
+	}
+	return deferred
 }
 
 // reconcileCRAuxObjectsPreliminary reconciles CR preliminary in order to ensure that ConfigMaps are in place
@@ -313,16 +404,26 @@ func (w *worker) reconcileCRAuxObjectsPreliminary(ctx context.Context, cr *api.C
 	}
 	cr.GetRuntime().UnlockCommonConfig()
 
-	// CR users ConfigMap - common for all hosts
+	// CR users ConfigMap - common for all hosts.
+	// The managed users Secret is regenerated here when hotReload is on. A failed
+	// render returns before either object is written, so the last valid users
+	// configuration stays mounted.
 	if err := w.reconcileConfigMapCommonUsers(ctx, cr); err != nil {
 		w.a.F().Error("failed to reconcile config map users. err: %v", err)
+		return err
 	}
 
 	return w.reconcileCRAuxObjectsPreliminaryDomain(ctx, cr)
 }
 
 func (w *worker) reconcileCRAuxObjectsPreliminaryDomain(ctx context.Context, cr *api.ClickHouseInstallation) error {
-	return nil
+	w.warnUnpublishedBackupAPI(cr)
+	if err := w.reconcileBackupSecret(ctx, cr); err != nil {
+		return err
+	}
+	w.warnIncompleteBackupCredentials(ctx, cr)
+	// The configuration files take the credentials of the backup Secret
+	return w.reconcileBackupConfigSecrets(ctx, cr)
 }
 
 // reconcileCRServicePreliminary runs first stage of CR reconcile process
@@ -360,8 +461,19 @@ func (w *worker) reconcileCRServiceFinal(ctx context.Context, cr api.ICustomReso
 	return nil
 }
 
+// finalRemoteServersOptions picks the remote_servers render for the CR-final phase: unfiltered
+// normally, and the preliminary phase's exclusions when the pass deferred. Extracted so the
+// polarity is reachable from a test - inverting it silently advertises an unreachable host to
+// every pod, which is exactly the failure the exclusions exist to prevent.
+func finalRemoteServersOptions(deferred bool, filtered *config.FilesGeneratorOptions) []*config.FilesGeneratorOptions {
+	if deferred {
+		return []*config.FilesGeneratorOptions{filtered}
+	}
+	return nil
+}
+
 // reconcileCRAuxObjectsFinal reconciles CR global objects
-func (w *worker) reconcileCRAuxObjectsFinal(ctx context.Context, cr *api.ClickHouseInstallation) (err error) {
+func (w *worker) reconcileCRAuxObjectsFinal(ctx context.Context, cr *api.ClickHouseInstallation, deferred bool) (err error) {
 	if util.IsContextDone(ctx) {
 		log.V(1).Info("Reconcile is aborted. CR aux final: %s ", cr.GetName())
 		return nil
@@ -370,13 +482,33 @@ func (w *worker) reconcileCRAuxObjectsFinal(ctx context.Context, cr *api.ClickHo
 	w.a.V(2).M(cr).S().P()
 	defer w.a.V(2).M(cr).E().P()
 
-	// CR ConfigMaps with update
+	// Normally the final phase renders remote_servers with no exclusions - that is where a
+	// newly-added host is finally advertised, once its StatefulSet exists.
+	//
+	// A DEFERRED pass has not earned that. At least one host did not complete, and the
+	// shard-safety deferral returns before ReconcileStatefulSet, so the host may have no
+	// StatefulSet at all. remote_servers lives in the single common ConfigMap mounted by every
+	// pod, so advertising it would hand every EXISTING pod a cluster definition pointing at an
+	// unreachable member - see getRemoteServersGeneratorOptions. Keep the preliminary phase's
+	// exclusions; the include-all render happens on the next pass that completes.
 	cr.GetRuntime().LockCommonConfig()
-	err = w.reconcileConfigMapCommon(ctx, cr)
+	err = w.reconcileConfigMapCommon(ctx, cr, finalRemoteServersOptions(deferred, w.options())...)
 	cr.GetRuntime().UnlockCommonConfig()
 
 	w.includeAllHostsIntoCluster(ctx, cr)
 	w.restartNewlyAddedHosts(ctx, cr)
+
+	// Host rollout has finished, so a Secret that hotReload no longer uses can
+	// be removed once the new Pods have dropped the projected volume. The
+	// preliminary pass keeps it while the previous Pods still mount it.
+	if !cr.GetRuntime().GetAttributes().GetHotReloadUsers() {
+		if delErr := w.deleteObsoleteHotReloadUsersSecret(ctx, cr); delErr != nil {
+			w.a.F().Error("failed to delete obsolete hot-reload users Secret. err: %v", delErr)
+			if err == nil {
+				err = delErr
+			}
+		}
+	}
 	return err
 }
 
@@ -525,6 +657,13 @@ func (w *worker) reconcileConfigMapCommon(
 // reconcileConfigMapCommonUsers reconciles all CHI's users ConfigMap
 // ConfigMap common for all users resources in CHI
 func (w *worker) reconcileConfigMapCommonUsers(ctx context.Context, cr api.ICustomResource) error {
+	if chi, ok := cr.(*api.ClickHouseInstallation); ok {
+		// Render failure returns here and leaves the previous Secret and ConfigMap in place.
+		if err := w.reconcileHotReloadUsersSecret(ctx, chi); err != nil {
+			return err
+		}
+	}
+
 	// ConfigMap common for all users resources in CHI
 	configMapUsers := w.task.Creator().CreateConfigMap(interfaces.ConfigMapCommonUsers)
 	err := w.reconcileConfigMap(ctx, cr, configMapUsers)
@@ -668,8 +807,39 @@ func hostRequiresStatefulSetRollout(host *api.Host) bool {
 		if !apiequality.Semantic.DeepEqual(curContainers[i].Env, desiredContainers[i].Env) {
 			return true
 		}
+		// A software restart brings the SAME pod back without a newly added volume, while the
+		// config already refers to it, so ClickHouse may fail to start.
+		if !sameVolumeMounts(curContainers[i].VolumeMounts, desiredContainers[i].VolumeMounts) {
+			return true
+		}
 	}
 	return false
+}
+
+// sameVolumeMounts compares mounts as a set of the fields we set, so apiserver defaults
+// and ordering do not count as a change.
+func sameVolumeMounts(cur, desired []core.VolumeMount) bool {
+	type key struct {
+		name, path, subPath string
+		readOnly            bool
+	}
+	keys := func(mounts []core.VolumeMount) map[key]struct{} {
+		set := make(map[key]struct{}, len(mounts))
+		for _, m := range mounts {
+			set[key{m.Name, m.MountPath, m.SubPath, m.ReadOnly}] = struct{}{}
+		}
+		return set
+	}
+	curSet, desiredSet := keys(cur), keys(desired)
+	if len(curSet) != len(desiredSet) {
+		return false
+	}
+	for k := range desiredSet {
+		if _, ok := curSet[k]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func (w *worker) hostForceRestart(ctx context.Context, host *api.Host, opts *statefulset.ReconcileOptions) error {
@@ -820,7 +990,7 @@ func (w *worker) reconcileCluster(ctx context.Context, cluster *api.Cluster) err
 	if err := w.reconcileClusterPodDisruptionBudget(ctx, cluster); err != nil {
 		return err
 	}
-	if err := w.reconcileClusterZookeeperRootPath(cluster); err != nil {
+	if err := w.reconcileClusterZookeeperRootPath(ctx, cluster); err != nil {
 		return err
 	}
 
@@ -1006,6 +1176,21 @@ func (w *worker) reconcileShardService(ctx context.Context, shard api.IShard) er
 	return err
 }
 
+// shouldRestoreHostToServiceOnDeferral reports whether a host whose reconcile ended in a deferral
+// must still be put back into the Services it was drained from. Extracted so the decision is
+// reachable from a test - the surrounding reconcileHost needs a live cluster.
+//
+// Only a host that already reached ObjectStatusCreated qualifies. A still-Requested host has never
+// carried a schema, and re-admitting one is the hazard the deferral exists to prevent; an existing
+// replica, by contrast, was serving before this pass and loses its ready mark to
+// reconcileHostPrepare, so leaving it out is a regression rather than a safeguard.
+func shouldRestoreHostToServiceOnDeferral(host *api.Host, err error) bool {
+	if !errors.Is(err, common.ErrCRUDDeferred) {
+		return false
+	}
+	return !host.GetReconcileAttributes().GetStatus().Is(types.ObjectStatusRequested)
+}
+
 // reconcileHost reconciles specified ClickHouse host
 func (w *worker) reconcileHost(ctx context.Context, host *api.Host) error {
 	if util.IsContextDone(ctx) {
@@ -1035,6 +1220,18 @@ func (w *worker) reconcileHost(ctx context.Context, host *api.Host) error {
 		return err
 	}
 	if err := w.reconcileHostMain(ctx, host); err != nil {
+		// reconcileHostPrepare drained this host, and includeHost is the only writer of the ready
+		// mark that the CR-, cluster- and shard-scope Services select on. Returning straight out of
+		// a DEFERRED failure therefore leaves an already-serving replica outside every Service for
+		// as long as the underlying object stays un-creatable, with the pod still reading Ready to
+		// kubectl - persistent Kubernetes state no later pass can undo, because the only writer
+		// sits past this return.
+		//
+		// A host that never reached ObjectStatusCreated stays out on purpose: re-admitting a
+		// replica that has no schema is the hazard this whole path exists to prevent.
+		if shouldRestoreHostToServiceOnDeferral(host, err) {
+			_ = w.reconcileHostIncludeIntoAllActivities(ctx, host)
+		}
 		return err
 	}
 	// Host is now added and functional
@@ -1118,6 +1315,13 @@ func (w *worker) reconcileHostMain(ctx context.Context, host *api.Host) error {
 	err := w.reconcileHostPVCs(ctx, host)
 	onDataLoss := host.GetCluster().GetReconcile().StatefulSet.Recreate.OnDataLoss
 	switch {
+	case storage.ErrIsVolumeAdded(err):
+		// A volume was ADDED to a host that already has data - the PVC is missing because it never
+		// existed here, not because anything was lost. The StatefulSet still has to be re-created to
+		// pick up the new mount, but forcing a ZK replica drop and a full DDL replay would be
+		// destructive busywork, and it is what dragged this path into the 45-79 minute retry loop.
+		// onDataLoss deliberately does NOT gate this: there is no data loss to abort on.
+		stsReconcileOpts, migrateTableOpts = w.hostPVCsDataVolumeAddedDetectedOptions(host)
 	case storage.ErrIsDataLoss(err):
 		if onDataLoss == api.OnStatefulSetRecreateOnDataLossActionAbort {
 			w.a.V(1).M(host).F().Warning("Data loss detected for host: %s. Aborting reconcile as configured (onDataLoss: abort)", host.GetName())
@@ -1164,14 +1368,30 @@ func (w *worker) reconcileHostMain(ctx context.Context, host *api.Host) error {
 
 	// Finalize main reconcile with domain activities
 	if err := w.reconcileHostMainDomain(ctx, host, migrateTableOpts); err != nil {
-		w.a.V(1).
+		// Count and surface only what actually propagates. The tolerated errors below fall
+		// through to HostReconcilesCompleted, so counting them here would break the
+		// started - completed ~= errors relation the ConfigMap and StatefulSet branches
+		// establish. WithError puts the cause on .status.errors, which is the only place an
+		// operator can see WHY a host was deferred - the event alone does not carry it.
+		propagates := errors.Is(err, common.ErrCRUDAbort) || errors.Is(err, common.ErrCRUDDeferred)
+		l := w.a.V(1)
+		if propagates {
+			metrics.HostReconcilesErrors(ctx, host.GetCR())
+			l = l.WithError(host.GetCR())
+		}
+		l.
 			M(host).F().
 			Warning("Reconcile Host Main - unable to reconcile domain reconcile. Host: %s Err: %v", host.GetName(), err)
 		// Propagate abort signals (e.g. runtime FIPS image-policy violation) so
 		// reconcile() routes them through markReconcileCompletedUnsuccessfully,
 		// which persists StatusAborted via updateCRObjectStatus. Other errors
 		// stay logged but non-fatal — preserves pre-existing tolerance.
-		if errors.Is(err, common.ErrCRUDAbort) {
+		//
+		// Deferred propagates too, and must: a failed table migration returns it, and swallowing it
+		// here would put the host back into remote_servers with a Completed CHI - the original bug.
+		// Unlike Abort it does not unwind the shard walk; runConcurrently carries on with the
+		// siblings and surfaces the deferral once the pass is done.
+		if errors.Is(err, common.ErrCRUDAbort) || errors.Is(err, common.ErrCRUDDeferred) {
 			return err
 		}
 	}
@@ -1233,6 +1453,9 @@ func (w *worker) reconcileHostTables(ctx context.Context, host *api.Host, opts *
 			return err
 		}
 		version = v
+		// A new host whose image tag carries no version gets MinVersion from findMinMaxVersions.
+		// The schemer is built from host.Runtime.Version, so hand it the version the host just reported.
+		host.Runtime.Version = v
 		w.a.V(1).
 			M(host).F().
 			Info("Check host for ClickHouse availability. Host: %s ClickHouse version available: %s", host.GetName(), version)

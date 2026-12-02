@@ -121,12 +121,12 @@ spec:
         valueFrom:
           secretKeyRef:
             name: clickhouse_secret
-            key: pwduser2          
+            key: pwduser2
       user3/password_double_sha1_hex:
         valueFrom:
           secretKeyRef:
             name: clickhouse_secret
-            key: pwduser3                
+            key: pwduser3
 ```
 
 The following example refers to the secret:
@@ -144,7 +144,19 @@ stringData:
 
 ```
 
-**DEPRECATED**: Since version 0.23.x the syntax to read passwords and password hashes from a secret using special 'k8s\_secret\_' and 'k8s\_secret\_env\_' prefixes is deprecated:
+**REMOVED in 0.27.4**: the syntax that read passwords and password hashes from a secret using the
+special 'k8s\_secret\_' and 'k8s\_secret\_env\_' prefixes has been removed. It accepted a
+`namespace/secret/key` value and resolved the secret with the operator's own ServiceAccount, so a
+ClickHouseInstallation could read a secret out of **any** namespace.
+
+A ClickHouseInstallation that still uses these prefixes is **rejected**: reconcile aborts with
+reason `RemovedSecretRefSyntax` and the offending field is dropped. The CHI is not reconciled until
+the manifest is migrated - this is deliberate, since silently ignoring the field would leave the
+account with the operator's default password.
+
+Migrate to `valueFrom`/`secretKeyRef`, which resolves only within the CHI's own namespace:
+
+BEFORE - removed, no longer accepted:
 
 ```yaml
 spec:
@@ -152,17 +164,62 @@ spec:
     users:
       user1/k8s_secret_password: clickhouse-secret/pwduser1
       user2/k8s_secret_password_sha256_hex: clickhouse-secret/pwduser2
-      user3/k8s_secret_password_double_sha1_hex: clickhouse-secret/pwduser3
 ```
+
+AFTER:
 
 ```yaml
 spec:
   configuration:
     users:
-      user1/k8s_secret_env_password: clickhouse-secret/pwduser1
-      user2/k8s_secret_env_password_sha256_hex: clickhouse-secret/pwduser2
-      user3/k8s_secret_env_password_double_sha1_hex: clickhouse-secret/pwduser3
+      user1/password:
+        valueFrom:
+          secretKeyRef:
+            name: clickhouse-secret
+            key: pwduser1
+      user2/password_sha256_hex:
+        valueFrom:
+          secretKeyRef:
+            name: clickhouse-secret
+            key: pwduser2
 ```
+
+### Rotating user passwords without Pod restarts
+
+By default, `valueFrom.secretKeyRef` passes the password through a container environment variable (`from_env` in the generated XML).
+Environment variables are not updated when a Kubernetes Secret changes, so the Pod must be recreated to apply a new password.
+
+To rotate passwords without restarting ClickHouse, set `hotReload: true`:
+
+```yaml
+spec:
+  configuration:
+    users:
+      user1/password:
+        valueFrom:
+          secretKeyRef:
+            name: clickhouse-secret
+            key: pwduser1
+          hotReload: true
+```
+
+The referenced Secret must be in the same namespace as the `ClickHouseInstallation`. Its key contains the password value, not an XML document.
+
+`hotReload` is supported for `password`, `password_sha256_hex`, and `password_double_sha1_hex` only. The operator applies its normal password processing rules; precomputed SHA-256 and double SHA-1 hashes must contain 64 and 40 hexadecimal characters, respectively.
+
+The operator stores the generated user configuration in a CHI-owned Kubernetes Secret and projects it into ClickHouse's `users.d`directory alongside the regular users ConfigMap.
+Changes to a referenced source Secret trigger reconciliation and update the generated Secret only when its contents change.
+ClickHouse then reloads the updated configuration without restarting the Pod.
+
+If the referenced Secret or key is missing, empty, or invalid, reconciliation fails and the last valid generated Secret remains unchanged.
+
+**Limitations:**
+
+- Enabling hot reload for the first time requires a one-time Pod rollout to mount the generated Secret.
+- Automatic change detection applies only to Secret references declared directly in the CHI. References inherited from a `ClickHouseInstallationTemplate` require manual CHI reconciliation.
+- Disabling hot reload removes the generated Secret after Pods no longer reference it.
+
+The generated Secret contains sensitive authentication configuration and should be protected with appropriate Kubernetes access controls.
 
 ### Securing the 'default' user
 
@@ -366,7 +423,7 @@ spec:
 
 ```
 
-Certificate files can also be stored in secrets: 
+Certificate files can also be stored in secrets:
 
 ```yaml
 apiVersion: v1
