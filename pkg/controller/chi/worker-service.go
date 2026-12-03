@@ -28,12 +28,15 @@ import (
 	"github.com/altinity/clickhouse-operator/pkg/util"
 )
 
-// errServiceTypeChanged marks an update that is not even attempted: Kubernetes rejects a change of
-// Service type in place, so the object has to be replaced.
-var errServiceTypeChanged = errors.New("service type changed")
+// Service type changes and ClusterIP <-> headless transitions cannot be updated in place.
+// Only these changes (or a missing Service) justify deletion and recreation.
+var (
+	errServiceTypeChanged     = errors.New("service type changed")
+	errServiceHeadlessChanged = errors.New("service headless mode changed")
+)
 
 func shouldRecreateService(err error) bool {
-	return apiErrors.IsNotFound(err) || errors.Is(err, errServiceTypeChanged) || apiErrors.IsInvalid(err)
+	return apiErrors.IsNotFound(err) || errors.Is(err, errServiceTypeChanged) || errors.Is(err, errServiceHeadlessChanged)
 }
 
 // reconcileService reconciles core.Service
@@ -103,11 +106,16 @@ func (w *worker) updateService(
 	prevService *core.Service,
 ) error {
 	if curService.Spec.Type != targetService.Spec.Type {
-		// Sentinel, not a bare string: reconcileService must tell this apart from a transient
-		// update failure, because only an update that can not be made in place is resolved by
-		// deleting and recreating.
+		// A Service type change must be handled by deleting and recreating it.
 		return fmt.Errorf("%w: '%s'=>'%s'",
 			errServiceTypeChanged, curService.Spec.Type, targetService.Spec.Type)
+	}
+	// ClusterIP is immutable: switching between a headless Service ("None") and a
+	// normal Service (an assigned IP) needs recreation. An empty desired ClusterIP
+	// for an existing normal Service is not a transition: it means reuse its IP.
+	if (curService.Spec.ClusterIP == core.ClusterIPNone) != (targetService.Spec.ClusterIP == core.ClusterIPNone) {
+		return fmt.Errorf("%w: ClusterIP '%s'=>'%s'",
+			errServiceHeadlessChanged, curService.Spec.ClusterIP, targetService.Spec.ClusterIP)
 	}
 
 	// Updating a Service is a complicated business
