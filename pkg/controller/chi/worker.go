@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	core "k8s.io/api/core/v1"
@@ -67,6 +68,9 @@ type worker struct {
 	// reloadability remembers, per host, which server settings ClickHouse applies
 	// without a restart. A reconcile replaces it. The restart policy is not cached.
 	reloadability *reconcileReloadability
+
+	// Set by host goroutines when a required restart is deferred for startup.
+	startupRestartDeferred atomic.Bool
 
 	start time.Time
 }

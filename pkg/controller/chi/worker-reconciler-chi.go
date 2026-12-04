@@ -187,6 +187,7 @@ func (w *worker) reconcileCR(ctx context.Context, old, new *api.ClickHouseInstal
 	w.prepareMonitoring(new)
 	w.setHostStatusesPreliminary(ctx, new)
 
+	w.startupRestartDeferred.Store(false)
 	if err := w.reconcile(ctx, new); err != nil {
 		if errors.Is(err, common.ErrCRUDDeferred) {
 			// A deferral is a postponement, not a failure. The host-level branch already recorded
@@ -202,6 +203,9 @@ func (w *worker) reconcileCR(ctx context.Context, old, new *api.ClickHouseInstal
 		}
 		err = common.ErrCRUDAbort
 		w.markReconcileCompletedUnsuccessfully(ctx, new, err)
+		if w.startupRestartDeferred.Load() && !util.IsContextDone(ctx) {
+			w.scheduleStartupRestartRetry(raw)
+		}
 		if errors.Is(err, common.ErrCRUDAbort) {
 			metrics.CRReconcilesAborted(ctx, new)
 		}
@@ -722,7 +726,9 @@ func (w *worker) reconcileHostStatefulSet(ctx context.Context, host *api.Host, o
 			w.a.V(1).M(host).F().Info("Pod template changed - skipping software restart; StatefulSet rollout will restart the pod. Host: %s", host.GetName())
 		} else {
 			w.a.V(1).M(host).F().Info("Reconcile host STS force restart: %s", host.GetName())
-			_ = w.hostForceRestart(ctx, host, opts)
+			if err := w.hostForceRestart(ctx, host, opts); err != nil {
+				return err
+			}
 			// hostForceRestart's fallback path (hostScaleDown) overwrites DesiredStatefulSet
 			// with a shutdown spec via PrepareHostStatefulSetWithStatus(host, true). If we
 			// don't reset it back to the normal desired spec, the main ReconcileStatefulSet
@@ -842,7 +848,25 @@ func sameVolumeMounts(cur, desired []core.VolumeMount) bool {
 	return true
 }
 
+// deferForceRestartWhileStarting is checked before shutdown and again before
+// scale-down, since a new container may have started in the meantime.
+func (w *worker) deferForceRestartWhileStarting(ctx context.Context, host *api.Host) error {
+	if host.IsStopped() {
+		return nil
+	}
+	pod, err := w.c.kube.Pod().Get(ctx, host)
+	if !shouldDeferForceRestart(pod, err) {
+		return nil
+	}
+	w.startupRestartDeferred.Store(true)
+	w.a.V(1).M(host).F().Warning("Deferring force restart: ClickHouse is starting or pod startup state is unknown. Host: %s", host.GetName())
+	return common.ErrCRUDDeferred
+}
+
 func (w *worker) hostForceRestart(ctx context.Context, host *api.Host, opts *statefulset.ReconcileOptions) error {
+	if err := w.deferForceRestartWhileStarting(ctx, host); err != nil {
+		return err
+	}
 	w.a.V(1).M(host).F().Info("Reconcile host. Force restart: %s", host.GetName())
 
 	// A sustained-NotReady pod won't be healed by an in-place software restart: the
@@ -853,6 +877,9 @@ func (w *worker) hostForceRestart(ctx context.Context, host *api.Host, opts *sta
 		w.isPodSustainedNotReady(ctx, host, chop.Config().CompletedOnPodNotReadyThreshold())
 
 	if host.IsStopped() || stuckNotReady || (w.hostSoftwareRestart(ctx, host) != nil) {
+		if err := w.deferForceRestartWhileStarting(ctx, host); err != nil {
+			return err
+		}
 		_ = w.hostScaleDown(ctx, host, opts)
 	}
 
