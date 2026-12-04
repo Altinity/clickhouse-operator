@@ -60,3 +60,5 @@ AGENTS.md
 skills-lock.json
 
 /.cr-release-packages
+# Local go coverage reports (dev/run_coverage_report.sh, tests/e2e/coverage.sh)
+_coverage_
