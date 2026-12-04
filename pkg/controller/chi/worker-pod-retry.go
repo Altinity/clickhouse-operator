@@ -17,6 +17,7 @@ package chi
 import (
 	"context"
 	"strings"
+	"sync"
 	"time"
 
 	core "k8s.io/api/core/v1"
@@ -32,6 +33,38 @@ import (
 // stuckHostMinDelay floors the deferred-re-enqueue delay so a 1-second flap
 // can't produce an immediate reconcile.
 const stuckHostMinDelay = 5 * time.Second
+
+// Retry a deferred startup even when onPodReady recovery is disabled or the
+// readiness transition was missed. Coalesce retries per CHI generation.
+const startupRestartRetryDelay = time.Minute
+
+type startupRestartRetryKey struct {
+	uid        string
+	generation int64
+}
+
+var startupRestartRetries sync.Map
+
+func (w *worker) scheduleStartupRestartRetry(cr *api.ClickHouseInstallation) {
+	key := startupRestartRetryKey{uid: string(cr.UID), generation: cr.Generation}
+	if _, pending := startupRestartRetries.LoadOrStore(key, struct{}{}); pending {
+		return
+	}
+	c := w.c
+	// Capture only identity; a queued retry must not replay a stale spec or status.
+	identity := &api.ClickHouseInstallation{}
+	identity.Namespace, identity.Name = cr.Namespace, cr.Name
+	time.AfterFunc(startupRestartRetryDelay, func() {
+		startupRestartRetries.Delete(key)
+		current, err := c.GetCR(identity)
+		if err != nil || current == nil || string(current.UID) != key.uid ||
+			current.Generation != key.generation || current.Spec.Suspend.Value() ||
+			!shouldTriggerAutoRecovery(current) {
+			return
+		}
+		c.enqueueObject(cmd_queue.NewReconcileCHI(cmd_queue.ReconcileAdd, nil, current))
+	})
+}
 
 // stuckHostExtraDelay buffers threshold against apiserver/informer latency
 // so the eventual reconcile observes an up-to-date LastTransitionTime.
@@ -155,7 +188,7 @@ func (w *worker) recoverCompletedReconcileOnPodNotReady(ctx context.Context, old
 		return
 	}
 
-	if !isPodReadyToNotReadyTransition(oldPod, newPod) {
+	if !isPodReadyToNotReadyTransition(oldPod, newPod) && !isPodStartupFinishedNotReady(oldPod, newPod) {
 		return
 	}
 
@@ -196,6 +229,13 @@ func (w *worker) recoverCompletedReconcileOnPodNotReady(ctx context.Context, old
 	time.AfterFunc(delay, func() {
 		w.c.enqueueObject(cmd_queue.NewReconcileCHI(cmd_queue.ReconcileAdd, nil, scheduled))
 	})
+}
+
+// A pod can finish startup without becoming Ready; the earlier NotReady event
+// may have been evaluated while startup was still protected.
+func isPodStartupFinishedNotReady(oldPod, newPod *core.Pod) bool {
+	return podIsStarting(oldPod) && newPod != nil && !podIsStarting(newPod) &&
+		k8s.PodHasNotReadyContainers(newPod)
 }
 
 // shouldTriggerStuckHostRecovery reports whether the given CHI is a valid stuck-host
