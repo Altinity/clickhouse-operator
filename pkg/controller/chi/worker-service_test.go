@@ -34,21 +34,36 @@ import (
 
 type reconcileServiceFake struct {
 	interfaces.IKubeService
-	current   *core.Service
-	updateErr error
-	updates   int
-	deletes   int
-	creates   int
-	updated   *core.Service
+	current        *core.Service
+	updateErr      error
+	updateErrors   []error
+	retryGetErr    error
+	getCalls       int
+	updates        int
+	deletes        int
+	creates        int
+	updated        *core.Service
 }
 
 func (f *reconcileServiceFake) Get(context.Context, ...any) (*core.Service, error) {
-	return f.current.DeepCopy(), nil
+	f.getCalls++
+	if f.getCalls > 1 && f.retryGetErr != nil {
+		return nil, f.retryGetErr
+	}
+	service := f.current.DeepCopy()
+	if f.getCalls > 1 {
+		// A conflict means another actor changed the resourceVersion.
+		service.ResourceVersion = "2"
+	}
+	return service, nil
 }
 
 func (f *reconcileServiceFake) Update(_ context.Context, service *core.Service) (*core.Service, error) {
 	f.updates++
 	f.updated = service.DeepCopy()
+	if f.updates <= len(f.updateErrors) {
+		return service, f.updateErrors[f.updates-1]
+	}
 	return service, f.updateErr
 }
 
@@ -80,15 +95,18 @@ func serviceForReconcile(serviceType core.ServiceType, clusterIP string) *core.S
 	}
 }
 
-func reconcileWithServiceFake(current, desired *core.Service, updateErr error) (error, *reconcileServiceFake) {
-	client := &reconcileServiceFake{current: current, updateErr: updateErr}
+func reconcileUsingServiceFake(client *reconcileServiceFake, desired *core.Service) error {
 	w := &worker{
 		c: &Controller{kube: &reconcileServiceKube{service: client}},
 		a: a.NewAnnouncer(nil, nil),
 	}
 	cr := &api.ClickHouseInstallation{ObjectMeta: meta.ObjectMeta{Namespace: "ns", Name: "chi"}}
-	err := w.reconcileService(context.Background(), cr, desired, nil)
-	return err, client
+	return w.reconcileService(context.Background(), cr, desired, nil)
+}
+
+func reconcileWithServiceFake(current, desired *core.Service, updateErr error) (error, *reconcileServiceFake) {
+	client := &reconcileServiceFake{current: current, updateErr: updateErr}
+	return reconcileUsingServiceFake(client, desired), client
 }
 
 func TestShouldRecreateServiceOnlyForExplicitTransitions(t *testing.T) {
@@ -172,4 +190,61 @@ func TestReconcileServiceStillRecreatesOnTypeChange(t *testing.T) {
 	require.Zero(t, fake.updates)
 	require.Equal(t, 1, fake.deletes)
 	require.Equal(t, 1, fake.creates)
+}
+
+func TestReconcileServiceRetriesOnceOnConflict(t *testing.T) {
+	resource := schema.GroupResource{Resource: "services"}
+	conflict := apiErrors.NewConflict(resource, "svc", errors.New("object has been modified"))
+	current := serviceForReconcile(core.ServiceTypeClusterIP, "10.0.0.25")
+	desired := current.DeepCopy()
+
+	t.Run("retry gets latest resourceVersion and succeeds", func(t *testing.T) {
+		fake := &reconcileServiceFake{current: current, updateErrors: []error{conflict, nil}}
+		err := reconcileUsingServiceFake(fake, desired)
+		require.NoError(t, err)
+		require.Equal(t, 2, fake.getCalls)
+		require.Equal(t, 2, fake.updates)
+		require.Equal(t, "2", fake.updated.ResourceVersion)
+		require.Zero(t, fake.deletes)
+		require.Zero(t, fake.creates)
+	})
+
+	t.Run("second conflict is returned without deleting service", func(t *testing.T) {
+		fake := &reconcileServiceFake{current: current, updateErr: conflict}
+		err := reconcileUsingServiceFake(fake, desired)
+		require.True(t, apiErrors.IsConflict(err))
+		require.Equal(t, 2, fake.getCalls)
+		require.Equal(t, 2, fake.updates, "retry must be bounded")
+		require.Zero(t, fake.deletes)
+		require.Zero(t, fake.creates)
+	})
+
+	t.Run("failed refresh is returned without deleting service", func(t *testing.T) {
+		forbidden := apiErrors.NewForbidden(resource, "svc", errors.New("permission revoked"))
+		fake := &reconcileServiceFake{current: current, updateErr: conflict, retryGetErr: forbidden}
+		err := reconcileUsingServiceFake(fake, desired)
+		require.True(t, apiErrors.IsForbidden(err))
+		require.Equal(t, 2, fake.getCalls)
+		require.Equal(t, 1, fake.updates)
+		require.Zero(t, fake.deletes)
+		require.Zero(t, fake.creates)
+	})
+}
+
+func TestReconcileServiceReportsImmutableIPFamilyChangeAsInvalid(t *testing.T) {
+	// An explicit primary IP family change can require recreation. It should not
+	// be treated as proof that deleting the live Service will make the desired
+	// spec valid: invalid ports and other bad specs yield the same API error.
+	current := serviceForReconcile(core.ServiceTypeClusterIP, "10.0.0.25")
+	current.Spec.IPFamilies = []core.IPFamily{core.IPv4Protocol}
+	desired := current.DeepCopy()
+	desired.Spec.IPFamilies = []core.IPFamily{core.IPv6Protocol}
+	invalid := apiErrors.NewInvalid(schema.GroupKind{Kind: "Service"}, "svc", field.ErrorList{
+		field.Invalid(field.NewPath("spec", "ipFamilies"), desired.Spec.IPFamilies, "primary family is immutable"),
+	})
+	err, fake := reconcileWithServiceFake(current, desired, invalid)
+	require.True(t, apiErrors.IsInvalid(err))
+	require.Equal(t, 1, fake.updates)
+	require.Zero(t, fake.deletes, "the operator must not destroy a live Service on ambiguous Invalid errors")
+	require.Zero(t, fake.creates)
 }
