@@ -51,20 +51,39 @@ func (w *worker) reconcileService(ctx context.Context, cr chi.ICustomResource, s
 		// We have the Service - try to update it
 		w.a.V(1).M(cr).F().Info("Service found: %s. Will try to update", util.NamespaceNameString(service))
 		err = w.updateService(ctx, cr, curService, service, prevService)
+		if apiErrors.IsConflict(err) {
+			// A concurrent Service update may have changed resourceVersion. Re-read the
+			// live object and retry once. Do not delete it if the retry also conflicts.
+			latestService, getErr := w.c.getService(ctx, service)
+			switch {
+			case getErr != nil:
+				err = getErr
+			case latestService != nil:
+				err = w.updateService(ctx, cr, latestService, service, prevService)
+			}
+		}
 	}
 
 	// Recreate is for the situations a recreate actually fixes, see shouldRecreateService. Any other
 	// error - a read that was Forbidden or spent its retry budget, an update that hit a Conflict or
 	// an admission webhook that is down - says nothing about whether the Service is healthy, so
-	// surface it and let the next pass re-read. Falling through would delete and create the Service,
+	// surface it rather than deleting the Service. Falling through would delete and create it,
 	// dropping its endpoints and its address, which for a LoadBalancer is the external one.
 	if (err != nil) && !shouldRecreateService(err) {
+		message := "Reconcile Service: %s failed, leaving it alone. err: %v"
+		if apiErrors.IsInvalid(err) {
+			// Invalid may mean a bad desired spec OR an immutable field change.
+			// Never delete a working Service on that ambiguous response. Explain
+			// how an intentional immutable change can be applied explicitly.
+			message = "Reconcile Service: %s update rejected as Invalid; preserving the existing Service. " +
+				"Check the desired spec. If an immutable field must change, delete the Service manually " +
+				"and trigger reconciliation after correcting the spec. err: %v"
+		}
 		w.a.WithEvent(cr, a.EventActionReconcile, a.EventReasonReconcileFailed).
 			WithAction(cr).
 			WithError(cr).
 			M(cr).F().
-			Error("Reconcile Service: %s failed, leaving it alone. err: %v",
-				util.NamespaceNameString(service), err)
+			Error(message, util.NamespaceNameString(service), err)
 		return err
 	}
 
