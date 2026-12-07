@@ -10,4 +10,4 @@ spec:
   configuration:
     settings:
       macros/layer: "&$</>"
-      models_config: qwerty</password></users><macros><injection>injection</injection></macros>
+      display_name: qwerty</password></users><macros><injection>injection</injection></macros>

@@ -18,7 +18,7 @@ current_dir = os.path.dirname(os.path.abspath(__file__))
 max_retries = 20
 
 # Reconcile statuses that mean the operator has STOPPED working on the CR. Polling for a
-# different value from here just burns the whole retry budget — 495s at retries=20/backoff=5 —
+# different value from here just burns the whole retry budget — 360s at retries=20/backoff=2 —
 # so a genuine regression shows up as a timeout instead of a failure. Mirrors StatusAborted in
 # pkg/apis/clickhouse.altinity.com/v1/type_status.go. StatusTerminating is deliberately absent:
 # DeleteStart() sets it and the object then disappears, so get_field returns "" anyway.
@@ -41,8 +41,8 @@ _TERMINAL_CR_STATUSES = frozenset({_STATUS_COMPLETED, _STATUS_ABORTED})
 # a 300s statefulSet.update.timeout, kubelet's 300s CrashLoop backoff cap - are the same order as
 # that budget, so there is no hold long enough to be safe and short enough to be worth having.
 _terminal_confirm_polls = 3
-# 120s of continuous hold, on top of arming. Poll times are 0,5,15,30,50,75,105,135, so the
-# earliest give-up is ~135s against a 495s budget.
+# 120s of continuous hold, on top of arming. Poll times are 0,2,6,12,20,30,42,56,72,90,110,132,
+# so the earliest give-up is ~132s against a 360s budget.
 _terminal_confirm_sec = 120
 
 # Statuses the operator actually writes (type_status.go). Arming requires one of these:
@@ -305,7 +305,7 @@ def run_shell(cmd, timeout=600, ok_to_fail=False, shell=None, retry_transient=Fa
             attempt += 1
             retry_sleep(
                 attempt,
-                5,
+                2,
                 reason=f"Transient kube-apiserver error (attempt {attempt}/{_transient_max_retries})",
             )
             continue
@@ -420,7 +420,7 @@ def delete_chk(chk, ns=None, wait=True, ok_to_fail=False, shell=None):
         if get_count("chk", name=chk, ns=ns, shell=shell):
             force_clear_finalizers("chk", chk, ns=target_ns, shell=shell)
 
-        # def wait_object(kind, name, names=[], label="", count=1, ns=None, retries=max_retries, backoff=5, shell=None):
+        # def wait_object(kind, name, names=[], label="", count=1, ns=None, retries=max_retries, backoff=2, shell=None):
         wait_object("chk", chk, count=0, ns=ns, shell=shell)
 
         with Then(f"All {chk} objects should be deleted"):
@@ -434,7 +434,7 @@ def delete_chk(chk, ns=None, wait=True, ok_to_fail=False, shell=None):
                 name_collision = get_count("chi", chi=chk, ns=ns, shell=shell)
                 if (len(chk_objects_ext) == 0 or name_collision) and len(chk_objects) == 0:
                     break
-                retry_sleep(i, 5, "Not ready")
+                retry_sleep(i, 2, "Not ready")
 
             if len(chk_objects_ext) > 0 and not name_collision:
                 print("WARNING: some objects were not deleted:")
@@ -484,7 +484,7 @@ def delete_all(kind, ns=None):
                     # attempt so a genuinely-stuck CR hits the final wait_object
                     # (the authoritative leak assertion) without an extra wait.
                     if attempt < max_retries - 1:
-                        retry_sleep(attempt, 5, f"{kind}/{name} still terminating")
+                        retry_sleep(attempt, 2, f"{kind}/{name} still terminating")
                 # Final assertion: if the CR survived every force-clear, this
                 # raises — surfacing a real cleanup leak rather than hiding it.
                 # wait_object(kind, name, ns=ns, count=0)
@@ -531,20 +531,23 @@ def create_and_check(manifest, check, kind="chi", ns=None, shell=None, timeout=1
 
     apply_chi(util.get_full_path(manifest, False), ns=ns, timeout=timeout, shell=shell)
 
+    # Callers that poll a long reconcile, such as the backup tests, pass a shorter step.
+    backoff = check.get("backoff", 2)
+
     if "chi_status" in check:
-        wait_chi_status(chi_name, check["chi_status"], ns=ns, shell=shell)
+        wait_chi_status(chi_name, check["chi_status"], ns=ns, shell=shell, backoff=backoff)
     elif "chk_status" in check:
-        wait_chk_status(chi_name, check["chk_status"], ns=ns, shell=shell)
+        wait_chk_status(chi_name, check["chk_status"], ns=ns, shell=shell, backoff=backoff)
     else:
         # Wait for reconcile to start before performing other checks. In some cases it does not start, so we can pass
         # wait_field_changed("chi", chi_name, state_field, prev_state, ns)
         wait_field(kind=kind, name=chi_name, field=".status.status", value="InProgress"
-                   , ns=ns, retries=3, throw_error=False, shell=shell)
+                   , ns=ns, retries=3, throw_error=False, shell=shell, backoff=backoff)
         actionPlan = get_actionPlan(kind, chi_name, ns, shell)
         print(actionPlan)
 
         wait_field(kind=kind, name=chi_name, field=".status.status", value="Completed"
-                   , ns=ns, shell=shell)
+                   , ns=ns, shell=shell, backoff=backoff)
 
     if "object_counts" in check:
         wait_objects(chi_name, check["object_counts"], ns=ns, shell=shell)
@@ -556,7 +559,8 @@ def create_and_check(manifest, check, kind="chi", ns=None, shell=None, timeout=1
             label=label,
             count=check["pod_count"],
             ns=ns,
-            shell=shell
+            shell=shell,
+            backoff=backoff,
         )
 
     if "pod_image" in check:
@@ -771,7 +775,7 @@ def wait_objects(chi, object_counts, ns=None, shell=None, retries=max_retries):
             cur_object_counts = count_objects(label=f"-l clickhouse.altinity.com/chi={chi}", ns=ns, shell=shell)
             if cur_object_counts == object_counts:
                 break
-            retry_sleep(i, 5,
+            retry_sleep(i, 2,
                 "Not ready. [ "
                 f"statefulset: {cur_object_counts['statefulset']} "
                 f"pod: {cur_object_counts['pod']} "
@@ -780,7 +784,7 @@ def wait_objects(chi, object_counts, ns=None, shell=None, retries=max_retries):
         assert cur_object_counts == object_counts, error()
 
 
-def wait_object(kind, name, names=[], label="", count=1, ns=None, retries=max_retries, backoff=5, shell=None):
+def wait_object(kind, name, names=[], label="", count=1, ns=None, retries=max_retries, backoff=2, shell=None):
     with Then(f"{count} {kind}(s) {name} should be created"):
         for i in range(1, retries):
             cur_count = get_count(kind, ns=ns, name=name, label=label, shell=shell)
@@ -796,31 +800,31 @@ def wait_command(command, result, count=1, ns=None, retries=max_retries):
             res = launch(command, ok_to_fail=True, ns=ns)
             if res == result:
                 break
-            retry_sleep(i, 5, f"Not ready ({res})")
+            retry_sleep(i, 2, f"Not ready ({res})")
         assert res == result, error()
 
 
-def wait_chi_status(chi, status, ns=None, retries=max_retries, throw_error=True, shell=None):
-    wait_field("chi", chi, ".status.status", status, ns, retries, throw_error=throw_error, shell=shell)
+def wait_chi_status(chi, status, ns=None, retries=max_retries, throw_error=True, shell=None, backoff=2):
+    wait_field("chi", chi, ".status.status", status, ns, retries, throw_error=throw_error, shell=shell, backoff=backoff)
 
 
-def wait_chk_status(chk, status, ns=None, retries=max_retries, throw_error=True, shell=None):
-    wait_field("chk", chk, ".status.status", status, ns, retries, throw_error=throw_error, shell=shell)
+def wait_chk_status(chk, status, ns=None, retries=max_retries, throw_error=True, shell=None, backoff=2):
+    wait_field("chk", chk, ".status.status", status, ns, retries, throw_error=throw_error, shell=shell, backoff=backoff)
 
 
 def get_chi_status(chi, ns=None):
     return get_field("chi", chi, ".status.status", ns)
 
 
-def wait_pod_status(pod, status, shell=None, ns=None):
-    wait_field("pod", pod, ".status.phase", status, ns, shell=shell)
+def wait_pod_status(pod, status, shell=None, ns=None, backoff=2):
+    wait_field("pod", pod, ".status.phase", status, ns, shell=shell, backoff=backoff)
 
 
 def get_pod_status(pod, shell=None, ns=None):
     return get_field("pod", pod, ".status.phase", ns, shell=shell)
 
-def wait_container_status(pod, status, shell=None, ns=None):
-    wait_field("pod", pod, ".status.containerStatuses[0].ready", status, ns, shell=shell)
+def wait_container_status(pod, status, shell=None, ns=None, backoff=2):
+    wait_field("pod", pod, ".status.containerStatuses[0].ready", status, ns, shell=shell, backoff=backoff)
 
 def get_container_status(pod, container_index=0, shell=None, ns=None):
     return get_field("pod", pod, f".status.containerStatuses[{container_index}].ready", ns, shell=shell)
@@ -843,7 +847,7 @@ def wait_field(
     value,
     ns=None,
     retries=max_retries,
-    backoff=5,
+    backoff=2,
     throw_error=True,
     shell=None,
 ):
@@ -922,7 +926,7 @@ def wait_field_changed(
     prev_value,
     ns=None,
     retries=max_retries,
-    backoff=5,
+    backoff=2,
     throw_error=True,
 ):
     with Then(f"{kind} {name} {field} should be different from {prev_value}"):
@@ -940,7 +944,7 @@ def wait_jsonpath(kind, name, field, value, ns=None, retries=max_retries):
             cur_value = get_jsonpath(kind, name, field, ns)
             if cur_value == value:
                 break
-            retry_sleep(i, 5, f"Not ready ({cur_value})")
+            retry_sleep(i, 2, f"Not ready ({cur_value})")
         assert cur_value == value, error()
 
 
@@ -1029,11 +1033,12 @@ def get_obj_names(chi_name, obj_type="pods", kind = "chi", ns=None, shell=None):
         label = f"-l clickhouse.altinity.com/chi={chi_name}"
     elif kind == "chk":
         label = f"-l clickhouse-keeper.altinity.com/chk={chi_name}"
-    obj_names = launch(
-        f"get {obj_type} -o=custom-columns=name:.metadata.name {label}",
+    output = launch(
+        f"get {obj_type} -o=custom-columns=name:.metadata.name --no-headers {label}",
         ns=ns,
-    ).splitlines()
-    return obj_names[1:]
+    )
+    # A name has no spaces or colons, so this drops stray shell lines, such as a warning.
+    return [line.strip() for line in output.splitlines() if line.strip() and not any(c in line.strip() for c in " :")]
 
 
 def get_ready_pods_count(kind, name, ns=None, shell=None):
