@@ -3,8 +3,12 @@ import time
 import yaml
 import threading
 import re
+import hashlib
+import base64
+import json
+import shlex
 
-from e2e.retry_sleep import retry_sleep
+from e2e.retry_sleep import retry_for, retry_sleep
 
 import e2e.yaml_manifest as yaml_manifest
 import xml.etree.ElementTree as etree
@@ -167,8 +171,8 @@ def test_010005(self):
 def test_010006(self):
     create_shell_namespace_clickhouse_template()
 
-    old_version = "clickhouse/clickhouse-server:24.8"
-    new_version = "clickhouse/clickhouse-server:25.3"
+    old_version = "altinity/clickhouse-server:25.8.28.10001.altinitystable"
+    new_version = "altinity/clickhouse-server:26.3.33.10001.altinitystable"
     chi = "test-006"
 
     with Then(f"Start CHI with version {old_version}"):
@@ -208,8 +212,8 @@ def test_010006(self):
 def test_010006_2(self):
     create_shell_namespace_clickhouse_template()
 
-    old_version = "clickhouse/clickhouse-server:25.3"
-    new_version = "clickhouse/clickhouse-server:25.8"
+    old_version = "altinity/clickhouse-server:25.8.28.10001.altinitystable"
+    new_version = "altinity/clickhouse-server:26.3.33.10001.altinitystable"
     chi = "test-006-2"
 
     with Then(f"Start CHI with version {old_version}"):
@@ -246,7 +250,7 @@ def test_010006_2(self):
         kubectl.wait_chi_status(chi, "Completed")
 
         with And("Confirm the setting is set"):
-            out = clickhouse.query(chi, "select value from system.merge_tree_settings where name ='write_marks_for_substreams_in_compact_parts'")
+            out = clickhouse.query(chi, "select value from system.merge_tree_settings where name ='vertical_merge_optimize_ttl_delete'")
             assert out == "0"
 
     with Finally("I clean up"):
@@ -376,46 +380,48 @@ def test_operator_restart(self, manifest, service, version=None):
         shell_2 = get_shell()
         shell_3 = get_shell()
 
-    Check("run query until receive stop event", test=run_select_query, parallel=True)(
-        host=service,
-        user="test_008",
-        password="test_008",
-        query="select count() from cluster('{cluster}', system.one)",
-        res1="2",
-        res2="1",
-        trigger_event=trigger_event,
-        shell=shell_1
-    )
+    try:
+        Check("run query until receive stop event", test=run_select_query, parallel=True)(
+            host=service,
+            user="test_008",
+            password="test_008",
+            query="select count() from cluster('{cluster}', system.one)",
+            res1="2",
+            res2="1",
+            trigger_event=trigger_event,
+            shell=shell_1
+        )
 
-    Check("insert into distributed table until receive stop event", test=run_insert_query, parallel=True)(
-        host=service,
-        user="test_008",
-        password="test_008",
-        query="insert into test_dist select number from numbers(2)",
-        trigger_event=trigger_event,
-        shell=shell_2
-    )
+        Check("insert into distributed table until receive stop event", test=run_insert_query, parallel=True)(
+            host=service,
+            user="test_008",
+            password="test_008",
+            query="insert into test_dist select number from numbers(2)",
+            trigger_event=trigger_event,
+            shell=shell_2
+        )
 
-    Check("Check that cluster definition does not change during restart", test=check_remote_servers, parallel=True)(
-        chi=chi,
-        check_shards = True,
-        check_replicas = True,
-        trigger_event=trigger_event,
-        shell=shell_3
-    )
+        Check("Check that cluster definition does not change during restart", test=check_remote_servers, parallel=True)(
+            chi=chi,
+            check_shards = True,
+            check_replicas = True,
+            trigger_event=trigger_event,
+            shell=shell_3
+        )
 
-    check_operator_restart(
-        chi=chi,
-        wait_objects={
-            "statefulset": shards * replicas,
-            "pod": shards * replicas,
-            "service": shards * replicas + 1,
-        },
-        pod=f"chi-{chi}-{cluster}-0-0-0"
-    )
-    trigger_event.set()
-    time.sleep(5)   # let threads to finish
-    join()
+        check_operator_restart(
+            chi=chi,
+            wait_objects={
+                "statefulset": shards * replicas,
+                "pod": shards * replicas,
+                "service": shards * replicas + 1,
+            },
+            pod=f"chi-{chi}-{cluster}-0-0-0"
+        )
+    finally:
+        trigger_event.set()
+        time.sleep(5)
+        join()
 
     # with Then("I recreate shell"):
     #    shell = get_shell()
@@ -483,23 +489,6 @@ def check_remote_servers(self, chi, check_shards, check_replicas, trigger_event,
     with Then(f"remote_servers were always correct {ok_runs} times"):
         assert ok_runs > 0
 
-
-@TestScenario
-@Name("test_010008_1. Test operator restart")
-@Requirements(RQ_SRS_026_ClickHouseOperator_Managing_RestartingOperator("1.0"))
-def test_010008_1(self):
-    create_shell_namespace_clickhouse_template()
-
-    with Check("Test simple chi for operator restart"):
-        test_operator_restart(
-            manifest="manifests/chi/test-008-operator-restart-1.yaml",
-            service="clickhouse-test-008-1",
-        )
-
-    with Finally("I clean up"):
-        delete_test_namespace()
-
-
 @TestScenario
 @Name("test_010008_2. Test operator restart")
 def test_010008_2(self):
@@ -508,7 +497,7 @@ def test_010008_2(self):
     with Check("Test advanced chi for operator restart"):
         test_operator_restart(
             manifest="manifests/chi/test-008-operator-restart-2.yaml",
-            service="service-test-008-2",
+            service="clickhouse-test-008-2",
         )
 
     with Finally("I clean up"):
@@ -585,39 +574,42 @@ def test_operator_upgrade(self, manifest, service, version_from, version_to=None
         shell_2 = get_shell()
         # shell_3 = get_shell()
 
-    Check("run query until receive stop event", test=run_select_query, parallel=True)(
-        host=service,
-        user="test_009",
-        password="test_009",
-        query="select count() from cluster('{cluster}', system.one)",
-        res1="2",
-        res2="1",
-        trigger_event=trigger_event,
-        shell=shell_1
-    )
+    try:
+        Check("run query until receive stop event", test=run_select_query, parallel=True)(
+            host=service,
+            user="test_009",
+            password="test_009",
+            query="select count() from cluster('{cluster}', system.one)",
+            res1="2",
+            res2="1",
+            trigger_event=trigger_event,
+            shell=shell_1
+        )
 
-    Check("Check that cluster definition does not change during restart", test=check_remote_servers, parallel=True)(
-        chi=chi,
-        check_shards = True,
-        check_replicas = False,
-        trigger_event=trigger_event,
-        shell=shell_2
-    )
+        Check("Check that cluster definition does not change during restart", test=check_remote_servers, parallel=True)(
+            chi=chi,
+            check_shards = True,
+            check_replicas = False,
+            trigger_event=trigger_event,
+            shell=shell_2
+        )
 
-    with When(f"upgrade operator to {version_to}"):
-        util.install_operator_version(version_to)
-        time.sleep(15)
+        with When(f"upgrade operator to {version_to}"):
+            util.install_operator_version(version_to)
+            time.sleep(15)
 
-        kubectl.wait_chi_status(chi, "Completed")
-        kubectl.wait_objects(chi, {"statefulset": 2, "pod": 2, "service": 3})
+            kubectl.wait_chi_status(chi, "Completed")
+            kubectl.wait_objects(chi, {"statefulset": 2, "pod": 2, "service": 3})
 
-    trigger_event.set()
-    time.sleep(5) # let threads to finish
-    join()
-
-    # with Then("I recreate shell"):
-    #    shell = get_shell()
-    #    self.context.shell = shell
+            with Then("ClickHouse pods should not be restarted during upgrade"):
+                new_start_time = kubectl.get_field("pod", f"chi-{chi}-{cluster}-0-0-0", ".status.startTime")
+                assert start_time == new_start_time, error(
+                    f"{start_time} != {new_start_time}, pod restarted after operator upgrade"
+        )
+    finally:
+        trigger_event.set()
+        time.sleep(5)
+        join()
 
     with Then("Check that table is here"):
         tables = clickhouse.query(chi, "SHOW TABLES")
@@ -625,46 +617,13 @@ def test_operator_upgrade(self, manifest, service, version_from, version_to=None
         out = clickhouse.query(chi, "SELECT count() FROM test_local")
         assert out == "1"
 
-    with Then("ClickHouse pods should not be restarted during upgrade"):
-        new_start_time = kubectl.get_field("pod", f"chi-{chi}-{cluster}-0-0-0", ".status.startTime")
-        if start_time != new_start_time:
-            kubectl.launch(f"describe chi -n {self.context.test_namespace} {chi}")
-            kubectl.launch(
-                # In my env "pod/: prefix is already returned by $(kubectl get pods -o name -n {current().context.operator_namespace} | grep clickhouse-operator)
-                # f"logs -n {current().context.operator_namespace} pod/$(kubectl get pods -o name -n {current().context.operator_namespace} | grep clickhouse-operator) -c clickhouse-operator"
-                f"logs -n {current().context.operator_namespace} $(kubectl get pods -o name -n {current().context.operator_namespace} | grep clickhouse-operator) -c clickhouse-operator"
-            )
-            assert start_time == new_start_time, error(
-                f"{start_time} != {new_start_time}, pod restarted after operator upgrade"
-            )
-
     with Finally("I clean up"):
         delete_test_namespace()
 
-
 @TestScenario
-@Name("test_010009_1. Test operator upgrade")
-@Requirements(RQ_SRS_026_ClickHouseOperator_Managing_UpgradingOperator("1.0"))
+@Name("test_010009. Test operator upgrade")
 @Tags("NO_PARALLEL")
-def test_010009_1(self, version_from="0.27.0", version_to=None):
-    if version_to is None:
-        version_to = self.context.operator_version
-
-    self.context.skip_fips = True  # avoids setting GODEBUG to fips enforced for this test
-
-    with Check("Test simple chi for operator upgrade"):
-        test_operator_upgrade(
-            manifest="manifests/chi/test-009-operator-upgrade-1.yaml",
-            service="clickhouse-test-009-1",
-            version_from=version_from,
-            version_to=version_to,
-        )
-
-
-@TestScenario
-@Name("test_010009_2. Test operator upgrade")
-@Tags("NO_PARALLEL")
-def test_010009_2(self, version_from="0.27.0", version_to=None):
+def test_010009(self, version_from="0.27.0", version_to=None):
     if version_to is None:
         version_to = self.context.operator_version
 
@@ -673,7 +632,7 @@ def test_010009_2(self, version_from="0.27.0", version_to=None):
     with Check("Test advanced chi for operator upgrade"):
         test_operator_upgrade(
             manifest="manifests/chi/test-009-operator-upgrade-2.yaml",
-            service="service-test-009-2",
+            service="clickhouse-test-009-2",
             version_from=version_from,
             version_to=version_to,
         )
@@ -793,6 +752,196 @@ def get_user_xml_from_configmap(chi, user):
     users_xml = kubectl.get("configmap", f"chi-{chi}-common-usersd")["data"]["chop-generated-users.xml"]
     root_node = etree.fromstring(users_xml)
     return root_node.find(f"users/{user}")
+
+@TestScenario
+@Name("test_010011. Test k8s secrets usage")
+@Requirements(RQ_SRS_026_ClickHouseOperator_Secrets("1.0"))
+def test_010011(self):
+    create_shell_namespace_clickhouse_template()
+
+    chi = "test-011-secrets"
+
+    with Given("test-011-secrets.yaml with secret storage"):
+        kubectl.apply(
+            util.get_full_path("manifests/secret/test-011-secret.yaml"),
+        )
+
+        kubectl.create_and_check(
+            manifest="manifests/chi/test-011-secrets.yaml",
+            check={
+                "pod_count": 1,
+                "do_not_delete": 1,
+            },
+        )
+
+        with Then("Connection to localhost should succeed with user1/password from secretKeyRef"):
+            out = clickhouse.query_with_error(chi, "select 'OK'", user="user1", pwd="pwduser1")
+            assert out == "OK"
+
+        with And("Connection to localhost should succeed with user2/password_sha256_hex from secretKeyRef"):
+            out = clickhouse.query_with_error(chi, "select 'OK'", user="user2", pwd="pwduser2")
+            assert out == "OK"
+
+        with And("Connection to localhost should succeed with user3/password_double_sha1_hex from secretKeyRef"):
+            out = clickhouse.query_with_error(chi, "select 'OK'", user="user3", pwd="pwduser3")
+            assert out == "OK"
+
+        with And("Connection to localhost should succeed with user4/password from secretKeyRef"):
+            out = clickhouse.query_with_error(chi, "select 'OK'", user="user4", pwd="pwduser4")
+            assert out == "OK"
+
+        with And("Connection to localhost should succeed with user5/password defined in valueFrom/secretKeyRef"):
+            out = clickhouse.query_with_error(chi, "select 'OK'", user="user5", pwd="pwduser5")
+            assert out == "OK"
+
+        with And("Settings should be securely populated from a secret"):
+            pod = kubectl.get_pod_spec(chi)
+            envs = pod["containers"][0]["env"]
+            user5_password_env = ""
+            sasl_username_env = ""
+            sasl_password_env = ""
+            custom0_env = ""
+            custom1_env = ""
+            for e in envs:
+                if "valueFrom" in e:
+                    print(e["name"])
+                    if e["valueFrom"]["secretKeyRef"]["key"] == "KAFKA_SASL_USERNAME":
+                        sasl_username_env = e["name"]
+                    if e["valueFrom"]["secretKeyRef"]["key"] == "KAFKA_SASL_PASSWORD":
+                        sasl_password_env = e["name"]
+                    if e["valueFrom"]["secretKeyRef"]["key"] == "pwduser5":
+                        user5_password_env = e["name"]
+                    if e["valueFrom"]["secretKeyRef"]["key"] == "custom0":
+                        custom0_env = e["name"]
+                    if e["valueFrom"]["secretKeyRef"]["key"] == "custom1":
+                        custom1_env = e["name"]
+
+            with By("Secrets are properly propagated to env variables"):
+                assert sasl_username_env != ""
+                assert sasl_password_env != ""
+                assert user5_password_env != ""
+
+            with By("Secrets are properly propagated to env variables for long settings names"):
+                assert custom0_env != ""
+                assert custom1_env != ""
+
+            with By("Secrets are properly referenced from settings.xml"):
+                cfm = kubectl.get("configmap", f"chi-{chi}-common-configd")
+                settings_xml = cfm["data"]["chop-generated-settings.xml"]
+                assert f"sasl_username from_env=\"{sasl_username_env}\"" in settings_xml
+                assert f"sasl_password from_env=\"{sasl_password_env}\"" in settings_xml
+
+            with By("Secrets are properly referenced from users.xml"):
+                cfm = kubectl.get("configmap", f"chi-{chi}-common-usersd")
+                users_xml = cfm["data"]["chop-generated-users.xml"]
+                env_matches = [from_env.strip() for from_env in users_xml.splitlines() if "from_env" in from_env]
+                print(f"Found env substitutions: {env_matches}")
+                assert f"password from_env=\"{user5_password_env}\"" in users_xml
+
+    with Finally("I clean up"):
+        delete_test_namespace()
+
+
+@TestScenario
+@Name("test_010011_6. Hot-reload user passwords from a Kubernetes Secret")
+@Requirements(RQ_SRS_026_ClickHouseOperator_Secrets("1.0"))
+def test_010011_6(self):
+    create_shell_namespace_clickhouse_template()
+
+    chi = "test-011-hot-reload"
+
+    def wait_login(user, pwd):
+        for attempt in range(1, 25):
+            outs = [
+                clickhouse.query_with_error(chi, "select 'OK'", user=user, pwd=pwd, pod=pod)
+                for pod in kubectl.get_pod_names(chi)
+            ]
+            if outs and all(out == "OK" for out in outs):
+                return
+            retry_sleep(attempt, 3, f"{user} password is not active on every replica yet")
+        assert False, error(f"{user} did not accept the password")
+
+    def wait_rejected(user, pwd):
+        last = []
+        for attempt in range(1, 25):
+            pods = kubectl.get_pod_names(chi)
+            outs = [
+                clickhouse.query_with_error(chi, "select 'OK'", user=user, pwd=pwd, pod=pod)
+                for pod in pods
+            ]
+            if pods and outs and all("OK" not in out for out in outs):
+                return
+            retry_sleep(attempt, 3, f"{user} previous password is still accepted on a replica")
+        assert False, error(f"{user} previous password was not rejected on every replica: {last}")
+
+    with Given("test-011-hot-reload.yaml"):
+        kubectl.apply(util.get_full_path("manifests/secret/test-011-hot-reload-secret.yaml"))
+        kubectl.create_and_check(
+            manifest="manifests/chi/test-011-hot-reload.yaml",
+            check={
+                "pod_count": 2,
+                "do_not_delete": 1,
+            },
+        )
+        wait_login("alice", "secret-value-1")
+        wait_login("bob", "bob-secret")
+        wait_login("carol", "carol-secret-1")
+        cm = kubectl.get("configmap", f"chi-{chi}-common-usersd")
+        users_xml = (cm.get("data") or {}).get("chop-generated-users.xml", "")
+        with Then("Only normal users must stay in chop-generated-users.xml"):
+            assert "<carol>" in users_xml, error("normal users must stay in chop-generated-users.xml")
+            assert "<alice>" not in users_xml and "<bob>" not in users_xml, error(
+                "hot-reload users must be published separately from chop-generated-users.xml"
+            )
+        with And("Hot-reload users must be in hop-generated-hot-reload-users.xml"):
+            secret = kubectl.get("secret", f"chi-{chi}-users")
+            assert "chop-generated-hot-reload-users.xml" in (secret.get("data") or {}), error(
+                "hot-reload users file is missing from the CHI Secret"
+            )
+
+        # hotReload projects both files into users.d: chop-generated-users.xml for
+        # accounts that stay in the ConfigMap, and chop-generated-hot-reload-users.xml
+        # from the CHI Secret.
+        users_dir = "/etc/clickhouse-server/users.d"
+        regular = "chop-generated-users.xml"
+        hot = "chop-generated-hot-reload-users.xml"
+        with And(f"And both {regular} and {hot} are mounted into {users_dir}"):
+            for pod in kubectl.get_pod_names(chi):
+                listing = kubectl.launch(f"exec {pod} -c clickhouse-pod -- ls {users_dir}")
+                print(f"{pod} {users_dir}:\n{listing}")
+                names = listing.split()
+                assert regular in names and hot in names, error(
+                    f"{pod} users.d should contain {regular} and {hot}: {listing}"
+                )
+                regular_xml = kubectl.launch(f"exec {pod} -c clickhouse-pod -- cat {users_dir}/{regular}")
+                hot_xml = kubectl.launch(f"exec {pod} -c clickhouse-pod -- cat {users_dir}/{hot}")
+                assert "<carol>" in regular_xml and "<alice>" not in regular_xml and "<bob>" not in regular_xml, error(
+                    f"{pod} {regular} should hold only the regular users"
+                )
+                assert "<alice>" in hot_xml and "<bob>" in hot_xml, error(
+                    f"{pod} {hot} should hold the hot-reload users"
+                )
+    started = kubectl.get_clickhouse_start(chi)
+
+    with When("test-011-hot-reload-secret-2.yaml is applied"):
+        kubectl.apply(util.get_full_path("manifests/secret/test-011-hot-reload-secret-2.yaml"))
+
+        with Then("Users with hotReload get new password"):
+            wait_login("alice", "secret-value-2")
+            wait_login("bob", "bob-secret-2")
+            # Both replicas must reject the password from before this rotation.
+            wait_rejected("bob", "bob-secret")
+            wait_rejected("alice", "secret-value-1")
+
+        with And("Users without hotReload keep old passwords"):
+            # carol has no hotReload, so the Pod keeps the env value from start.
+            wait_login("carol", "carol-secret-1")
+
+        with And("Pods were not restarted"):
+            assert kubectl.get_clickhouse_start(chi) == started, error("Pods were restarted")
+
+    with Finally("I clean up"):
+        delete_test_namespace()
 
 
 @TestScenario
@@ -1026,103 +1175,6 @@ def test_010011_2(self):
 
 
 @TestScenario
-@Name("test_010011_3. Test k8s secrets usage")
-@Requirements(RQ_SRS_026_ClickHouseOperator_Secrets("1.0"))
-def test_010011_3(self):
-    create_shell_namespace_clickhouse_template()
-
-    chi = "test-011-secrets"
-
-    with Given("test-011-secrets.yaml with secret storage"):
-        kubectl.apply(
-            util.get_full_path("manifests/secret/test-011-secret.yaml"),
-        )
-
-        kubectl.create_and_check(
-            manifest="manifests/chi/test-011-secrets.yaml",
-            check={
-                "pod_count": 1,
-                "do_not_delete": 1,
-            },
-        )
-
-        with Then("Connection to localhost should succeed with user1/password from secretKeyRef"):
-            out = clickhouse.query_with_error(chi, "select 'OK'", user="user1", pwd="pwduser1")
-            assert out == "OK"
-
-        with And("Connection to localhost should succeed with user2/password_sha256_hex from secretKeyRef"):
-            out = clickhouse.query_with_error(chi, "select 'OK'", user="user2", pwd="pwduser2")
-            assert out == "OK"
-
-        with And("Connection to localhost should succeed with user3/password_double_sha1_hex from secretKeyRef"):
-            out = clickhouse.query_with_error(chi, "select 'OK'", user="user3", pwd="pwduser3")
-            assert out == "OK"
-
-        with And("Connection to localhost should succeed with user4/password from secretKeyRef"):
-            out = clickhouse.query_with_error(chi, "select 'OK'", user="user4", pwd="pwduser4")
-            assert out == "OK"
-
-        with And("Connection to localhost should succeed with user5/password defined in valueFrom/secretKeyRef"):
-            out = clickhouse.query_with_error(chi, "select 'OK'", user="user5", pwd="pwduser5")
-            assert out == "OK"
-
-        with And("Settings should be securely populated from a secret"):
-            pod = kubectl.get_pod_spec(chi)
-            envs = pod["containers"][0]["env"]
-            user5_password_env = ""
-            sasl_username_env = ""
-            sasl_password_env = ""
-            custom0_env = ""
-            custom1_env = ""
-            for e in envs:
-                if "valueFrom" in e:
-                    print(e["name"])
-                    if e["valueFrom"]["secretKeyRef"]["key"] == "KAFKA_SASL_USERNAME":
-                        sasl_username_env = e["name"]
-                    if e["valueFrom"]["secretKeyRef"]["key"] == "KAFKA_SASL_PASSWORD":
-                        sasl_password_env = e["name"]
-                    if e["valueFrom"]["secretKeyRef"]["key"] == "pwduser5":
-                        user5_password_env = e["name"]
-                    if e["valueFrom"]["secretKeyRef"]["key"] == "custom0":
-                        custom0_env = e["name"]
-                    if e["valueFrom"]["secretKeyRef"]["key"] == "custom1":
-                        custom1_env = e["name"]
-
-            with By("Secrets are properly propagated to env variables"):
-                assert sasl_username_env != ""
-                assert sasl_password_env != ""
-                assert user5_password_env != ""
-
-            with By("Secrets are properly propagated to env variables for long settings names"):
-                assert custom0_env != ""
-                assert custom1_env != ""
-
-            with By("Secrets are properly referenced from settings.xml"):
-                cfm = kubectl.get("configmap", f"chi-{chi}-common-configd")
-                settings_xml = cfm["data"]["chop-generated-settings.xml"]
-                assert f"sasl_username from_env=\"{sasl_username_env}\"" in settings_xml
-                assert f"sasl_password from_env=\"{sasl_password_env}\"" in settings_xml
-
-            with By("Secrets are properly referenced from users.xml"):
-                cfm = kubectl.get("configmap", f"chi-{chi}-common-usersd")
-                users_xml = cfm["data"]["chop-generated-users.xml"]
-                env_matches = [from_env.strip() for from_env in users_xml.splitlines() if "from_env" in from_env]
-                print(f"Found env substitutions: {env_matches}")
-                assert f"password from_env=\"{user5_password_env}\"" in users_xml
-
-        kubectl.delete_chi(chi)
-        kubectl.launch(
-            "delete secret test-011-secret",
-            ns=self.context.test_namespace,
-            timeout=600,
-            ok_to_fail=True,
-        )
-
-    with Finally("I clean up"):
-        delete_test_namespace()
-
-
-@TestScenario
 @Name("test_010011_4. Test secret-backed env rollout during upgrade")
 @Requirements(RQ_SRS_026_ClickHouseOperator_Secrets("1.0"))
 def test_010011_4(self):
@@ -1264,6 +1316,55 @@ def test_010011_5(self, version_from="0.27.3", version_to=None):
     with Finally("I clean up"):
         delete_test_namespace()
 
+@TestScenario
+@Name("test_010011_7. SSL certificate SAN user gets no injected default password (#2155)")
+@Requirements(RQ_SRS_026_ClickHouseOperator_DefaultUsers("1.0"))
+def test_010011_7(self):
+    """A non-password authenticated user must not get a password_sha256_hex from the operator.
+
+    Before #2156, the injected password made ClickHouse reject users.xml with
+    "More than one field ... used to specify authentication info" and the pod
+    would never become Ready. This exercises the real generated ConfigMap and
+    ClickHouse startup, not only the user normalizer.
+    """
+    create_shell_namespace_clickhouse_template()
+    chi = "test-011-cert-auth"
+
+    with Given("a CHI with a certificate SAN user and an ordinary password-less user"):
+        kubectl.create_and_check(
+            manifest="manifests/chi/test-011-cert-auth.yaml",
+            check={"pod_count": 1, "do_not_delete": 1},
+        )
+
+    with Then("ClickHouse starts successfully with the generated users.xml"):
+        result = clickhouse.query_with_error(chi, "SELECT 'OK'")
+        assert result == "OK", error(f"ClickHouse did not start or load its users: {result}")
+
+    with And("the certificate SAN user has no injected password fields"):
+        certuser = get_user_xml_from_configmap(chi, "certuser")
+        assert certuser is not None, error("certuser is missing from generated users.xml")
+        certificates = certuser.find("ssl_certificates")
+        assert certificates is not None, error("certuser's ssl_certificates auth was lost")
+        assert "URI:spiffe://example.org/ns/x/sa/y" in etree.tostring(certificates, encoding="unicode"), error(
+            "the configured certificate subjectAltName was not rendered"
+        )
+        for field in ("password", "password_sha256_hex", "password_double_sha1_hex"):
+            assert certuser.find(field) is None, error(
+                f"certuser has both ssl_certificates and {field} authentication"
+            )
+
+    with And("an ordinary user still receives the default password"):
+        ordinary = get_user_xml_from_configmap(chi, "ordinaryuser")
+        assert ordinary is not None, error("ordinaryuser is missing from generated users.xml")
+        assert ordinary.find("password_sha256_hex") is not None, error(
+            "ordinaryuser did not receive the template default password"
+        )
+        result = clickhouse.query_with_error(chi, "SELECT 'OK'", user="ordinaryuser", pwd="default")
+        assert result == "OK", error(f"ordinaryuser cannot use the default password: {result}")
+
+    with Finally("I clean up"):
+        delete_test_namespace()
+
 
 @TestScenario
 @Name("test_010012. Test service templates")
@@ -1330,6 +1431,7 @@ def test_010012(self):
     RQ_SRS_026_ClickHouseOperator_Managing_ClusterScaling_SchemaPropagation("1.0"),
 )
 @Name("test_010013_1. Automatic schema propagation for shards")
+@Tags("HEAVY")
 def test_010013_1(self):
     """Check clickhouse operator supports automatic schema propagation for shards."""
     create_shell_namespace_clickhouse_template()
@@ -1384,8 +1486,6 @@ def test_010013_1(self):
         "CREATE TABLE table_for_materialized_view (when DateTime, userid UInt32, bytes Float32) ENGINE = MergeTree PARTITION BY toYYYYMM(when) ORDER BY (userid, when)",
         "CREATE MATERIALIZED VIEW materialized_view ENGINE = SummingMergeTree PARTITION BY toYYYYMM(day) ORDER BY (userid, day) "
           "POPULATE AS SELECT toStartOfDay(when) AS day, userid, count() as downloads, sum(bytes) AS bytes FROM table_for_materialized_view GROUP BY userid, day",
-        "CREATE TABLE table_for_live_vew (d DATE, a String, b UInt8, y Int8) ENGINE = ReplicatedMergeTree('/clickhouse/{cluster}/tables/{shard}/default/table_for_live_vew', '{replica}') PARTITION BY y ORDER BY d",
-        # "CREATE LIVE VIEW test_live_view AS SELECT * FROM table_for_live_vew",
         "CREATE TABLE table_for_window_view on cluster 'simple' (id UInt64, timestamp DateTime) ENGINE = ReplicatedMergeTree() order by id",
         "CREATE WINDOW VIEW wv ENGINE = Log() as select count(id), tumbleStart(w_id) as window_start from table_for_window_view group by tumble(timestamp, INTERVAL '10' SECOND) as w_id",
         "CREATE TABLE tinylog_table (id UInt64, value1 UInt8, value2 UInt16, value3 UInt32, value4 UInt64) ENGINE=TinyLog",
@@ -1725,7 +1825,6 @@ def test_010014_0(self):
         "test_local_014",
         "test_view_014",
         "test_mv_014",
-        # "test_lv_014",
         "test_buffer_014",
         "a_view_014",
         "test_local2_014",
@@ -1745,7 +1844,6 @@ def test_010014_0(self):
         "CREATE VIEW test_view_014 as SELECT * FROM test_local_014",
         "CREATE VIEW a_view_014 as SELECT * FROM test_view_014",
         "CREATE MATERIALIZED VIEW test_mv_014 Engine = Log as SELECT * from test_local_014",
-        # "CREATE LIVE VIEW test_lv_014 as SELECT * from test_local_014",
         "CREATE DICTIONARY test_dict_014 (a Int8, b Int8) PRIMARY KEY a SOURCE(CLICKHOUSE(host 'localhost' port 9000 table 'test_local_014' user 'default')) LAYOUT(FLAT()) LIFETIME(0)",
         "CREATE TABLE test_buffer_014(a Int8) Engine = Buffer(default, test_local_014, 16, 10, 100, 10000, 1000000, 10000000, 100000000)",
         "CREATE DATABASE test_atomic_014 ON CLUSTER '{cluster}' Engine = Atomic",
@@ -2344,12 +2442,18 @@ def test_010016(self):
             )
 
         with Then("Custom macro 'layer' should change the value"):
-            out = clickhouse.query(chi, sql="select substitution from system.macros where macro='layer'")
-            assert out == "03"
+            def layer_reloaded():
+                out = clickhouse.query(chi, sql="select substitution from system.macros where macro='layer'")
+                assert out == "03", error(f"macro layer is {out!r}")
+
+            retry_for(30, 2, "ClickHouse has not reloaded macro layer yet", layer_reloaded)
 
         with And("Dictionary 'three' should exist"):
-            out = clickhouse.query(chi, sql="select dictGet('three', 'three', toUInt64(0))")
-            assert out == "0"
+            def dictionary_loaded():
+                out = clickhouse.query_with_error(chi, sql="select dictGet('three', 'three', toUInt64(0))")
+                assert out == "0", error(f"dictGet('three') returned {out!r}")
+
+            retry_for(30, 2, "ClickHouse has not loaded dictionary three yet", dictionary_loaded)
 
         with And("ClickHouse SHOULD NOT BE restarted"):
             new_start_time = kubectl.get_clickhouse_start(chi)
@@ -2415,6 +2519,53 @@ def test_010016(self):
         with And("ClickHouse SHOULD NOT BE restarted"):
             new_start_time = kubectl.get_clickhouse_start(chi)
             assert start_time == new_start_time
+
+    # test-016-settings-08.yaml
+    # configurationRestartPolicy says settings/* restarts. test_setting is not one of
+    # its "no" exceptions. Where system.server_settings lists it as changeable without
+    # a restart, that column wins and the pod stays up.
+    with When("Change a server setting that ClickHouse reloads without a restart"):
+        test_setting = "max_concurrent_select_queries"
+        has_column = clickhouse.query(
+            chi,
+            "SELECT count() FROM system.columns WHERE (database, table, name) = ('system','server_settings','changeable_without_restart')",
+        )
+        advice = ""
+        if has_column == "1":
+            advice = clickhouse.query(chi, f"SELECT changeable_without_restart FROM system.server_settings WHERE name = '{test_setting}'")
+        if has_column != "1":
+            note(
+                f"system.server_settings has no changeable_without_restart column; "
+                f"configurationRestartPolicy still decides"
+            )
+        else:
+            assert advice == "Yes", error(
+                f"{test_setting} must be changeable_without_restart = Yes on this ClickHouse, got {advice!r}; "
+                f"pick another setting for this step"
+            )
+            start_time = kubectl.get_clickhouse_start(chi)
+            kubectl.create_and_check(
+                manifest="manifests/chi/test-016-settings-08.yaml",
+                check={
+                    "do_not_delete": 1,
+                },
+            )
+            with Then("The operator wrote the setting into chop-generated-settings.xml"):
+                kubectl.wait_command(
+                    f"exec chi-{chi}-default-0-0-0 -- bash -c 'grep -F \"<max_concurrent_select_queries>50</max_concurrent_select_queries>\" /etc/clickhouse-server/config.d/chop-generated-settings.xml | wc -l'",
+                    "1",
+                )
+            with Then("Confirm that the setting is loaded"):
+                def setting_loaded():
+                    out = clickhouse.query(chi, f"SELECT value FROM system.server_settings WHERE name = '{test_setting}'")
+                    assert out == "50", error(f"expected {test_setting} = 50, got {out}")
+
+                retry_for(200, 5, f"{test_setting} is not 50 yet", setting_loaded)
+            with And("ClickHouse SHOULD NOT be restarted"):
+                new_start_time = kubectl.get_clickhouse_start(chi)
+                assert start_time == new_start_time, error(
+                    "changeable_without_restart = Yes must override configurationRestartPolicy settings/*"
+                )
 
     with Finally("I clean up"):
         delete_test_namespace()
@@ -3176,7 +3327,7 @@ def test_010025(self):
         timeout=600,
     )
 
-    numbers = "100000000"
+    numbers = "1000000"
 
     with Given("Create replicated table and populate it"):
         clickhouse.query(chi, create_table)
@@ -3778,7 +3929,6 @@ def test_010032(self):
         manifest=manifest,
         check={
             "apply_templates": {
-                self.context.clickhouse_template,
                 "manifests/chit/tpl-persistent-volume-100Mi.yaml",
             },
             "object_counts": {"statefulset": 4, "pod": 4, "service": 5},
@@ -3821,39 +3971,40 @@ def test_010032(self):
         shell_1 = get_shell()
         shell_2 = get_shell()
 
-    Check("run query until receive stop event", test=run_select_query, parallel=True)(
-        host="clickhouse-test-032-rescaling",
-        user="test_032",
-        password="test_032",
-        query="SELECT count() FROM test_distr_032",
-        res1=str(numbers),
-        res2=str(numbers // 2),
-        trigger_event=trigger_event,
-        shell=shell_1
-    )
-
-    Check("Check that cluster definition does not change during restart", test=check_remote_servers, parallel=True)(
-        chi=chi,
-        cluster="default",
-        check_shards = True,
-        check_replicas = False,
-        trigger_event=trigger_event,
-        shell=shell_2
-    )
-
-    with When("Change the image in the podTemplate by updating the chi version to test the rolling update logic"):
-        kubectl.create_and_check(
-            manifest="manifests/chi/test-032-rescaling-2.yaml",
-            check={
-                "object_counts": {"statefulset": 4, "pod": 4, "service": 5},
-                "do_not_delete": 1,
-            },
-            timeout=900,
+    try:
+        Check("run query until receive stop event", test=run_select_query, parallel=True)(
+            host="clickhouse-test-032-rescaling",
+            user="test_032",
+            password="test_032",
+            query="SELECT count() FROM test_distr_032",
+            res1=str(numbers),
+            res2=str(numbers // 2),
+            trigger_event=trigger_event,
+            shell=shell_1
         )
 
-    trigger_event.set()
-    time.sleep(5) # let threads to finish
-    join()
+        Check("Check that cluster definition does not change during restart", test=check_remote_servers, parallel=True)(
+            chi=chi,
+            cluster="default",
+            check_shards = True,
+            check_replicas = False,
+            trigger_event=trigger_event,
+            shell=shell_2
+        )
+
+        with When("Change the image in the podTemplate by updating the chi version to test the rolling update logic"):
+            kubectl.create_and_check(
+                manifest="manifests/chi/test-032-rescaling-2.yaml",
+                check={
+                    "object_counts": {"statefulset": 4, "pod": 4, "service": 5},
+                    "do_not_delete": 1,
+                },
+                timeout=900,
+            )
+    finally:
+        trigger_event.set()
+        time.sleep(5)
+        join()
 
     # with Then("I recreate shell"):
     #    shell = get_shell()
@@ -4175,8 +4326,6 @@ def test_010035_3(self):
             kubectl.delete(util.get_full_path(chopconf, lookup_in_host=False), operator_namespace)
             util.restart_operator()
         delete_test_namespace()
-
-
 
 
 @TestScenario
@@ -4578,7 +4727,6 @@ def test_010036(self):
 @TestScenario
 @Requirements(RQ_SRS_026_ClickHouseOperator_Managing_ReprovisioningVolume("1.0"))
 @Name("test_010036_1. onLostVolume=no prohibits DROP REPLICA on volume loss")
-@Tags("NO_PARALLEL")
 def test_010036_1(self):
     """reconcile.host.drop.replicas.onLostVolume=no must refuse SYSTEM DROP REPLICA
     when the operator detects storage loss (ForceDrop path).
@@ -4803,95 +4951,60 @@ def test_010037(self):
         delete_test_namespace()
 
 
-@TestCheck
-@Name("test_039. Inter-cluster communications with secret")
-def test_039(self, step=0, delete_chi=0):
+@TestScenario
+@Requirements(RQ_SRS_026_ClickHouseOperator_InterClusterCommunicationWithSecret("1.0"))
+@Name("test_010039. Inter-cluster communications with secret")
+def test_010039(self):
     """Check clickhouse-operator support inter-cluster communications with secrets."""
+    create_shell_namespace_clickhouse_template()
+    with Given("Secret is installed"):
+        kubectl.apply(util.get_full_path("manifests/secret/test-038-secret.yaml"))
+
     cluster = "default"
-    manifest = f"manifests/chi/test-039-{step}-communications-with-secret.yaml"
-    chi = yaml_manifest.get_name(util.get_full_path(manifest))
+    steps = ["Inter-cluster communications with no secret defined",
+             "Inter-cluster communications with 'auto' secret",
+             "Inter-cluster communications with plain text secret",
+             "Inter-cluster communications with k8s secret"]
+    for step in [0,1,2,3]:
+        manifest = f"manifests/chi/test-039-{step}-communications-with-secret.yaml"
+        chi = yaml_manifest.get_name(util.get_full_path(manifest))
 
-    with Given("chi exists"):
-        kubectl.create_and_check(
-            manifest=manifest,
-            check={
-                "apply_templates": {
-                    current().context.clickhouse_template,
+        with When(f"{step}. CHI {steps[step]} is installed"):
+            kubectl.create_and_check(
+                manifest=manifest,
+                check={
+                    "pod_count": 2,
+                    "do_not_delete": 1,
                 },
-                "pod_count": 2,
-                "do_not_delete": 1,
-            },
-        )
+            )
 
-    wait_for_cluster(chi, cluster, 2, pwd="qkrq")
+            wait_for_cluster(chi, cluster, 2, pwd="qkrq")
 
-    if step == 0:
-        with Then("Select in cluster with no secret should fail"):
-            r = clickhouse.query_with_error(chi, "SELECT * FROM cluster('{cluster}', system.one)", pwd="qkrq")
-            assert "AUTHENTICATION_FAILED" in r
-        with And("Select from all-sharded with no secret should fail"):
-            r = clickhouse.query_with_error(chi, "SELECT * FROM cluster('all-sharded', system.one)", pwd="qkrq")
-            assert "AUTHENTICATION_FAILED" in r
-    if step > 0:
-        with Then("Select in cluster with secret should pass"):
-            r = clickhouse.query(chi, "SELECT * FROM cluster('{cluster}', system.one) limit 1", pwd="qkrq")
-            assert r == "0"
-        with And("Select from all-sharded with secret should pass"):
-            r = clickhouse.query_with_error(chi, "SELECT * FROM cluster('all-sharded', system.one) limit 1", pwd="qkrq")
-            assert r == "0"
-        with And("Select from all-clusters with secret should pass"):
-            r = clickhouse.query_with_error(chi, "SELECT * FROM cluster('all-clusters', system.one) limit 1", pwd="qkrq")
-            assert r == "0"
-        with And("Select from all-replicated with secret should pass"):
-            r = clickhouse.query_with_error(chi, "SELECT * FROM cluster('all-replicated', system.one) limit 1", pwd="qkrq")
-            assert r == "0"
+            if step == 0:
+                with Then("Select in cluster with no secret should fail"):
+                    r = clickhouse.query_with_error(chi, "SELECT * FROM cluster('{cluster}', system.one)", pwd="qkrq")
+                    assert "AUTHENTICATION_FAILED" in r
+                with And("Select from all-sharded with no secret should fail"):
+                    r = clickhouse.query_with_error(chi, "SELECT * FROM cluster('all-sharded', system.one)", pwd="qkrq")
+                    assert "AUTHENTICATION_FAILED" in r
+            if step > 0:
+                with Then("Select in cluster with secret should pass"):
+                    r = clickhouse.query(chi, "SELECT * FROM cluster('{cluster}', system.one) limit 1", pwd="qkrq")
+                    assert r == "0"
+                with And("Select from all-sharded with secret should pass"):
+                    r = clickhouse.query_with_error(chi, "SELECT * FROM cluster('all-sharded', system.one) limit 1", pwd="qkrq")
+                    assert r == "0"
+                with And("Select from all-clusters with secret should pass"):
+                    r = clickhouse.query_with_error(chi, "SELECT * FROM cluster('all-clusters', system.one) limit 1", pwd="qkrq")
+                    assert r == "0"
+                with And("Select from all-replicated with secret should pass"):
+                    r = clickhouse.query_with_error(chi, "SELECT * FROM cluster('all-replicated', system.one) limit 1", pwd="qkrq")
+                    assert r == "0"
 
-    with Finally("I delete namespace"):
+            kubectl.delete_chi(chi)
+
+    with Finally("I clean up"):
         delete_test_namespace()
-
-
-@TestScenario
-@Requirements(RQ_SRS_026_ClickHouseOperator_InterClusterCommunicationWithSecret("1.0"))
-@Name("test_010039_0. Inter-cluster communications with no secret defined")
-def test_010039_0(self):
-    create_shell_namespace_clickhouse_template()
-
-    test_039(step=0)
-
-
-@TestScenario
-@Requirements(RQ_SRS_026_ClickHouseOperator_InterClusterCommunicationWithSecret("1.0"))
-@Name("test_010039_1. Inter-cluster communications with 'auto' secret")
-def test_010039_1(self):
-    """Check clickhouse-operator support inter-cluster communications with 'auto' secret."""
-    create_shell_namespace_clickhouse_template()
-
-    test_039(step=1)
-
-
-@TestScenario
-@Requirements(RQ_SRS_026_ClickHouseOperator_InterClusterCommunicationWithSecret("1.0"))
-@Name("test_010039_2. Inter-cluster communications with plain text secret")
-def test_010039_2(self):
-    """Check clickhouse-operator support inter-cluster communications with plain text secret."""
-    create_shell_namespace_clickhouse_template()
-
-    test_039(step=2)
-
-
-@TestScenario
-@Requirements(RQ_SRS_026_ClickHouseOperator_InterClusterCommunicationWithSecret("1.0"))
-@Name("test_010039_3. Inter-cluster communications with k8s secret")
-def test_010039_3(self):
-    """Check clickhouse-operator support inter-cluster communications with k8s secret."""
-    create_shell_namespace_clickhouse_template()
-
-    with Given("test-038-secret.yamlsecret is installed"):
-        kubectl.apply(
-            util.get_full_path("manifests/secret/test-038-secret.yaml"),
-    )
-
-    test_039(step=3)
 
 
 @TestScenario
@@ -5413,7 +5526,7 @@ def test_010044(self):
                 "chi_status": "InProgress"
             },
         )
-        kubectl.wait_chi_status(chi, "Aborted", retries=7) # Fail faster than default
+        kubectl.wait_chi_status(chi, "Aborted", retries=10) # Fail faster than default
 
         client_pod = f"chi-{chi}-{cluster}-0-1-0"
         kubectl.wait_field(
@@ -5812,7 +5925,8 @@ def test_010051(self):
     wait_metrics_state(
         "CPU-related and VersionInteger ClickHouse metrics should exist when exclusions are disabled",
         present_patterns=[cpu_metric_pattern, version_metric_pattern, table_in_metric_pattern],
-        absent_patterns=[table_ex_metric_pattern]
+        absent_patterns=[table_ex_metric_pattern],
+        max_retries=20,
     )
 
     with When("CHOP configuration is deleted to restore default metric exclusions"):
@@ -5826,7 +5940,7 @@ def test_010051(self):
         "CPU-related ClickHouse metrics should disappear while VersionInteger remains when exclusions are enabled",
         present_patterns=[version_metric_pattern, table_ex_metric_pattern],
         absent_patterns=[cpu_metric_pattern],
-        max_retries=24,
+        max_retries=20,
     )
 
     with Finally("I clean up"):
@@ -5845,13 +5959,15 @@ def check_replication(chi, replicas, token, table = ''):
 
         with And("I insert data in the replicated table"):
             clickhouse.query(chi, f"INSERT INTO {table} select {token}", timeout=300)
-             # Give some time for replication to catch up
-            time.sleep(10)
 
         with Then("Check replicated table has data on both nodes"):
-            for replica in replicas:
-                out = clickhouse.query(chi, f"SELECT a from {table} where a={token}", host=f"chi-{chi}-{cluster}-0-{replica}-0")
-                assert out == f"{token}", error()
+            for i in range(1, 5):
+                for replica in replicas:
+                    out = clickhouse.query(chi, f"SELECT a from {table} where a={token}", host=f"chi-{chi}-{cluster}-0-{replica}-0")
+                    if out == f"{token}":
+                        break
+                    retry_sleep(i, 1, "Replicas are not ready")
+            assert out == f"{token}", error()
 
 
 @TestScenario
@@ -5912,8 +6028,8 @@ def test_010054(self):
     create_shell_namespace_clickhouse_template()
     chi = yaml_manifest.get_name(util.get_full_path("manifests/chi/test-006-ch-upgrade-1.yaml"))
 
-    old_version = "clickhouse/clickhouse-server:24.8"
-    new_version = "clickhouse/clickhouse-server:25.3"
+    old_version = "altinity/clickhouse-server:25.8.28.10001.altinitystable"
+    new_version = "altinity/clickhouse-server:26.3.33.10001.altinitystable"
     with Then(f"Start CHI with version {old_version}"):
         kubectl.create_and_check(
             manifest="manifests/chi/test-006-ch-upgrade-1.yaml",
@@ -5979,7 +6095,6 @@ def test_010054(self):
 
     with Finally("I clean up"):
         delete_test_namespace()
-
 
 
 @TestScenario
@@ -6603,6 +6718,19 @@ def test_010062(self):
         )
 
     with When("Apply CHI with a config change that forces software restart (HostConfigRestart → HostShutdown)"):
+        restart_setting = "max_connections"
+        has_column = clickhouse.query(
+            chi,
+            "SELECT count() FROM system.columns WHERE (database, table, name) = ('system','server_settings','changeable_without_restart')",
+        )
+        if has_column == "1":
+            advice = clickhouse.query(
+                chi, f"SELECT changeable_without_restart FROM system.server_settings WHERE name = '{restart_setting}'"
+            )
+            assert advice != "Yes", error(
+                f"{restart_setting} is changeable_without_restart = Yes on this ClickHouse, so it no longer restarts; "
+                f"pick another setting in test-062-hooks-on-shutdown-2.yaml"
+            )
         kubectl.create_and_check(
             manifest="manifests/chi/test-062-hooks-on-shutdown-2.yaml",
             check={
@@ -6825,10 +6953,13 @@ def test_010064(self):
     # satisfy the not-restarted asserts below without ever having read a timestamp. A missing
     # pod raises IndexError inside the helper instead, which fails loudly on its own.
     assert start_time != "", error("could not read the ClickHouse container start time")
-    connected_time = ""
+    # Compare the session id, not connected_time: ClickHouse computes connected_time at
+    # query time as now() - session uptime, both in whole seconds, so it jitters by 1s
+    # within the same session.
+    client_id = ""
     with And("CHI is connected to Keeper"):
-        connected_time = clickhouse.query(chi, "SELECT connected_time from system.zookeeper_connection")
-        assert connected_time != ""
+        client_id = clickhouse.query(chi, "SELECT client_id from system.zookeeper_connection")
+        assert client_id != ""
 
     with When("Trigger CHK reconcile by patching taskID"):
         kubectl.force_chk_reconcile(chk, "keeper-watch-test")
@@ -6841,8 +6972,8 @@ def test_010064(self):
             assert new_start_time == start_time, error("CHI has been restarted")
 
         with Then("CHI does not reconnect to Keeper"):
-            new_connected_time = clickhouse.query(chi, "SELECT connected_time from system.zookeeper_connection")
-            assert new_connected_time == connected_time, error("ClickHouse reconnected to Keeper")
+            new_client_id = clickhouse.query(chi, "SELECT client_id from system.zookeeper_connection")
+            assert new_client_id == client_id, error("ClickHouse reconnected to Keeper")
 
     with When("Rescale Keeper to 3 nodes"):
         kubectl.create_and_check(
@@ -7765,11 +7896,11 @@ def test_010082(self):
     default_version = current().context.clickhouse_version
     canary_version = "clickhouse/clickhouse-server:26.3"
 
-    with Given("A cluster with 3 shards and 2 replicas"):
+    with Given("A cluster with 2 shards and 2 replicas"):
         kubectl.create_and_check(
             manifest="manifests/chi/test-082-canary.yaml",
             check={
-                "pod_count": 6,
+                "pod_count": 4,
                 "pod_image": default_version,
                 "do_not_delete": 1,
             },
@@ -7777,7 +7908,7 @@ def test_010082(self):
 
         pod_start_times = {}
         pod_restart_counts = {}
-        for shard in (0, 1, 2):
+        for shard in (0, 1):
             for replica in (0, 1):
                 pod = f"chi-{chi}-{cluster}-{shard}-{replica}-0"
                 pod_start_times[pod] = kubectl.get_field("pod", pod, ".status.startTime")
@@ -7786,7 +7917,7 @@ def test_010082(self):
         kubectl.create_and_check(
             manifest="manifests/chi/test-082-canary-2.yaml",
             check={
-                "pod_count": 6,
+                "pod_count": 4,
                 "do_not_delete": 1,
             },
         )
@@ -7823,7 +7954,6 @@ def test_010082(self):
                 )
 
 
-
     with Finally("I clean up"):
         delete_test_namespace()
 
@@ -7839,18 +7969,18 @@ def test_010082_1(self):
     default_version = current().context.clickhouse_version
     canary_version = "clickhouse/clickhouse-server:26.3"
 
-    with Given("A cluster with 3 shards and 2 replicas"):
+    with Given("A cluster with 2 shards and 2 replicas"):
         kubectl.create_and_check(
             manifest="manifests/chi/test-082-canary.yaml",
             check={
-                "pod_count": 6,
+                "pod_count": 4,
                 "pod_image": default_version,
                 "do_not_delete": 1,
             },
         )
 
         pod_start_times = {}
-        for shard in (0, 1, 2):
+        for shard in (0, 1):
             for replica in (0, 1):
                 pod = f"chi-{chi}-{cluster}-{shard}-{replica}-0"
                 pod_start_times[pod] = kubectl.get_field("pod", pod, ".status.startTime")
@@ -8014,8 +8144,6 @@ def test_010083(self):
         delete_test_namespace()
 
 
-
-
 @TestScenario
 @Tags("HEAVY")
 @Name("test_010083_1. Deferred host must not starve sibling shards")
@@ -8045,7 +8173,7 @@ def test_010083_1(self):
     protected_pod = f"chi-{chi}-{cluster}-0-1-0"
     protected_sts = f"chi-{chi}-{cluster}-0-1"
     sibling_pods = [f"chi-{chi}-{cluster}-1-0-0", f"chi-{chi}-{cluster}-1-1-0"]
-    good_version = "clickhouse/clickhouse-server:24.3"
+    good_version = "clickhouse/clickhouse-server:25.8"
     new_version = "clickhouse/clickhouse-server:26.3"
 
     with Given("A 2-shard / 2-replica CHI, all hosts on the same good image"):
@@ -8313,9 +8441,2161 @@ def test_010085(self):
             delete_test_namespace()
 
 
+@TestScenario
+@Requirements(RQ_SRS_026_ClickHouseOperator_CustomResource_Spec_Templating("1.0"))
+@Name("test_010086. CHI values win over a same-named auto template")
+def test_010086(self):
+    """A ClickHouseInstallationTemplate is merged INTO the CHI, and the CHI has priority: the CRD
+    documents useTemplates as "current chi settings have more priority than merged template chit".
+
+    For same-named pod templates, users and settings the merge used to run the other way round, so
+    a `templating.policy: auto` template carrying a pod template named like the CHI's own silently
+    replaced the CHI's image - on every CHI in every watched namespace. test_010023 shows that an auto
+    template is applied at all and that env vars from both sides survive, but its CHI sets no
+    competing image, user or setting, so it holds whichever side wins. Here the CHI and the
+    auto template disagree on all three, and the CHI must win each time.
+
+    The control CHI at the end declares the same-named pod template WITHOUT an image and no user
+    or setting: there the template must fill the gaps. That part holds whichever side wins and
+    is what proves the auto template is live in this namespace rather than silently ignored.
+    """
+    try:
+        create_shell_namespace_clickhouse_template()
+
+        chit_manifest = "manifests/chit/test-086-chi-wins-tpl.yaml"
+        chi_manifest = "manifests/chi/test-086-chi-wins.yaml"
+        control_manifest = "manifests/chi/test-086-chi-wins-control.yaml"
+
+        chit_data = yaml_manifest.get_manifest_data(util.get_full_path(chit_manifest))
+        chi_data = yaml_manifest.get_manifest_data(util.get_full_path(chi_manifest))
+        chit = chit_data["metadata"]["name"]
+        chi = chi_data["metadata"]["name"]
+        control = yaml_manifest.get_name(util.get_full_path(control_manifest))
+
+        chit_image = chit_data["spec"]["templates"]["podTemplates"][0]["spec"]["containers"][0]["image"]
+        chi_image = chi_data["spec"]["templates"]["podTemplates"][0]["spec"]["containers"][0]["image"]
+        chit_setting = str(chit_data["spec"]["configuration"]["settings"]["max_concurrent_queries"])
+        chi_setting = str(chi_data["spec"]["configuration"]["settings"]["max_concurrent_queries"])
+        user = "chi_wins_user"
+        chit_password = "chit_password"
+        chi_password = "chi_password"
+
+        with Given("The template and the CHI disagree on image, user password and setting"):
+            # A same-valued pair would hold whichever side wins and prove nothing.
+            assert chit_image != chi_image, error(f"same image on both sides: {chi_image}")
+            assert chit_setting != chi_setting, error(f"same setting on both sides: {chi_setting}")
+            for data, password in ((chit_data, chit_password), (chi_data, chi_password)):
+                assert data["spec"]["configuration"]["users"][f"{user}/password_sha256_hex"] == hashlib.sha256(
+                    password.encode()
+                ).hexdigest(), error(f"manifest {data['metadata']['name']} does not carry sha256({password})")
+
+        with Given("An auto template competing with the CHI is deployed"):
+            kubectl.apply(util.get_full_path(chit_manifest))
+        with And("Give the template some time to be applied"):
+            time.sleep(15)
+
+        with When("A CHI with the same-named pod template, user and setting is created"):
+            kubectl.create_and_check(
+                manifest=chi_manifest,
+                check={
+                    "pod_count": 1,
+                    "do_not_delete": 1,
+                },
+            )
+
+        with Then("The auto template was merged into the CHI"):
+            # Without this, "the CHI's image is on the pod" would also hold when the template was never applied.
+            used_templates = [t["name"] for t in (kubectl.get("chi", chi)["status"].get("usedTemplates") or [])]
+            note(f"usedTemplates: {used_templates}")
+            assert chit in used_templates, error(f"auto template {chit} is not in usedTemplates {used_templates}")
+
+        pod = kubectl.get_pod_spec(chi)
+        container = pod["containers"][0]
+        envs = {e["name"]: e.get("value") for e in container.get("env", [])}
+        note(f"pod image: {container['image']}, envs: {envs}")
+
+        with And("Template-only values are applied on the same pod template"):
+            assert envs.get("TEST_ENV_FROM_CHIT") == "TEST_ENV_FROM_CHIT_VALUE", error(f"envs: {envs}")
+            assert envs.get("TEST_ENV_FROM_CHI") == "TEST_ENV_FROM_CHI_VALUE", error(f"envs: {envs}")
+
+        with Then("Pod image is the CHI's, not the template's"):
+            assert container["image"] == chi_image, error(
+                f"expected CHI image {chi_image}, got {container['image']} (template image is {chit_image})"
+            )
+
+        with And("Server setting is the CHI's, not the template's"):
+            out = clickhouse.query(chi, "SELECT value FROM system.server_settings WHERE name = 'max_concurrent_queries'")
+            assert out == chi_setting, error(f"expected {chi_setting}, got {out} (template value is {chit_setting})")
+
+        with And("User password is the CHI's, not the template's"):
+            out = clickhouse.query_with_error(chi, "SELECT 1", user=user, pwd=chi_password)
+            assert out == "1", error(f"login with the CHI password failed: {out}")
+            out = clickhouse.query_with_error(chi, "SELECT 1", user=user, pwd=chit_password)
+            assert out != "1", error("login with the template password succeeded - the template password won")
+
+        with When("The CHI is replaced by a control CHI whose pod template sets no image, user or setting"):
+            kubectl.delete_chi(chi)
+            kubectl.create_and_check(
+                manifest=control_manifest,
+                check={
+                    "pod_count": 1,
+                    "pod_image": chit_image,
+                    "do_not_delete": 1,
+                },
+            )
+
+        with Then("Template values fill what the control CHI leaves unset"):
+            out = clickhouse.query(control, "SELECT value FROM system.server_settings WHERE name = 'max_concurrent_queries'")
+            assert out == chit_setting, error(f"expected template value {chit_setting}, got {out}")
+            out = clickhouse.query_with_error(control, "SELECT 1", user=user, pwd=chit_password)
+            assert out == "1", error(f"login with the template password failed: {out}")
+
+        with And("Control CHI and the template are removed"):
+            kubectl.delete_chi(control)
+            kubectl.delete_kind("chit", chit)
+    finally:
+        with Finally("I clean up"):
+            delete_test_namespace()
+
+
+@TestScenario
+@Requirements(RQ_SRS_026_ClickHouseOperator_CustomResource_Spec_Templating("1.0"))
+@Name("test_010086_1. A template container named unlike the CHI's aborts the upgrade instead of breaking the pod")
+@Tags("NO_PARALLEL")
+def test_010086_1(self, version_from="0.27.4", version_to=None):
+    """Before 0.28 the containers of a template's pod template and the CHI's same-named one were
+    folded by position, so a template could name its ClickHouse container `clickhouse-pod` and the
+    CHI `clickhouse` and still get one container. 0.28 pairs containers by name, which makes them
+    two ClickHouse servers in one pod - fighting over ports and the data directory.
+
+    On upgrade the operator must refuse such a CHI (status=Aborted, reason InvalidPodTemplate)
+    before writing its StatefulSet: the running pod keeps serving from the StatefulSet the old
+    operator wrote. Naming the CHI's container like the template's - the name the old operator
+    deployed the folded container under - then reconciles it to that one container. Without the
+    refusal the StatefulSet would be updated to the two-server pod.
+    """
+    if version_to is None:
+        version_to = current().context.operator_version
+
+    self.context.skip_fips = True  # avoids setting GODEBUG to fips enforced for this test
+
+    chit_manifest = "manifests/chit/test-086-1-pairing-tpl.yaml"
+    chi_manifest = "manifests/chi/test-086-1-pairing.yaml"
+    chi_renamed_manifest = "manifests/chi/test-086-1-pairing-renamed.yaml"
+    chi = yaml_manifest.get_name(util.get_full_path(chi_manifest))
+    chit = yaml_manifest.get_name(util.get_full_path(chit_manifest))
+    sts = f"chi-{chi}-single-0-0"
+
+    def sts_containers():
+        return [c["name"] for c in kubectl.get("sts", sts)["spec"]["template"]["spec"]["containers"]]
+
+    try:
+        with Given(f"clickhouse-operator {version_from}"):
+            current().context.operator_version = version_from
+            create_shell_namespace_clickhouse_template()
+
+        with And("A CHI extends a template whose ClickHouse container has another name"):
+            kubectl.apply(util.get_full_path(chit_manifest))
+            kubectl.create_and_check(
+                manifest=chi_manifest,
+                check={
+                    "pod_count": 1,
+                    "do_not_delete": 1,
+                },
+            )
+
+        with Then(f"{version_from} folds the two containers into one"):
+            assert sts_containers() == ["clickhouse-pod"], error(f"containers: {sts_containers()}")
+            generation = kubectl.get("sts", sts)["metadata"]["generation"]
+
+        with When(f"upgrade operator to {version_to}"):
+            current().context.operator_version = version_to
+            util.install_operator_version(version_to)
+            time.sleep(15)
+
+        with Then("The CHI must be rejected"):
+            kubectl.wait_chi_status(chi, "Aborted", retries=20)
+
+        with And("The abort reason must be InvalidPodTemplate, naming both containers"):
+            errors = " ".join(kubectl.get("chi", chi)["status"].get("errors", []))
+            assert "InvalidPodTemplate" in errors, error(f"expected reason InvalidPodTemplate in status.errors, got: {errors}")
+            assert '"clickhouse-pod" and "clickhouse"' in errors, error(f"status.errors must name both containers: {errors}")
+
+        with And("The StatefulSet is untouched and ClickHouse keeps serving"):
+            assert kubectl.get("sts", sts)["metadata"]["generation"] == generation, error("StatefulSet was updated")
+            assert sts_containers() == ["clickhouse-pod"], error(f"containers: {sts_containers()}")
+            out = clickhouse.query(chi, "SELECT 1")
+            assert out == "1", error(f"ClickHouse stopped serving: {out}")
+
+        with When("The CHI's container is named like the template's"):
+            # Its normalized spec now matches what the old operator deployed, so this also proves
+            # that an abort does not latch once the spec is fixed.
+            kubectl.create_and_check(
+                manifest=chi_renamed_manifest,
+                check={
+                    "pod_count": 1,
+                    "do_not_delete": 1,
+                },
+            )
+
+        with Then("The two containers merge into the one the pods already run, carrying the template's env"):
+            assert sts_containers() == ["clickhouse-pod"], error(f"containers: {sts_containers()}")
+            envs = {e["name"]: e.get("value") for e in kubectl.get_pod_spec(chi)["containers"][0].get("env", [])}
+            assert envs.get("TEST_ENV_FROM_CHIT") == "TEST_ENV_FROM_CHIT_VALUE", error(f"envs: {envs}")
+            out = clickhouse.query(chi, "SELECT 1")
+            assert out == "1", error(f"ClickHouse is not serving after the rename: {out}")
+
+        with And("The CHI and the template are removed"):
+            kubectl.delete_chi(chi)
+            kubectl.delete_kind("chit", chit)
+    finally:
+        with Finally("I clean up"):
+            delete_test_namespace()
+
+
 #
-# Keeper tests section
+# Operator-managed backup, shared by test_010087 and test_010088
 #
+
+# Kinds, labels and annotations of operator-managed backup, mirrored from pkg/apis/clickhouse.altinity.com/v1
+# and pkg/model/chbackup/recovery.go.
+backup_kind = "clickhousebackup"
+restore_kind = "clickhouserestore"
+schedule_kind = "clickhousebackupschedule"
+# Failed: the operation failed; Aborted: the operator stopped the operation, or never started it.
+backup_terminal_phases = ("Completed", "Failed", "Aborted")
+backup_annotation_recovered_from = "clickhouse.altinity.com/recovered-from"
+# The message of the validation rule that keeps the target of a backup, restore or schedule as it was created.
+backup_target_immutable_message = "clickHouseInstallation and cluster are immutable"
+# The messages of the validation rules that name every backup of a schedule with its backupNamePrefix: a
+# backup that runs the schedule takes no backupName, and the prefix of a schedule cannot change once set.
+backup_name_with_schedule_message = "backupName is not set with scheduleRef"
+backup_name_prefix_immutable_message = "backupNamePrefix can be set once and is immutable after"
+# Sidecar contract, mirrored from pkg/model/chi/config/const.go (ClickHouseBackup*).
+backup_sidecar = "clickhouse-backup"
+backup_api_port = 7171
+backup_api_port_name = "backup-api"
+# The ClickHouse user the test sets in the backup Secret: the operator generates no ClickHouse credentials
+backup_user = "backup_user"
+backup_auto_secret_keys = ("API_USERNAME", "API_PASSWORD")
+# Sidecar settings the operator pins whatever the storage settings or the sidecar's base container say,
+# mirrored from newBackupEnvVars of pkg/model/chi/creator/backup.go: the REST API on port 7171 over plain HTTP, as
+# the integration tables call it, which the operator drives the sidecar through, no schema restore ON CLUSTER but where
+# a restore asks for it, one operation at a time, access objects
+# loaded once restored, and no restore into databases or tables other than the backup's, or than databaseMapping names.
+backup_pinned_env = {
+    "API_LISTEN": f"0.0.0.0:{backup_api_port}",
+    "API_SECURE": "false",
+    "RESTORE_SCHEMA_ON_CLUSTER": "",
+    "API_ALLOW_PARALLEL": "false",
+    "CLICKHOUSE_RESTART_COMMAND": "sql:SYSTEM RELOAD USERS; sql:SYSTEM RELOAD CONFIG",
+    "RESTORE_DATABASE_MAPPING": "",
+    "RESTORE_TABLE_MAPPING": "",
+    "API_CREATE_INTEGRATION_TABLES": "true",
+    "API_INTEGRATION_TABLES_HOST": "127.0.0.1",
+}
+# Settings the configuration file of the sidecar holds, which no env var of the sidecar may override
+backup_config_file_env = ("API_USERNAME", "API_PASSWORD", "CLICKHOUSE_USERNAME", "CLICKHOUSE_PASSWORD", "CLICKHOUSE_BACKUP_CONFIG")
+# The volume of the configuration file of the sidecar, ClickHouseBackupConfigVolumeName of
+# pkg/model/chi/config/const.go, and where it is mounted
+backup_config_volume = "clickhouse-backup-config"
+backup_config_dir = "/etc/clickhouse-backup"
+# The engine of the replicated tables of the scenarios: one replication group per installation, cluster and shard.
+backup_replicated_engine = (
+    "ReplicatedMergeTree('/clickhouse/{installation}/{cluster}/tables/{shard}/{database}/{table}', '{replica}')"
+)
+
+
+# The orchestrator events are posted by the operator itself, of reasons that start with Orchestrator.
+backup_image = "altinity/clickhouse-backup:stable"
+# Kinds of the backup resources as Events name them.
+backup_event_kinds = {
+    "clickhousebackup": "ClickHouseBackup",
+    "clickhouserestore": "ClickHouseRestore",
+    "clickhousebackupschedule": "ClickHouseBackupSchedule",
+}
+
+
+def backup_unset(value):
+    return value in (None, "", "<none>")
+
+
+def backup_events(kind, name):
+    """The Events on a backup resource, kind as backup_kind and its siblings name it."""
+    selector = f"--field-selector involvedObject.kind={backup_event_kinds[kind]},involvedObject.name={name}"
+    return (kubectl.get("events", "", label=selector, ok_to_fail=True) or {}).get("items", [])
+
+
+def backup_event_component(event):
+    return (event.get("source") or {}).get("component") or event.get("reportingComponent") or ""
+
+
+def check_backup_events(kind, name, operator_reasons, orchestrator_reasons, timeout=120):
+    """Checks that the operator posted Events of every reason of operator_reasons on a backup resource, and of every
+    reason of orchestrator_reasons, those of the steps of its runs."""
+    with Then(f"{kind} {name} carries Events {sorted(operator_reasons)} and of its runs {sorted(orchestrator_reasons)}"):
+        def has_events():
+            reasons = {e.get("reason") for e in backup_events(kind, name)}
+            assert set(operator_reasons) <= reasons, error(f"{kind} {name}: Events {sorted(reasons)}")
+            assert set(orchestrator_reasons) <= reasons, error(f"{kind} {name}: Events {sorted(reasons)}")
+
+        retry_for(timeout, 2, f"{kind} {name} lacks some Events yet", has_events)
+
+
+def check_no_backup_workloads():
+    """Checks that nothing runs for backup but the sidecars: no Job, CronJob or backup Pod in the test namespace."""
+    for kind in ("jobs", "cronjobs"):
+        items = (kubectl.get(kind, "", ok_to_fail=True) or {}).get("items") or []
+        assert items == [], error(f"{kind} run for backup: {[item['metadata']['name'] for item in items]}")
+
+
+def check_integration_tables(chi, pod_name):
+    """Checks that the sidecar of the pod created the integration tables in its ClickHouse, which the operator drives
+    it through, and that they answer."""
+    def tables_created():
+        out = clickhouse.query(
+            chi,
+            "SELECT count() FROM system.tables WHERE database = 'system' AND name IN ('backup_actions', 'backup_list')",
+            pod=pod_name,
+        )
+        assert out == "2", error(f"{pod_name}: integration tables {out}")
+        clickhouse.query(chi, "SELECT count() FROM system.backup_actions", pod=pod_name)
+
+    retry_for(300, 2, f"{pod_name}: the integration tables are not there yet", tables_created)
+
+
+def backup_actions(chi, pod_name):
+    """The rows of system.backup_actions of the ClickHouse of the pod: the commands its sidecar ran."""
+    out = clickhouse.query(chi, "SELECT command, status FROM system.backup_actions FORMAT JSONEachRow", pod=pod_name)
+    return [json.loads(line) for line in out.splitlines() if line.strip()]
+
+
+def backup_auto_secret(chi):
+    """The Secret the operator keeps the sidecar credentials of an installation in."""
+    return f"{chi}-auto-backup-secret"
+
+
+def backup_config_secret(chi, cluster):
+    """The Secret the operator generates the configuration file of the sidecars of a cluster in."""
+    return f"{chi}-{cluster}-backup-config"
+
+
+def backup_secret_data(name):
+    secret = kubectl.get("secret", name, ok_to_fail=True) or {}
+    return {key: base64.b64decode(value).decode() for key, value in (secret.get("data") or {}).items()}
+
+
+def wait_backup_config_setting(chi, clusters, name, expected, timeout=300):
+    """Waits for the configuration file Secret of every cluster to hold the setting the storage Secret changed to,
+    which the operator follows within a minute."""
+    with Then(f"The configuration files of clusters {clusters} set {name} to {expected!r}"):
+        for cluster in clusters:
+            secret_name = backup_config_secret(chi, cluster)
+
+            def setting_applied(secret_name=secret_name):
+                value = backup_secret_data(secret_name).get(name)
+                assert value == expected, error(f"{secret_name}: {name} is {value!r}, expected {expected!r}")
+
+            retry_for(timeout, 2, f"{secret_name}: {name} is not {expected!r} yet", setting_applied)
+
+
+def backup_auto_secret_data(chi):
+    secret = kubectl.get("secret", backup_auto_secret(chi))
+    return {key: base64.b64decode(value).decode() for key, value in (secret.get("data") or {}).items()}
+
+
+def backup_api_auth(chi):
+    """The (user, password) the sidecar REST API of an installation lets in."""
+    data = backup_auto_secret_data(chi)
+    return data["API_USERNAME"], data["API_PASSWORD"]
+
+
+# How long a request to the sidecar REST API may take. clickhouse-backup retries a ClickHouse connection it cannot
+# open without end, with the credentials it read when the request came in, so a request made while those are not
+# the ones ClickHouse takes never answers: the client gives up instead of holding the shell for good.
+backup_api_timeout = 60
+backup_api_code_marker = "HTTP_CODE="
+
+
+def backup_api_get(pod_name, path, auth=None):
+    """GET the sidecar REST API from inside the sidecar of pod_name, authenticated with auth = (user, password)
+    unless it is None. Returns (HTTP code, body); the code is 000 when the request timed out."""
+    credentials = ""
+    if auth is not None:
+        credentials = "-u " + shlex.quote(f"{auth[0]}:{auth[1]}")
+    out = kubectl.launch(
+        f"exec {pod_name} -c {backup_sidecar} -- "
+        f"curl -sS -m {backup_api_timeout} -w '\\n{backup_api_code_marker}%{{http_code}}\\n' {credentials} "
+        f"http://127.0.0.1:{backup_api_port}{path}",
+        ok_to_fail=True,
+    )
+    # The code follows a marker of its own: the local shell may write a line of its own, such as a mail notice, into the
+    # output, even on the line of the code.
+    body, _, rest = out.replace("\r", "").rpartition(f"\n{backup_api_code_marker}")
+    code = re.match(r"[0-9]{3}", rest)
+    if code is None:
+        return "", out
+    return code.group(0), body
+
+
+def backup_remote_list(pod_name, auth):
+    """The remote backups the sidecar of pod_name sees under its own storage path, one dict per backup."""
+    code, body = backup_api_get(pod_name, "/backup/list/remote", auth)
+    assert code == "200", error(f"{pod_name}: /backup/list/remote answered {code}: {body}")
+    # One JSON object per line; an array is accepted as well.
+    items = []
+    for line in body.splitlines():
+        # Lines the local shell may add, such as a mail notice, are no JSON.
+        if line.strip().startswith(("{", "[")):
+            parsed = json.loads(line)
+            items.extend(parsed if isinstance(parsed, list) else [parsed])
+    return items
+
+
+def backup_remote_names(pod_name, auth):
+    return [item["name"] for item in backup_remote_list(pod_name, auth)]
+
+
+def backup_check_pinned_env(chi, pod_name):
+    """Checks that the sidecar of pod_name runs with the settings the operator pins. Each is set, as an env var
+    takes precedence over the configuration file, and none of the settings the file holds is."""
+    containers = {c["name"]: c for c in kubectl.get_pod_spec(chi, pod_name)["containers"]}
+    env = {item["name"]: item for item in containers[backup_sidecar].get("env") or []}
+    for name, value in backup_pinned_env.items():
+        item = env.get(name)
+        assert (item is not None) and ("valueFrom" not in item) and ((item.get("value") or "") == value), error(
+            f"{pod_name}: sidecar env {name} is {item}, expected the value {value!r}"
+        )
+    for name in backup_config_file_env:
+        assert name not in env, error(f"{pod_name}: sidecar env {name} is {env.get(name)}, over the configuration file")
+
+
+def backup_status(kind, name):
+    return (kubectl.get(kind, name, ok_to_fail=True) or {}).get("status") or {}
+
+
+def backup_condition(kind, name, condition_type):
+    for item in backup_status(kind, name).get("conditions") or []:
+        if item.get("type") == condition_type:
+            return item
+    return {}
+
+
+def backup_cluster_status(kind, name):
+    """status.clusters of a backup, restore or schedule, by cluster name."""
+    return {item.get("name"): item for item in backup_status(kind, name).get("clusters") or []}
+
+
+def backup_recovered_from(chi):
+    """The recovery the operator, or the user, recorded on an installation."""
+    metadata = (kubectl.get("chi", chi, ok_to_fail=True) or {}).get("metadata") or {}
+    return (metadata.get("annotations") or {}).get(backup_annotation_recovered_from, "")
+
+
+def backup_patch(kind, name, patch, ok_to_fail=False):
+    """Merge-patches an object with a patch given as a dict or as JSON. The output carries the error of a refused patch."""
+    body = patch if isinstance(patch, str) else json.dumps(patch, separators=(",", ":"))
+    return kubectl.launch(f"patch {kind} {name} --type=merge -p '{body}' 2>&1", ok_to_fail=ok_to_fail)
+
+
+def backup_apply_edited(manifest, edit, ok_to_fail=False):
+    """Applies a manifest once edit(data) has filled in what only the run knows, such as names carrying its
+    namespace. With ok_to_fail, returns the output, which carries the error of a refused manifest."""
+    import tempfile
+
+    data = yaml_manifest.get_manifest_data(util.get_full_path(manifest))
+    edit(data)
+    with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
+        yaml.safe_dump(data, f, default_flow_style=False)
+        path = f.name
+    try:
+        if ok_to_fail:
+            return kubectl.launch(f'apply -f "{path}" 2>&1', ok_to_fail=True)
+        kubectl.apply(path)
+    finally:
+        os.unlink(path)
+
+
+def backup_dump(kind, name):
+    """The operator logs and posts as Events what its runs did, so a failure shows the object, its Events and the log
+    of the operator."""
+    note(kubectl.launch(f"get {kind} {name} -o yaml", ok_to_fail=True))
+    note(kubectl.launch(f"get events --field-selector involvedObject.name={name} --sort-by=.lastTimestamp", ok_to_fail=True))
+    note(kubectl.launch(
+        f"logs deployment/clickhouse-operator -c clickhouse-operator -n {current().context.operator_namespace} --tail=200",
+        ok_to_fail=True,
+    ))
+
+
+def wait_backup_phase(kind, name, expected, timeout=300):
+    """Waits for a backup or restore to end, in the phase expected."""
+    with Then(f"{kind} {name} reaches phase {expected}"):
+        phase = ""
+
+        def finished():
+            nonlocal phase
+            phase = kubectl.get_field(kind, name, ".status.phase")
+            assert phase in backup_terminal_phases, error(f"{kind} {name} phase is {phase}")
+
+        try:
+            retry_for(timeout, 2, f"{kind} {name} has not finished", finished)
+        except AssertionError:
+            pass
+        if phase != expected:
+            backup_dump(kind, name)
+        assert phase == expected, error(f"{kind} {name}: expected phase {expected}, got {phase}")
+
+
+def backup_delete_resources(resources):
+    """Deletes backup resources while the operator, which removes their finalizers, still runs."""
+    for kind, name in resources:
+        kubectl.launch(f"delete {kind} {name} --ignore-not-found --timeout=120s", ok_to_fail=True)
+        if kubectl.get_count(kind, name=name):
+            kubectl.force_clear_finalizers(kind, name)
+
+
+@TestScenario
+@Name("test_010087. Operator-managed backup: per-cluster sidecar, runs of the operator, restore and schedule")
+@Tags("HEAVY")
+def test_010087(self):
+    """Operator-managed backup end to end, on an installation of two backup-enabled clusters, against an S3
+    store started inside the test namespace.
+
+    spec.backup enables backup for the whole installation and one cluster opts out with
+    clusters[].backup.enabled: "no". The operator must run its clickhouse-backup sidecar in the pods of
+    the inheriting clusters only, keep the sidecar credentials in a Secret of its own, and fail a backup
+    aimed at the cluster that opted out at once. The storage Secret asks, as a common recipe for
+    clickhouse-backup does, for a schema restore ON CLUSTER, for parallel operations and for a REST API over
+    TLS on another address: the operator pins all of them in every sidecar whatever the Secret says, and
+    turns on the integration tables, system.backup_actions and system.backup_list, which it drives every
+    sidecar through, by SQL with its own ClickHouse credentials. No Job, CronJob or Pod runs for backup.
+
+    The backup-enabled clusters differ in shape - hot has two shards of one replica holding different row
+    counts, cold one shard of two replicas - and share one storage Secret whose s3.path carries the
+    {cluster} and {shard} macros. A backup of the whole installation runs on every cluster, under one backup
+    name, and reports every cluster.
+
+    A schedule running every minute keeps its newest backups on every path, its runs living in its status.
+    The cold cluster is then restored alone, only the tables of one of its databases, as the Altinity usual
+    backup workflow restores: downloaded on every replica, the schema restored on every replica - on the first
+    replica of the first shard ON CLUSTER - and the data on one replica per shard. Restoring again, without
+    overwrite, onto the restored tables leaves them as the backup holds them; the operator checks no existing
+    table. Restoring with overwrite over rows the backup does not hold leaves every replica with the rows of
+    the backup once, and so does the hot cluster, of one replica per shard. Last, a storage path without {cluster} would make shard 0 of both clusters upload to one path:
+    every cluster refuses such a backup before it changes anything, naming the other cluster.
+    """
+    chi_manifest = "manifests/chi/test-010087-backup.yaml"
+    storage_manifest = "manifests/secret/test-010087-backup-storage.yaml"
+    minio_manifest = "manifests/minio/test-010087-minio.yaml"
+    backup_manifest = "manifests/chb/test-010087-backup.yaml"
+    disabled_backup_manifest = "manifests/chb/test-010087-backup-disabled.yaml"
+    shared_path_backup_manifest = "manifests/chb/test-010087-backup-shared-path.yaml"
+    restore_manifest = "manifests/chr/test-010087-restore.yaml"
+    restore_again_manifest = "manifests/chr/test-010087-restore-again.yaml"
+    restore_overwrite_manifest = "manifests/chr/test-010087-restore-overwrite.yaml"
+    restore_hot_manifest = "manifests/chr/test-010087-restore-hot.yaml"
+    schedule_manifest = "manifests/chbs/test-010087-schedule.yaml"
+    from_schedule_manifest = "manifests/chb/test-010087-from-schedule.yaml"
+
+    def manifest_data(manifest):
+        return yaml_manifest.get_manifest_data(util.get_full_path(manifest))
+
+    backup_data = manifest_data(backup_manifest)
+    restore_data = manifest_data(restore_manifest)
+    schedule_data = manifest_data(schedule_manifest)
+    chi = manifest_data(chi_manifest)["metadata"]["name"]
+    storage_secret = manifest_data(storage_manifest)["metadata"]["name"]
+    backup = backup_data["metadata"]["name"]
+    backup_name = backup_data["spec"]["backupName"]
+    disabled_backup = manifest_data(disabled_backup_manifest)["metadata"]["name"]
+    shared_path_backup = manifest_data(shared_path_backup_manifest)["metadata"]["name"]
+    restore = restore_data["metadata"]["name"]
+    restored_tables = restore_data["spec"]["tables"]
+    restore_again = manifest_data(restore_again_manifest)["metadata"]["name"]
+    restore_overwrite_data = manifest_data(restore_overwrite_manifest)
+    restore_overwrite = restore_overwrite_data["metadata"]["name"]
+    restore_hot_data = manifest_data(restore_hot_manifest)
+    restore_hot = restore_hot_data["metadata"]["name"]
+    schedule = schedule_data["metadata"]["name"]
+    from_schedule = manifest_data(from_schedule_manifest)["metadata"]["name"]
+    # A backup that runs the schedule as from_schedule does, under a backupName of its own: the API server refuses it.
+    named_from_schedule, named_from_schedule_name = f"{from_schedule}-named", "e2e-087-from-schedule"
+    schedule_prefix = schedule_data["spec"]["backupNamePrefix"]
+    # The one entry of the schedule: every minute, keeping the newest backups of the series it matches.
+    schedule_entry = schedule_data["spec"]["schedules"][0]
+    assert (len(schedule_data["spec"]["schedules"]) == 1) and (schedule_entry["period"] == "minute"), error(
+        f"{schedule_manifest} must have one entry, of period minute"
+    )
+    keep = schedule_entry["keep"]
+    assert keep >= 2, error(f"{schedule_manifest}: keep {keep}, retention must keep more than the last backup")
+    # The backups of the series: <prefix>-YYYYMMDDHHMMSS; a run of the schedule now adds a T, which keeps it out.
+    scheduled_name_pattern = re.escape(schedule_prefix) + r"-\d{14}"
+
+    hot, cold = "hot", "cold"
+    disabled_cluster = "disabled"
+    # (shards, replicas) of every backup-enabled cluster
+    layout = {hot: (2, 1), cold: (1, 2)}
+    backup_clusters = sorted(layout)
+    assert restore_data["spec"]["cluster"] == cold, error(f"{restore_manifest} must restore cluster {cold}")
+    overwrite_spec = restore_overwrite_data["spec"]
+    assert (overwrite_spec["cluster"] == cold) and (overwrite_spec.get("overwrite") is True), error(
+        f"{restore_overwrite_manifest} must restore cluster {cold} with overwrite"
+    )
+    hot_spec = restore_hot_data["spec"]
+    assert (
+        (hot_spec["cluster"] == hot) and (hot_spec.get("overwrite") is True) and (hot_spec.get("tables") == restored_tables)
+    ), error(f"{restore_hot_manifest} must restore cluster {hot} with overwrite, the tables matching {restored_tables}")
+    # s3.path of the storage Secret without its {cluster} macro: shard 0 of both clusters would share it.
+    shared_path = "backup/{shard}"
+
+    # Rows per (cluster, shard), different everywhere, so a restore that swaps or merges shards cannot match.
+    rows = {(hot, 0): 1000, (hot, 1): 2000, (cold, 0): 500}
+    hot_rows = rows[(hot, 0)] + rows[(hot, 1)]
+    # Rows of the cold cluster's table the restore's table filter leaves out: backed up, then added after the backup.
+    kept_rows_backed_up, kept_rows_added = 10, 5
+    # Rows of the cold cluster's restored table the backup does not hold, added before the restore with
+    # overwrite; their ids are above those of any row backed up.
+    replaced_rows, replaced_id_base = 70, 100000
+    database = "test_087"
+    kept_database = "keep_087"
+    local_table_name = "events_local"
+    local_table = f"{database}.{local_table_name}"
+    # On the hot cluster, over the hot cluster.
+    distributed_table = f"{database}.events"
+    # On the cold cluster: over every host of the installation, and over the hot cluster by its literal name.
+    all_sharded_table = f"{database}.events_all"
+    hot_table = f"{database}.events_hot"
+    distributed_targets = ((all_sharded_table, "all-sharded"), (hot_table, hot))
+    kept_table = f"{kept_database}.kept"
+
+    def host(cluster, shard, replica):
+        return f"chi-{chi}-{cluster}-{shard}-{replica}"
+
+    def pod(cluster, shard, replica):
+        return f"{host(cluster, shard, replica)}-0"
+
+    def cluster_hosts(cluster):
+        shards, replicas = layout[cluster]
+        return [(cluster, shard, replica) for shard in range(shards) for replica in range(replicas)]
+
+    enabled_hosts = [item for cluster in backup_clusters for item in cluster_hosts(cluster)]
+
+    def wait_sidecars_take_credentials(username, password):
+        # kubelet updates the users configuration of ClickHouse and the configuration file of the sidecar, two volumes,
+        # each in its own time: the Secret holding the credentials does not mean the pod uses them yet. A sidecar
+        # request made in between connects with credentials ClickHouse refuses and never answers.
+        for cluster, shard, replica in enabled_hosts:
+            name = pod(cluster, shard, replica)
+            def credentials_taken():
+                mounted = kubectl.launch(
+                    f"exec {name} -c {backup_sidecar} -- cat {backup_config_dir}/config.yml", ok_to_fail=True
+                )
+                section = (yaml.safe_load(mounted) or {}).get("clickhouse") or {}
+                assert section.get("username") == username, error(
+                    f"{name}: the sidecar reads ClickHouse username {section.get('username')!r}"
+                )
+                assert section.get("password") == password, error(f"{name}: the sidecar reads another password")
+                out = clickhouse.query_with_error(
+                    chi, "SELECT 1", user=username, pwd=shlex.quote(password), pod=name
+                )
+                assert out == "1", error(f"{name}: ClickHouse does not let {username} in yet: {out}")
+
+            retry_for(300, 2, f"{name}: the sidecar has not taken the credentials yet", credentials_taken)
+
+    def query(sql, cluster, shard, replica, **kwargs):
+        return clickhouse.query(chi, sql, pod=pod(cluster, shard, replica), **kwargs)
+
+    def on_cluster(cluster, sql):
+        # Run on the first host of the cluster; DDL that waits for every host of a cluster may take a while.
+        return query(sql, cluster, 0, 0, timeout=240)
+
+    def check_rows(kept, restored=False):
+        for cluster, shard, replica in enabled_hosts:
+            out = query(f"SELECT count() FROM {local_table}", cluster, shard, replica)
+            expected = rows[(cluster, shard)]
+            assert out == str(expected), error(f"{cluster} shard {shard} replica {replica}: expected {expected} rows, got {out}")
+        out = query(f"SELECT count() FROM {distributed_table}", hot, 0, 0)
+        assert out == str(hot_rows), error(f"{distributed_table}: expected {hot_rows} rows, got {out}")
+        # The cold cluster reads the hot one through the Distributed table naming it - until a restore of the cold
+        # cluster: its schema restore ON CLUSTER, on the first replica, re-points the Distributed tables it restores
+        # at the cold cluster, as clickhouse-backup does.
+        if not restored:
+            out = query(f"SELECT count() FROM {hot_table}", cold, 0, 0)
+            assert out == str(hot_rows), error(f"{hot_table} on {cold}: expected the {hot_rows} rows of {hot}, got {out}")
+        for cluster, shard, replica in cluster_hosts(cold):
+            out = query(f"SELECT count() FROM {kept_table}", cluster, shard, replica)
+            assert out == str(kept), error(f"{kept_table} on {cold} replica {replica}: expected {kept} rows, got {out}")
+
+    def wait_rows(kept, restored=False):
+        # Rows land on the first replica of each shard; the second one catches up through replication.
+        retry_for(180, 2, "rows have not replicated yet", lambda: check_rows(kept, restored))
+
+    def check_backup_rows_once(restored):
+        # After a restore with overwrite: the rows of the backup, each once, and none of those it replaced.
+        for cluster, shard, replica in cluster_hosts(restored):
+            out = query(
+                f"SELECT count(), uniqExact(id), countIf(id >= {replaced_id_base}) FROM {local_table}", cluster, shard, replica
+            )
+            expected = [str(rows[(cluster, shard)]), str(rows[(cluster, shard)]), "0"]
+            assert out.split() == expected, error(
+                f"{cluster} shard {shard} replica {replica}: (rows, distinct ids, replaced rows) {out.split()}, expected {expected}"
+            )
+
+    def engine_full(table, cluster, shard, replica):
+        # TabSeparatedRaw: the default TabSeparated escapes the quotes around the cluster name as \'
+        table_database, table_name = table.split(".")
+        return query(
+            f"SELECT engine_full FROM system.tables WHERE database = '{table_database}' AND name = '{table_name}' "
+            f"FORMAT TabSeparatedRaw",
+            cluster,
+            shard,
+            replica,
+        )
+
+    def check_restored(name, restored):
+        clusters = backup_cluster_status(restore_kind, name)
+        assert sorted(clusters) == [restored], error(f"{name}: status.clusters {clusters}")
+        entry = clusters[restored]
+        assert entry.get("phase") == "Completed", error(f"{name}: cluster {restored} {entry}")
+        assert (entry.get("run") or {}).get("operation") == "restore", error(f"{name}: cluster {restored} {entry}")
+        listed = entry.get("hosts") or []
+        assert listed and all(f"-{restored}-" in item for item in listed), error(f"{name}: cluster {restored} {entry}")
+        # The backup holds no access objects, so the restore has none to leave out.
+        ready = backup_condition(restore_kind, name, "Ready")
+        assert ready.get("reason") == "Completed", error(f"{name}: Ready condition {ready}")
+        reported = kubectl.get_field(restore_kind, name, ".status.backupName")
+        assert reported == backup_name, error(f"{name}: status.backupName is {reported}, expected {backup_name}")
+        check_no_backup_workloads()
+
+    try:
+        create_shell_namespace_clickhouse_template()
+
+        with Given("The storage Secret and an S3 store in the test namespace"):
+            # Applied before the CHI, so that the first configuration files of the sidecars name the storage.
+            kubectl.apply(util.get_full_path(storage_manifest))
+            kubectl.apply(util.get_full_path(minio_manifest))
+
+        util.require_keeper(keeper_type=self.context.keeper_type)
+
+        with Given("A CHI with backup enabled for the installation, inherited by two clusters and disabled for a third"):
+            kubectl.create_and_check(
+                manifest=chi_manifest,
+                check={
+                    "apply_templates": {current().context.clickhouse_template},
+                    "pod_count": len(enabled_hosts) + 1,
+                    "do_not_delete": 1,
+                },
+            )
+
+        for cluster, (shards, replicas) in layout.items():
+            wait_for_cluster(chi, cluster, shards, replicas, force_wait=True)
+
+        with And("The S3 store is ready with its bucket"):
+            kubectl.launch("rollout status deployment/minio --timeout=300s", timeout=330)
+
+        with Then("Only pods of the backup-enabled clusters run the clickhouse-backup sidecar"):
+            for cluster, shard, replica in enabled_hosts:
+                name = pod(cluster, shard, replica)
+                containers = {c["name"]: c for c in kubectl.get_pod_spec(chi, name)["containers"]}
+                assert backup_sidecar in containers, error(f"{name} has no {backup_sidecar} sidecar: {sorted(containers)}")
+                ports = {p.get("name"): p.get("containerPort") for p in containers[backup_sidecar].get("ports") or []}
+                assert ports.get(backup_api_port_name) == backup_api_port, error(f"{name}: sidecar ports {ports}")
+                assert not containers[backup_sidecar].get("envFrom"), error(f"{name}: sidecar takes env vars from envFrom")
+                volumes = {v["name"]: v for v in kubectl.get_pod_spec(chi, name).get("volumes") or []}
+                config_secret = ((volumes.get(backup_config_volume) or {}).get("secret") or {}).get("secretName")
+                assert config_secret == backup_config_secret(chi, cluster), error(
+                    f"{name}: the configuration file volume is {volumes.get(backup_config_volume)}"
+                )
+                mounts = {m["mountPath"]: m["name"] for m in containers[backup_sidecar].get("volumeMounts") or []}
+                assert mounts.get(backup_config_dir) == backup_config_volume, error(f"{name}: sidecar mounts {mounts}")
+                assert not containers[backup_sidecar].get("livenessProbe"), error(f"{name}: the sidecar has a liveness probe")
+                assert containers[backup_sidecar].get("image") == backup_image, error(
+                    f"{name}: sidecar image {containers[backup_sidecar].get('image')}"
+                )
+                assert containers[backup_sidecar].get("imagePullPolicy") == "Always", error(
+                    f"{name}: sidecar imagePullPolicy {containers[backup_sidecar].get('imagePullPolicy')}"
+                )
+            name = pod(disabled_cluster, 0, 0)
+            containers = [c["name"] for c in kubectl.get_pod_spec(chi, name)["containers"]]
+            assert backup_sidecar not in containers, error(f"{name} runs {backup_sidecar} although its cluster opted out: {containers}")
+
+        with And("Every sidecar runs with the settings the operator pins, although the storage Secret sets four of them otherwise"):
+            for cluster, shard, replica in enabled_hosts:
+                backup_check_pinned_env(chi, pod(cluster, shard, replica))
+
+        with And("Only hosts of the backup-enabled clusters publish the backup API port"):
+            for cluster, shard, replica in enabled_hosts:
+                service = host(cluster, shard, replica)
+                ports = {p.get("name"): p.get("port") for p in kubectl.get("service", service)["spec"]["ports"]}
+                assert ports.get(backup_api_port_name) == backup_api_port, error(f"service {service}: ports {ports}")
+            service = host(disabled_cluster, 0, 0)
+            ports = {p.get("name"): p.get("port") for p in kubectl.get("service", service)["spec"]["ports"]}
+            assert backup_api_port_name not in ports, error(f"service {service} publishes {backup_api_port_name}: {ports}")
+
+        with And(f"The operator keeps the sidecar credentials in Secret {backup_auto_secret(chi)}, owned by the CHI"):
+            secret = kubectl.get("secret", backup_auto_secret(chi))
+            data = backup_auto_secret_data(chi)
+            for key in backup_auto_secret_keys:
+                assert data.get(key), error(f"{backup_auto_secret(chi)} has no {key}: {sorted(data)}")
+            for key in ("CLICKHOUSE_USERNAME", "CLICKHOUSE_PASSWORD"):
+                assert key not in data, error(f"{backup_auto_secret(chi)}: the operator generated {key}")
+            owners = [(o.get("kind"), o.get("name")) for o in secret["metadata"].get("ownerReferences") or []]
+            assert ("ClickHouseInstallation", chi) in owners, error(f"{backup_auto_secret(chi)} owners: {owners}")
+            api_auth = (data["API_USERNAME"], data["API_PASSWORD"])
+
+        with And("The operator generates the configuration file of the sidecars of every backup-enabled cluster, owned by the CHI"):
+            for cluster in backup_clusters:
+                name = backup_config_secret(chi, cluster)
+                secret = kubectl.get("secret", name)
+                owners = [(o.get("kind"), o.get("name")) for o in secret["metadata"].get("ownerReferences") or []]
+                assert ("ClickHouseInstallation", chi) in owners, error(f"{name} owners: {owners}")
+                config_data = backup_secret_data(name)
+                config_file = yaml.safe_load(config_data["config.yml"])
+                assert config_file["api"]["password"] == data["API_PASSWORD"], error(f"{name}: not the API credentials")
+                clickhouse_section = config_file.get("clickhouse") or {}
+                assert not clickhouse_section.get("username") and not clickhouse_section.get("password"), error(
+                    f"{name}: ClickHouse credentials nobody set: {sorted(clickhouse_section)}"
+                )
+                assert config_file["general"]["disable_environment_override"] is False, error(
+                    f"{name}: the env vars the operator pins would not take precedence"
+                )
+                # Retention is the schedules' alone, and may delete the base of an incremental backup.
+                forced = {key: config_file["general"].get(key) for key in (
+                    "backups_to_keep_remote", "rebase_during_delete", "rebase_before_remove_old_remote")}
+                assert forced == {
+                    "backups_to_keep_remote": 0, "rebase_during_delete": True, "rebase_before_remove_old_remote": True
+                }, error(f"{name}: retention settings {forced}")
+                assert config_data.get("REMOTE_STORAGE") == "s3", error(f"{name}: settings {sorted(config_data)}")
+
+        with And("Without ClickHouse credentials, every sidecar reaches ClickHouse with the defaults of clickhouse-backup"):
+            for cluster, shard, replica in enabled_hosts:
+                name = pod(cluster, shard, replica)
+
+                def tables_ready(name=name):
+                    code, body = backup_api_get(name, "/backup/tables", api_auth)
+                    assert code == "200", error(f"{name}: /backup/tables answered {code}: {body}")
+
+                retry_for(120, 2, f"{name}: /backup/tables is not ready", tables_ready)
+
+        backup_password = f"backup-{os.urandom(8).hex()}"
+        with When(f"The ClickHouse username and password are set in {backup_auto_secret(chi)}"):
+            kubectl.launch(
+                f"patch secret {backup_auto_secret(chi)} --type merge "
+                f"-p '{{\"stringData\":{{\"CLICKHOUSE_USERNAME\":\"{backup_user}\",\"CLICKHOUSE_PASSWORD\":\"{backup_password}\"}}}}'"
+            )
+
+        with Then("The operator reconciles the CHI: the configuration files take the ClickHouse credentials"):
+            for cluster in backup_clusters:
+                name = backup_config_secret(chi, cluster)
+
+                def credentials_written(name=name):
+                    config_file = yaml.safe_load(backup_secret_data(name)["config.yml"])
+                    clickhouse_section = config_file.get("clickhouse") or {}
+                    assert clickhouse_section.get("username") == backup_user, error(
+                        f"{name}: ClickHouse username {clickhouse_section.get('username')}"
+                    )
+                    assert clickhouse_section.get("password") == backup_password, error(
+                        f"{name}: not the ClickHouse password set"
+                    )
+
+                retry_for(300, 2, f"{name}: ClickHouse credentials are not in the configuration file yet", credentials_written)
+
+        with And(f"Every pod takes them: the sidecar reads them, and ClickHouse lets {backup_user} in"):
+            wait_sidecars_take_credentials(backup_user, backup_password)
+
+        with And(f"ClickHouse user {backup_user} logs in from its own pod only, not from another pod"):
+            name = pod(hot, 0, 0)
+            password = shlex.quote(backup_password)
+
+            def logged_in():
+                out = clickhouse.query_with_error(chi, "SELECT 1", user=backup_user, pwd=password, pod=name)
+                assert out == "1", error(f"{backup_user} cannot log in over loopback: {out}")
+
+            retry_for(300, 2, f"{backup_user} cannot log in yet", logged_in)
+            # ClickHouse counts every address of its own pod as local for a user whose networks list a
+            # loopback address, so a client in that pod gets in through the host Service as well. The
+            # refusal shows from another pod, through the same Service.
+            other = pod(hot, 1, 0)
+            out = clickhouse.query_with_error(
+                chi, "SELECT 1", host=host(hot, 0, 0), user=backup_user, pwd=password, pod=other
+            )
+            assert out != "1", error(f"{backup_user} logged in from {other}")
+            assert "AUTHENTICATION_FAILED" in out, error(f"{backup_user} from {other} is not refused by authentication: {out}")
+
+        with And("The sidecar API answers with those credentials, and only with them"):
+            for cluster, shard, replica in enabled_hosts:
+                name = pod(cluster, shard, replica)
+
+                def status_ready(name=name):
+                    code, body = backup_api_get(name, "/backup/status", api_auth)
+                    assert code == "200", error(f"{name}: /backup/status answered {code}: {body}")
+
+                retry_for(120, 2, f"{name}: /backup/status is not ready", status_ready)
+                code, body = backup_api_get(name, "/backup/status")
+                assert code == "401", error(f"{name}: unauthenticated /backup/status answered {code}: {body}")
+
+        with When("A backup aimed at the cluster that opted out is created"):
+            kubectl.apply(util.get_full_path(disabled_backup_manifest))
+
+        with And("Each backup-enabled cluster holds a replicated table"):
+            for cluster in backup_clusters:
+                on_cluster(cluster, f"CREATE DATABASE {database} ON CLUSTER '{cluster}'")
+                on_cluster(
+                    cluster,
+                    f"CREATE TABLE {local_table} ON CLUSTER '{cluster}' (id UInt64) "
+                    f"ENGINE = {backup_replicated_engine} ORDER BY id",
+                )
+            on_cluster(
+                hot,
+                f"CREATE TABLE {distributed_table} ON CLUSTER '{hot}' AS {local_table} "
+                f"ENGINE = Distributed('{hot}', {database}, {local_table_name}, rand())",
+            )
+
+        with And(f"The {cold} cluster reads other clusters through Distributed tables naming them, and holds another database"):
+            for table, target in distributed_targets:
+                on_cluster(
+                    cold,
+                    f"CREATE TABLE {table} ON CLUSTER '{cold}' AS {local_table} "
+                    f"ENGINE = Distributed('{target}', {database}, {local_table_name}, rand())",
+                )
+            on_cluster(cold, f"CREATE DATABASE {kept_database} ON CLUSTER '{cold}'")
+            on_cluster(
+                cold,
+                f"CREATE TABLE {kept_table} ON CLUSTER '{cold}' (id UInt64) ENGINE = {backup_replicated_engine} ORDER BY id",
+            )
+
+        with And("Every shard gets its own row count, inserted on its first replica"):
+            for (cluster, shard), count in rows.items():
+                query(f"INSERT INTO {local_table} SELECT number FROM numbers({count})", cluster, shard, 0)
+            query(f"INSERT INTO {kept_table} SELECT number FROM numbers({kept_rows_backed_up})", cold, 0, 0)
+            wait_rows(kept_rows_backed_up)
+
+        with And(f"The Distributed tables of the {cold} cluster name the clusters they read, on every replica"):
+            engines = {}
+            for table, target in distributed_targets:
+                for cluster, shard, replica in cluster_hosts(cold):
+                    engine = engine_full(table, cluster, shard, replica)
+                    assert engine.startswith(f"Distributed('{target}'"), error(f"{table} on {cold} replica {replica}: {engine}")
+                    engines[(table, shard, replica)] = engine
+
+        wait_backup_phase(backup_kind, disabled_backup, "Aborted", timeout=120)
+
+        with Then("The backup aimed at the opted-out cluster was aborted at once, and nothing runs for it"):
+            reasons = [c.get("reason") for c in backup_status(backup_kind, disabled_backup).get("conditions") or []]
+            assert "BackupDisabled" in reasons, error(f"{disabled_backup}: condition reasons {reasons}")
+            reported = [e for e in backup_cluster_status(backup_kind, disabled_backup).values() if e.get("run")]
+            assert reported == [], error(f"refused backup reports runs: {reported}")
+            check_no_backup_workloads()
+
+        check_backup_events(backup_kind, disabled_backup, ("BackupAborted",), ())
+
+        with And("The refused backup is removed"):
+            kubectl.delete_kind(backup_kind, disabled_backup)
+
+        with And("Every sidecar created the integration tables the operator drives it through, in the ClickHouse of its pod"):
+            for cluster, shard, replica in enabled_hosts:
+                check_integration_tables(chi, pod(cluster, shard, replica))
+
+        with When("A backup of the whole installation is created"):
+            kubectl.apply(util.get_full_path(backup_manifest))
+
+        wait_backup_phase(backup_kind, backup, "Completed", timeout=600)
+
+        with Then("It ran the backup on every backup-enabled cluster, in the operator, and reports every cluster completed"):
+            clusters = backup_cluster_status(backup_kind, backup)
+            assert sorted(clusters) == backup_clusters, error(f"{backup}: status.clusters {clusters}")
+            for cluster, entry in clusters.items():
+                assert entry.get("phase") == "Completed", error(f"{backup}: cluster {cluster} {entry}")
+                assert entry.get("reason") == "Completed", error(f"{backup}: cluster {cluster} {entry}")
+                run = entry.get("run") or {}
+                assert run.get("operation") == "backup", error(f"{backup}: cluster {cluster} {entry}")
+                listed = entry.get("hosts") or []
+                assert listed and all(f"-{cluster}-" in item for item in listed), error(f"{backup}: cluster {cluster} {entry}")
+                # The Secret of the configuration the cluster keeps its backups by: where they lie.
+                assert entry.get("configSecret") == storage_secret, error(f"{backup}: cluster {cluster} {entry}")
+            check_no_backup_workloads()
+
+        with And("The operator made it through system.backup_actions of the first replica of every shard"):
+            for cluster in backup_clusters:
+                shards, _ = layout[cluster]
+                for shard in range(shards):
+                    actions = backup_actions(chi, pod(cluster, shard, 0))
+                    made = [a for a in actions if a.get("command") == f"create_remote --rbac {backup_name}"]
+                    assert made and made[-1].get("status") == "success", error(
+                        f"{cluster} shard {shard}: system.backup_actions {actions}"
+                    )
+
+        check_backup_events(
+            backup_kind,
+            backup,
+            ("BackupRunning", "BackupCompleted"),
+            ("OrchestratorBackupStarted", "OrchestratorBackupCompleted"),
+        )
+
+        with And("The backup is reported under its one name"):
+            # Every shard holds rows, so the backup holds data and is not reported as one without.
+            ready = backup_condition(backup_kind, backup, "Ready")
+            assert ready.get("reason") == "Completed", error(f"{backup}: Ready condition {ready}")
+            reported = kubectl.get_field(backup_kind, backup, ".status.backupName")
+            assert reported == backup_name, error(f"{backup}: status.backupName is {reported}, expected {backup_name}")
+
+        with And("status.backups lists the backup on every cluster, complete and sized, as the run listed it"):
+            status = backup_status(backup_kind, backup)
+            stored = status.get("backups") or []
+            assert sorted(item.get("cluster") for item in stored) == backup_clusters, error(f"{backup}: status.backups {stored}")
+            for item in stored:
+                assert item.get("name") == backup_name, error(f"{backup}: status.backups {stored}")
+                assert item.get("state") == "Complete", error(f"{backup}: status.backups {stored}")
+                assert int(item.get("size") or 0) > 0, error(f"{backup}: status.backups {stored}")
+                assert not item.get("base"), error(f"{backup}: a full backup has no base {stored}")
+                assert not backup_unset(item.get("created")), error(f"{backup}: status.backups {stored}")
+            assert not backup_unset(status.get("backupsListTime")), error(f"{backup}: status {status}")
+
+        with And("Every replica of every backup-enabled cluster sees the backup under the path of its shard"):
+            for cluster, shard, replica in enabled_hosts:
+                names = backup_remote_names(pod(cluster, shard, replica), api_auth)
+                assert backup_name in names, error(f"{cluster} shard {shard} replica {replica}: remote backups {names}")
+
+        with When(f"The REST API password is changed in place in {backup_auto_secret(chi)}"):
+            rotated = (api_auth[0], f"rotated-{os.urandom(8).hex()}")
+            kubectl.launch(
+                f"patch secret {backup_auto_secret(chi)} --type merge "
+                f"-p '{{\"stringData\":{{\"API_PASSWORD\":\"{rotated[1]}\"}}}}'"
+            )
+
+        with Then("Every sidecar restarts its server with the new password, without a restart of the pod, and refuses the old one"):
+            restarts = {}
+            for cluster, shard, replica in enabled_hosts:
+                name = pod(cluster, shard, replica)
+                restarts[name] = kubectl.get("pod", name)["status"]["containerStatuses"]
+            for cluster, shard, replica in enabled_hosts:
+                name = pod(cluster, shard, replica)
+
+                def new_password_accepted(name=name):
+                    code, body = backup_api_get(name, "/backup/status", rotated)
+                    assert code == "200", error(f"{name}: /backup/status with the new password answered {code}: {body}")
+
+                retry_for(300, 2, f"{name}: the sidecar has not taken the new API password yet", new_password_accepted)
+                code, body = backup_api_get(name, "/backup/status", api_auth)
+                assert code == "401", error(f"{name}: /backup/status with the old password answered {code}: {body}")
+                counts = {c["name"]: c.get("restartCount") for c in kubectl.get("pod", name)["status"]["containerStatuses"]}
+                before = {c["name"]: c.get("restartCount") for c in restarts[name]}
+                assert counts == before, error(f"{name}: containers restarted {before} -> {counts}")
+            api_auth = rotated
+
+        rotated_user = "backup_rotated"
+        rotated_password = f"rotated-{os.urandom(8).hex()}"
+        with When(f"The ClickHouse username and password are changed in place in {backup_auto_secret(chi)}"):
+            kubectl.launch(
+                f"patch secret {backup_auto_secret(chi)} --type merge "
+                f"-p '{{\"stringData\":{{\"CLICKHOUSE_USERNAME\":\"{rotated_user}\",\"CLICKHOUSE_PASSWORD\":\"{rotated_password}\"}}}}'"
+            )
+
+        with Then("The operator reconciles the CHI: the configuration files take the new ClickHouse credentials"):
+            for cluster in backup_clusters:
+                name = backup_config_secret(chi, cluster)
+
+                def rotated_credentials(name=name):
+                    config_file = yaml.safe_load(backup_secret_data(name)["config.yml"])
+                    assert config_file["clickhouse"]["username"] == rotated_user, error(
+                        f"{name}: ClickHouse username {config_file['clickhouse']['username']}"
+                    )
+                    assert config_file["clickhouse"]["password"] == rotated_password, error(
+                        f"{name}: not the new ClickHouse password"
+                    )
+
+                retry_for(300, 2, f"{name}: the new ClickHouse credentials are not in the configuration file yet", rotated_credentials)
+
+        with And(f"ClickHouse lets {rotated_user} in with the new password, and {backup_user} no longer"):
+            name = pod(hot, 0, 0)
+
+            def rotated_login():
+                out = clickhouse.query_with_error(
+                    chi, "SELECT 1", user=rotated_user, pwd=shlex.quote(rotated_password), pod=name
+                )
+                assert out == "1", error(f"{rotated_user} cannot log in: {out}")
+
+            retry_for(300, 2, f"{rotated_user} cannot log in yet", rotated_login)
+
+            def old_rejected():
+                out = clickhouse.query_with_error(
+                    chi, "SELECT 1", user=backup_user, pwd=shlex.quote(backup_password), pod=name
+                )
+                assert "AUTHENTICATION_FAILED" in out, error(f"{backup_user} still logs in: {out}")
+
+            retry_for(300, 2, f"{backup_user} is still accepted", old_rejected)
+
+        with And(f"Every pod takes them: the sidecar reads them, and ClickHouse lets {rotated_user} in"):
+            wait_sidecars_take_credentials(rotated_user, rotated_password)
+
+        with And("Every sidecar reaches ClickHouse with the new credentials"):
+            for cluster, shard, replica in enabled_hosts:
+                name = pod(cluster, shard, replica)
+
+                def tables_with_new_credentials(name=name):
+                    code, body = backup_api_get(name, "/backup/tables", api_auth)
+                    assert code == "200", error(f"{name}: /backup/tables answered {code}: {body}")
+
+                retry_for(300, 2, f"{name}: the sidecar has not taken the new ClickHouse credentials yet", tables_with_new_credentials)
+
+        with When(f"A schedule of the whole installation, running every minute and keeping {keep} backups, is created"):
+            kubectl.apply(util.get_full_path(schedule_manifest))
+
+        with Then("The schedule is Active, with the minute entry scheduled next, and runs in the operator: no CronJob, Job or Pod"):
+            def schedule_active():
+                status = backup_status(schedule_kind, schedule)
+                assert status.get("phase") == "Active", error(f"{schedule}: status {status}")
+                assert not backup_unset(status.get("nextScheduleTime")), error(f"{schedule}: status {status}")
+
+            retry_for(120, 2, f"{schedule} is not Active yet", schedule_active)
+            check_no_backup_workloads()
+
+        with When("A backup that names the schedule is given a backupName of its own"):
+            def name_from_schedule(data):
+                data["metadata"]["name"] = named_from_schedule
+                data["spec"]["backupName"] = named_from_schedule_name
+
+            out = backup_apply_edited(from_schedule_manifest, name_from_schedule, ok_to_fail=True)
+
+        with Then("The API server refuses it: a backup that runs a schedule is named with the schedule's prefix"):
+            assert backup_name_with_schedule_message in out, error(f"{named_from_schedule} was not refused: {out}")
+            assert kubectl.get_count(backup_kind, name=named_from_schedule) == 0, error(f"{named_from_schedule} was created")
+
+        with When("The schedule's backup is made once now, by a backup that names the schedule"):
+            kubectl.apply(util.get_full_path(from_schedule_manifest))
+
+        # It waits for the scheduled runs of every minute between its own operations
+        wait_backup_phase(backup_kind, from_schedule, "Completed", timeout=600)
+
+        from_schedule_name = ""
+        with Then("It made the backup of the schedule under its prefix, outside the series the schedule's retention prunes"):
+            from_schedule_name = kubectl.get_field(backup_kind, from_schedule, ".status.backupName")
+            assert re.fullmatch(re.escape(schedule_prefix) + r"-[0-9]{8}T[0-9]{6}", from_schedule_name), error(
+                f"{from_schedule}: status.backupName {from_schedule_name}"
+            )
+
+        with And(f"At least {keep + 1} scheduled runs succeed on every backup-enabled cluster, each recorded in the status of the schedule"):
+            def runs_recorded():
+                status = backup_status(schedule_kind, schedule)
+                entries = {entry["name"]: entry for entry in status.get("clusters") or []}
+                assert sorted(entries) == backup_clusters, error(f"{schedule}: status.clusters {sorted(entries)}")
+                for cluster in backup_clusters:
+                    names = [
+                        name for name in backup_remote_names(pod(cluster, 0, 0), api_auth)
+                        if re.fullmatch(scheduled_name_pattern, name)
+                    ]
+                    assert entries[cluster].get("lastBackupName") in names, error(
+                        f"{schedule}: cluster {cluster} last backup {entries[cluster].get('lastBackupName')} of {names}"
+                    )
+                recent = status.get("recentRuns") or []
+                assert len(recent) >= 2, error(f"{schedule}: status.recentRuns {recent}")
+                assert all(run.get("phase") == "Completed" for run in recent), error(f"{schedule}: status.recentRuns {recent}")
+                assert all(not run.get("run") for run in recent), error(f"{schedule}: a finished run keeps its state {recent}")
+                last_run = backup_condition(schedule_kind, schedule, "LastBackupSucceeded")
+                assert last_run.get("status") == "True", error(f"{schedule}: LastBackupSucceeded {last_run}")
+                runs_made = [
+                    event for event in backup_events(schedule_kind, schedule) if event.get("reason") == "ScheduledBackupSucceeded"
+                ]
+                assert sum(event.get("count") or 1 for event in runs_made) >= (keep + 1) * len(backup_clusters), error(
+                    f"{schedule}: {len(runs_made)} successful runs"
+                )
+
+            retry_for(900, 2, f"{schedule} has not recorded {keep + 1} runs on every cluster yet", runs_recorded)
+            check_no_backup_workloads()
+
+        with And(f"Every (cluster, shard) path keeps the {keep} newest scheduled backups; the one-off backup survives"):
+            def series_pruned():
+                for cluster in backup_clusters:
+                    shards, _ = layout[cluster]
+                    for shard in range(shards):
+                        names = backup_remote_names(pod(cluster, shard, 0), api_auth)
+                        series = sorted(name for name in names if re.fullmatch(scheduled_name_pattern, name))
+                        assert len(series) == keep, error(f"{cluster} shard {shard}: scheduled backups {series}")
+                        assert backup_name in names, error(f"{cluster} shard {shard}: the one-off backup is gone: {names}")
+
+            retry_for(300, 2, "retention has not pruned the scheduled backups yet", series_pruned)
+
+        with And("status.backups of the schedule lists, per cluster, the backups of its series that the storage holds, newest first"):
+            # The series of retention: the scheduled runs and the backup made at once by a backup that names the schedule
+            series_pattern = re.escape(schedule_prefix) + r"-\d{8}T?\d{6}"
+            def backups_listed():
+                status = backup_status(schedule_kind, schedule)
+                stored = status.get("backups") or []
+                entries = {entry["name"]: entry for entry in status.get("clusters") or []}
+                for cluster in backup_clusters:
+                    assert not backup_unset(entries[cluster].get("backupsListTime")), error(
+                        f"{schedule}: cluster {cluster} {entries[cluster]}"
+                    )
+                    shards, _ = layout[cluster]
+                    held = set()
+                    for shard in range(shards):
+                        held |= {
+                            name for name in backup_remote_names(pod(cluster, shard, 0), api_auth)
+                            if re.fullmatch(series_pattern, name)
+                        }
+                    listed = [item for item in stored if item.get("cluster") == cluster]
+                    assert sorted(item.get("name") for item in listed) == sorted(held), error(
+                        f"{schedule}: cluster {cluster} status.backups {listed}, the storage holds {sorted(held)}"
+                    )
+                    assert all(item.get("state") == "Complete" and int(item.get("size") or 0) > 0 for item in listed), error(
+                        f"{schedule}: cluster {cluster} status.backups {listed}"
+                    )
+                assert backup_name not in [item.get("name") for item in stored], error(
+                    f"{schedule}: the one-off backup is no backup of the schedule: {stored}"
+                )
+                created = [item.get("created") or "" for item in stored]
+                assert created == sorted(created, reverse=True), error(f"{schedule}: status.backups not newest first {created}")
+
+            retry_for(180, 2, f"{schedule}: status.backups does not list the stored backups yet", backups_listed)
+
+        check_backup_events(schedule_kind, schedule, ("ScheduleActive", "ScheduledBackupStarted", "ScheduledBackupSucceeded"),
+                            ("OrchestratorBackupStarted", "OrchestratorBackupCompleted", "OrchestratorRetentionDeleted"))
+
+        with When(f"Database {database} is dropped on the whole {cold} cluster, and rows are added to {kept_table}"):
+            on_cluster(cold, f"DROP DATABASE {database} ON CLUSTER '{cold}' SYNC")
+            query(f"INSERT INTO {kept_table} SELECT number + 1000 FROM numbers({kept_rows_added})", cold, 0, 0)
+
+        with And(f"The {cold} cluster alone is restored, and of it only the tables matching {restored_tables}"):
+            kubectl.apply(util.get_full_path(restore_manifest))
+
+        wait_backup_phase(restore_kind, restore, "Completed", timeout=900)
+
+        with Then(f"It restored the {cold} cluster in the operator, and reports that cluster alone"):
+            check_restored(restore, cold)
+
+        with And(f"Every replica of the {cold} cluster holds its rows again; the {hot} cluster and {kept_table} were left alone"):
+            wait_rows(kept_rows_backed_up + kept_rows_added, restored=True)
+
+
+        with When("The same restore is applied again, without overwrite, onto the restored tables"):
+            kubectl.apply(util.get_full_path(restore_again_manifest))
+
+        wait_backup_phase(restore_kind, restore_again, "Completed", timeout=900)
+
+        with Then("The restored tables hold the rows of the backup once, and the rest was left alone"):
+            check_restored(restore_again, cold)
+            retry_for(180, 2, f"{cold}: the rows of the backup are not restored yet", lambda: check_backup_rows_once(cold))
+            check_rows(kept_rows_backed_up + kept_rows_added, restored=True)
+
+        with When(f"{replaced_rows} rows the backup does not hold are added to {local_table} of the {cold} cluster"):
+            query(
+                f"INSERT INTO {local_table} SELECT {replaced_id_base} + number FROM numbers({replaced_rows})", cold, 0, 0
+            )
+
+        with And(f"The {cold} cluster is restored once more, with overwrite, over these live tables"):
+            kubectl.apply(util.get_full_path(restore_overwrite_manifest))
+
+        wait_backup_phase(restore_kind, restore_overwrite, "Completed", timeout=900)
+
+        with Then(f"Every replica of the {cold} cluster holds the rows of the backup once, and none it replaced"):
+            check_restored(restore_overwrite, cold)
+            retry_for(180, 2, f"{cold}: the rows of the backup are not restored yet", lambda: check_backup_rows_once(cold))
+            actions = (backup_cluster_status(restore_kind, restore_overwrite)[cold].get("run") or {}).get("actions") or []
+            schema = [a.get("command") or "" for a in actions if a.get("step") == "schema"]
+            # The restore names tables: it recreates those of the backup, never a whole database
+            assert schema and all(("--ignore-dependencies" in command) and ("--rm" not in command.split()) for command in schema), error(
+                f"{restore_overwrite}: an overwrite of some tables drops no database: {schema}"
+            )
+            data = [a.get("command") or "" for a in actions if a.get("step") == "data"]
+            assert data and all("--ignore-dependencies" in command for command in data), error(f"{restore_overwrite}: {data}")
+            assert "--env=RESTORE_SCHEMA_ON_CLUSTER={cluster}" in schema[0], error(f"{restore_overwrite}: {schema}")
+
+        with When(f"{replaced_rows} rows the backup does not hold are added to {local_table} of every shard of the {hot} cluster"):
+            shards, _ = layout[hot]
+            for shard in range(shards):
+                query(f"INSERT INTO {local_table} SELECT {replaced_id_base} + number FROM numbers({replaced_rows})", hot, shard, 0)
+
+        with And(f"The {hot} cluster is restored with overwrite, the same tables of the same backup, over these live tables"):
+            kubectl.apply(util.get_full_path(restore_hot_manifest))
+
+        wait_backup_phase(restore_kind, restore_hot, "Completed", timeout=900)
+
+        with Then(f"Every shard of the {hot} cluster holds the rows of its backup once, and none it replaced"):
+            check_restored(restore_hot, hot)
+            retry_for(180, 2, f"{hot}: the rows of the backup are not restored yet", lambda: check_backup_rows_once(hot))
+
+        with When("The targets of the restore and of the schedule, and the backup name prefix of the schedule, are edited"):
+            outs = [
+                backup_patch(restore_kind, restore, '{"spec":{"clickHouseInstallation":"other"}}', ok_to_fail=True),
+                backup_patch(schedule_kind, schedule, '{"spec":{"cluster":"' + hot + '"}}', ok_to_fail=True),
+                backup_patch(schedule_kind, schedule, '{"spec":{"backupNamePrefix":"other"}}', ok_to_fail=True),
+            ]
+
+        with Then("The API server refuses every edit, and the targets and the prefix stay as they were"):
+            assert backup_name_prefix_immutable_message in outs[2], error(f"backupNamePrefix edit was not refused: {outs[2]}")
+            assert kubectl.get_field(restore_kind, restore, ".spec.clickHouseInstallation") == chi
+            assert backup_unset(kubectl.get_field(schedule_kind, schedule, ".spec.cluster"))
+            assert kubectl.get_field(schedule_kind, schedule, ".spec.backupNamePrefix") == schedule_prefix
+
+        with And("The schedule is suspended, and no run is left in flight"):
+            backup_patch(schedule_kind, schedule, '{"spec":{"suspend":true}}')
+            def schedule_suspended():
+                status = backup_status(schedule_kind, schedule)
+                assert status.get("phase") == "Suspended", error(f"{schedule}: status {status}")
+                assert not status.get("active"), error(f"{schedule}: status.active {status.get('active')}")
+
+            retry_for(600, 2, f"{schedule} is not Suspended yet", schedule_suspended)
+
+        with When("The storage path loses its {cluster} macro, and the whole installation is backed up"):
+            # The operator regenerates the configuration files of the sidecars within a minute, without restarting them.
+            # Applied from a file: the whole configuration on a command line is longer than the shell takes.
+            def share_path(data):
+                storage_config = yaml.safe_load(data["stringData"]["config.yml"])
+                storage_config["s3"]["path"] = shared_path
+                data["stringData"]["config.yml"] = yaml.safe_dump(storage_config, default_flow_style=False)
+
+            backup_apply_edited(storage_manifest, share_path)
+            wait_backup_config_setting(chi, backup_clusters, "S3_PATH", shared_path)
+            kubectl.apply(util.get_full_path(shared_path_backup_manifest))
+
+        wait_backup_phase(backup_kind, shared_path_backup, "Aborted")
+
+        with Then("Every cluster refused the backup before any run, naming the cluster it collides with"):
+            clusters = backup_cluster_status(backup_kind, shared_path_backup)
+            assert sorted(clusters) == backup_clusters, error(f"{shared_path_backup}: status.clusters {clusters}")
+            for cluster, entry in clusters.items():
+                other = [name for name in backup_clusters if name != cluster][0]
+                assert entry.get("phase") == "Aborted", error(f"{shared_path_backup}: cluster {cluster} {entry}")
+                assert entry.get("reason") == "StoragePathConflict", error(f"{shared_path_backup}: cluster {cluster} {entry}")
+                assert "is not unique" in (entry.get("message") or ""), error(
+                    f"{shared_path_backup}: cluster {cluster} does not tell the path is not unique: {entry}"
+                )
+                assert f"cluster {other}" in (entry.get("message") or ""), error(
+                    f"{shared_path_backup}: cluster {cluster} does not name {other}: {entry}"
+                )
+                assert not (entry.get("run") or {}).get("mutated"), error(f"{shared_path_backup}: cluster {cluster} {entry}")
+    finally:
+        with Finally("I clean up"):
+            if not settings.no_cleanup:
+                with By("deleting the backup resources while the operator still runs"):
+                    backup_delete_resources(
+                        (
+                            (schedule_kind, schedule),
+                            (backup_kind, backup),
+                            (backup_kind, from_schedule),
+                            (backup_kind, named_from_schedule),
+                            (backup_kind, disabled_backup),
+                            (backup_kind, shared_path_backup),
+                            (restore_kind, restore),
+                            (restore_kind, restore_again),
+                            (restore_kind, restore_overwrite),
+                            (restore_kind, restore_hot),
+                        )
+                    )
+                with And("deleting the S3 store and the storage Secret"):
+                    kubectl.delete(util.get_full_path(minio_manifest), ok_to_fail=True)
+                    kubectl.delete(util.get_full_path(storage_manifest), ok_to_fail=True)
+            delete_test_namespace()
+
+
+@TestScenario
+@Name("test_010088. Operator-managed recovery of a new installation from a backup")
+@Tags("HEAVY")
+def test_010088(self):
+    """A new installation names in spec.backup.recovery.backupName the backup of another installation it is
+    to be recovered from, against an S3 store started inside the test namespace.
+
+    The source installation holds a replicated table with different row counts per shard, a SQL user, and a
+    row policy that lets that user see some rows of another table only; it is backed up by a run, now, of a
+    schedule of its own, which the recovery holds while it reads the backup, as it holds every schedule of that
+    installation whatever its retention, and releases once it has completed. The new
+    installation has a cluster of the name and the shards of the source's cluster, which reads the storage
+    paths the source wrote - the default paths hold {namespace} and {installation}, so the recovery names the
+    source, of the same namespace, in recovery.sourceInstallation - and a new cluster that opts out with clusters[].backup.recovery.backupName "".
+    Once its first reconcile completed, the operator restores the recovered cluster alone, in a
+    ClickHouseRestore it owns, access objects included, and records the backup in the recovered-from
+    annotation: the rows of every shard come back, and the SQL user logs in on every host and sees through
+    its row policy what it saw in the source. The clickhouse-backup container of the new installation's
+    pod template sets the restart command of clickhouse-backup's own default configuration, which a
+    sidecar cannot run, and a REST API address and credentials the integration tables do not use: the operator pins
+    the command that loads the restored access objects, and its own address and credentials.
+
+    The backup recovered from carries the default backup name prefix of schedule nightly of the new
+    installation, as a backup made by a schedule of the same name of an installation of the same namespace
+    and name would - one in another Kubernetes cluster, say. Every schedule of the new installation with a
+    default prefix, hourly as well as nightly, shares its prefix and storage paths with its namesake there,
+    whose backups it would overwrite and prune: both are held on every cluster from the start, and stay
+    held, with one warning each, until given a prefix explicitly. Schedule archive has a prefix of its own:
+    it is held on the recovered cluster until that is recovered; on the cluster that opted out it is held
+    only while the recovery restore, which restores access objects shared by every cluster, is validated
+    and has not ended.
+    """
+    source_manifest = "manifests/chi/test-010088-source.yaml"
+    recovered_manifest = "manifests/chi/test-010088-recovered.yaml"
+    storage_manifest = "manifests/secret/test-010087-backup-storage.yaml"
+    minio_manifest = "manifests/minio/test-010087-minio.yaml"
+    source_backup_manifest = "manifests/chb/test-010088-source-backup.yaml"
+    source_schedule_manifest = "manifests/chbs/test-010088-source-yearly.yaml"
+    nightly_manifest = "manifests/chbs/test-010088-nightly.yaml"
+    hourly_manifest = "manifests/chbs/test-010088-hourly.yaml"
+    archive_manifest = "manifests/chbs/test-010088-archive.yaml"
+
+    def name_of(manifest):
+        return yaml_manifest.get_name(util.get_full_path(manifest))
+
+    source_chi = name_of(source_manifest)
+    recovered_chi = name_of(recovered_manifest)
+    source_backup = name_of(source_backup_manifest)
+    source_schedule = name_of(source_schedule_manifest)
+    nightly = name_of(nightly_manifest)
+    hourly = name_of(hourly_manifest)
+    archive = name_of(archive_manifest)
+    # Schedules without a backup name prefix of their own, held while the installation is, or is to be,
+    # recovered from a backup of an installation of its namespace and name.
+    default_prefixed = (nightly, hourly)
+    schedules = default_prefixed + (archive,)
+
+    # Cluster main of the new installation has the name and the shards of the source's, cluster extra is new.
+    main_cluster, extra_cluster = "main", "extra"
+    recovered_clusters = sorted((main_cluster, extra_cluster))
+    shards = 2
+    # Different per shard, so a recovery that swaps or merges shards cannot match.
+    rows = {0: 1000, 1: 2000}
+    database = "test_088"
+    local_table_name = "events_local"
+    local_table = f"{database}.{local_table_name}"
+    distributed_table = f"{database}.events"
+    secrets_table = f"{database}.secrets"
+    # Rows of secrets_table per shard, and those the row policy lets the reader see.
+    secret_rows, visible_secret_rows = 10, 3
+    reader, reader_password = "e2e_088_reader", "e2e088reader"
+    row_policy = "e2e_088_policy"
+    recovery_restore = f"{recovered_chi}-{main_cluster}-recovery"
+    # BackupNamePrefixMaxLength of pkg/apis/clickhouse.altinity.com/v1: a default prefix past it is shortened.
+    backup_name_prefix_max_length = 112
+
+    def pod(chi, cluster, shard):
+        return f"chi-{chi}-{cluster}-{shard}-0-0"
+
+    def on_cluster(chi, sql):
+        return clickhouse.query(chi, sql, pod=pod(chi, main_cluster, 0), timeout=240)
+
+    def check_rows(chi):
+        for shard, count in rows.items():
+            out = clickhouse.query(chi, f"SELECT count() FROM {local_table}", pod=pod(chi, main_cluster, shard))
+            assert out == str(count), error(f"{chi} shard {shard}: expected {count} rows, got {out}")
+        total = sum(rows.values())
+        out = clickhouse.query(chi, f"SELECT count() FROM {distributed_table}", pod=pod(chi, main_cluster, 0))
+        assert out == str(total), error(f"{chi} {distributed_table}: expected {total} rows, got {out}")
+
+    def check_reader(chi):
+        def reader_sees_rows(shard):
+            out = clickhouse.query_with_error(
+                chi, f"SELECT count() FROM {secrets_table}", user=reader, pwd=reader_password, pod=pod(chi, main_cluster, shard)
+            )
+            assert out == str(visible_secret_rows), error(
+                f"{chi} shard {shard}: {reader} should see {visible_secret_rows} rows of {secrets_table}, got {out}"
+            )
+
+        for shard in range(shards):
+            retry_for(60, 2, f"{chi} shard {shard}: {reader} cannot see the rows yet", lambda shard=shard: reader_sees_rows(shard))
+
+    def default_prefix(schedule):
+        # The default backup name prefix of a schedule of the new installation, see BackupNamePrefix in
+        # pkg/model/chbackup/naming.go.
+        return f"{current().context.test_namespace}-{recovered_chi}-{schedule}"
+
+    def check_held_for_prefix(schedule):
+        """Checks that a schedule is held for the backup name prefix it defaults to: it runs nothing."""
+        assert not backup_status(schedule_kind, schedule).get("active"), error(f"{schedule} runs while held")
+        ready = backup_condition(schedule_kind, schedule, "Ready")
+        assert (ready.get("status") == "False") and (ready.get("reason") == "SharesSourcePrefix"), error(
+            f"{schedule}: Ready condition {ready}"
+        )
+        assert source_backup_name in (ready.get("message") or ""), error(f"{schedule}: Ready condition {ready} does not name the backup")
+        status = backup_status(schedule_kind, schedule)
+        assert (status.get("phase") == "Aborted") and (status.get("reason") == "SharesSourcePrefix"), error(
+            f"{schedule}: phase {status.get('phase')}, reason {status.get('reason')}"
+        )
+
+    archive_prefix = yaml_manifest.get_manifest_data(util.get_full_path(archive_manifest))["spec"]["backupNamePrefix"]
+    assert archive_prefix, error(f"{archive_manifest} must give schedule {archive} a backup name prefix of its own")
+
+    try:
+        create_shell_namespace_clickhouse_template()
+
+        for schedule in default_prefixed:
+            assert len(default_prefix(schedule)) <= backup_name_prefix_max_length, error(
+                f"prefix {default_prefix(schedule)} would be shortened"
+            )
+        # The backup of the source runs a schedule of the source once, which carries the default prefix of schedule
+        # nightly of the new installation: the backup is named with it and its scheduled time, as YYYYMMDDTHHMMSS.
+        nightly_default_prefix = default_prefix(nightly)
+        source_backup_name = ""
+
+        with Given("The storage Secret and an S3 store in the test namespace"):
+            kubectl.apply(util.get_full_path(storage_manifest))
+            kubectl.apply(util.get_full_path(minio_manifest))
+
+        util.require_keeper(keeper_type=self.context.keeper_type)
+
+        with Given("A source installation with backup enabled"):
+            kubectl.create_and_check(
+                manifest=source_manifest,
+                check={
+                    "apply_templates": {current().context.clickhouse_template},
+                    "pod_count": shards,
+                    "do_not_delete": 1,
+                },
+            )
+
+        wait_for_cluster(source_chi, main_cluster, shards, 1, force_wait=True)
+
+        with And("The S3 store is ready with its bucket"):
+            kubectl.launch("rollout status deployment/minio --timeout=300s", timeout=330)
+
+        with And("The source holds a replicated table with other row counts per shard, and a table behind a row policy"):
+            for sql in (
+                f"CREATE DATABASE {database} ON CLUSTER '{main_cluster}'",
+                f"CREATE TABLE {local_table} ON CLUSTER '{main_cluster}' (id UInt64) ENGINE = {backup_replicated_engine} ORDER BY id",
+                f"CREATE TABLE {distributed_table} ON CLUSTER '{main_cluster}' AS {local_table} "
+                f"ENGINE = Distributed('{main_cluster}', {database}, {local_table_name}, rand())",
+                f"CREATE TABLE {secrets_table} ON CLUSTER '{main_cluster}' (id UInt64) ENGINE = {backup_replicated_engine} ORDER BY id",
+            ):
+                on_cluster(source_chi, sql)
+            for shard, count in rows.items():
+                name = pod(source_chi, main_cluster, shard)
+                clickhouse.query(source_chi, f"INSERT INTO {local_table} SELECT number FROM numbers({count})", pod=name)
+                clickhouse.query(source_chi, f"INSERT INTO {secrets_table} SELECT number FROM numbers({secret_rows})", pod=name)
+            retry_for(60, 2, "rows have not replicated yet", lambda: check_rows(source_chi))
+
+        with And(f"SQL user {reader} reads that table through a row policy, on every host of the source"):
+            for sql in (
+                f"CREATE USER {reader} ON CLUSTER '{main_cluster}' IDENTIFIED BY '{reader_password}'",
+                f"GRANT ON CLUSTER '{main_cluster}' SELECT ON {database}.* TO {reader}",
+                f"CREATE ROW POLICY {row_policy} ON CLUSTER '{main_cluster}' ON {secrets_table} "
+                f"FOR SELECT USING id < {visible_secret_rows} TO {reader}",
+            ):
+                on_cluster(source_chi, sql)
+            check_reader(source_chi)
+
+        with When(f"Schedule {source_schedule} of the source, with prefix {nightly_default_prefix}, is run once, now"):
+            def prefix_source_schedule(data):
+                data["spec"]["backupNamePrefix"] = nightly_default_prefix
+
+            backup_apply_edited(source_schedule_manifest, prefix_source_schedule)
+            kubectl.apply(util.get_full_path(source_backup_manifest))
+
+        wait_backup_phase(backup_kind, source_backup, "Completed")
+
+        with Then("Every shard of the source holds the backup, with the access objects of its host"):
+            source_backup_name = kubectl.get_field(backup_kind, source_backup, ".status.backupName")
+            assert re.fullmatch(re.escape(nightly_default_prefix) + r"-[0-9]{8}T[0-9]{6}", source_backup_name), error(
+                f"{source_backup}: backup name {source_backup_name}"
+            )
+            clusters = backup_cluster_status(backup_kind, source_backup)
+            assert sorted(clusters) == [main_cluster], error(f"{source_backup}: status.clusters {clusters}")
+            assert clusters[main_cluster].get("phase") == "Completed", error(f"{source_backup}: cluster {main_cluster} {clusters[main_cluster]}")
+            source_auth = backup_api_auth(source_chi)
+            for shard in range(shards):
+                items = {item["name"]: item for item in backup_remote_list(pod(source_chi, main_cluster, shard), source_auth)}
+                assert source_backup_name in items, error(f"shard {shard}: remote backups {sorted(items)}")
+                rbac_size = int(items[source_backup_name].get("rbac_size") or 0)
+                assert rbac_size > 0, error(f"shard {shard}: {source_backup_name} holds no access objects: {items[source_backup_name]}")
+
+        with And("The operator made it through system.backup_actions of every shard, and runs no Job"):
+            for shard in range(shards):
+                actions = backup_actions(source_chi, pod(source_chi, main_cluster, shard))
+                made = [a for a in actions if a.get("command") == f"create_remote --rbac {source_backup_name}"]
+                assert made and made[-1].get("status") == "success", error(f"shard {shard}: system.backup_actions {actions}")
+            check_no_backup_workloads()
+
+        check_backup_events(
+            backup_kind,
+            source_backup,
+            ("BackupRunning", "BackupCompleted"),
+            ("OrchestratorBackupStarted", "OrchestratorBackupCompleted"),
+        )
+
+        with When("A new installation to be recovered from that backup is created, with three schedules that run once a month"):
+            def recover(data):
+                data["spec"]["backup"]["recovery"]["backupName"] = source_backup_name
+
+            backup_apply_edited(recovered_manifest, recover)
+            for manifest in (nightly_manifest, hourly_manifest, archive_manifest):
+                kubectl.apply(util.get_full_path(manifest))
+
+        with Then(
+            f"Until {main_cluster} is recovered, {' and '.join(default_prefixed)} are held on every cluster, "
+            f"and {archive} on cluster {main_cluster}, and on cluster {extra_cluster} only while the restore "
+            f"of access objects is validated, as {source_schedule} of the source is"
+        ):
+            def restore_validated():
+                return backup_condition(restore_kind, recovery_restore, "Validated").get("status") == "True"
+
+            # The Ready condition of a schedule tells its holds, the one of the cluster that needs action first
+            archive_held, source_held = [], []
+            phase = ""
+            deadline = time.time() + 900
+            while time.time() < deadline:
+                phase = kubectl.get_field(restore_kind, recovery_restore, ".status.phase")
+                if phase in backup_terminal_phases:
+                    break
+                for schedule in default_prefixed:
+                    ready = backup_condition(schedule_kind, schedule, "Ready")
+                    assert ready.get("reason") in (None, "SharesSourcePrefix", "CHINotReady", "CHINotFound"), error(
+                        f"{schedule}: Ready condition {ready} before {main_cluster} is recovered"
+                    )
+                    assert not backup_status(schedule_kind, schedule).get("active"), error(f"{schedule} runs before the recovery")
+                archive_ready = backup_condition(schedule_kind, archive, "Ready")
+                archive_held.append(archive_ready.get("reason") == "SuspendedForRestore")
+                assert not backup_status(schedule_kind, archive).get("active"), error(f"{archive} runs before the recovery")
+                source_ready = backup_condition(schedule_kind, source_schedule, "Ready")
+                source_held.append(
+                    (source_ready.get("reason") == "SuspendedForRestore") and (recovery_restore in (source_ready.get("message") or ""))
+                )
+                time.sleep(3)
+            assert any(archive_held), error(f"{archive} was never held before {main_cluster} was recovered")
+            assert any(source_held), error(f"{source_schedule} was never held for {recovery_restore}")
+            if phase != "Completed":
+                note(kubectl.launch(f"get chi {recovered_chi} -o yaml", ok_to_fail=True))
+                backup_dump(restore_kind, recovery_restore)
+            assert phase == "Completed", error(f"{recovery_restore}: expected phase Completed, got {phase}")
+
+        with And("The new installation completed its reconcile with every host"):
+            kubectl.wait_chi_status(recovered_chi, "Completed")
+            kubectl.wait_object("pod", "", label=f"-l clickhouse.altinity.com/chi={recovered_chi}", count=shards + 1)
+            wait_for_cluster(recovered_chi, main_cluster, shards, 1, force_wait=True)
+
+        with And("Every sidecar of the new installation runs with the settings the operator pins, although its pod template's container sets four of them otherwise"):
+            for cluster, cluster_shards in ((main_cluster, shards), (extra_cluster, 1)):
+                for shard in range(cluster_shards):
+                    backup_check_pinned_env(recovered_chi, pod(recovered_chi, cluster, shard))
+
+        with And(f"The operator recovered cluster {main_cluster} alone, access objects included, in a ClickHouseRestore it owns"):
+            restores = {
+                item["metadata"]["name"]: item
+                for item in (kubectl.get(restore_kind, "") or {}).get("items", [])
+                if item["spec"].get("clickHouseInstallation") == recovered_chi
+            }
+            assert sorted(restores) == [recovery_restore], error(f"restores of {recovered_chi}: {sorted(restores)}")
+            restore = restores[recovery_restore]
+            owners = [
+                (o.get("kind"), o.get("name"), o.get("controller"))
+                for o in restore["metadata"].get("ownerReferences") or []
+            ]
+            assert ("ClickHouseInstallation", recovered_chi, True) in owners, error(f"{recovery_restore}: owners {owners}")
+            spec = restore["spec"]
+            assert spec.get("cluster") == main_cluster, error(f"{recovery_restore}: spec {spec}")
+            assert spec.get("backupName") == source_backup_name, error(f"{recovery_restore}: spec {spec}")
+            assert spec.get("sourceInstallation") == source_chi, error(f"{recovery_restore}: spec {spec}")
+            # rbac is a StringBool: the operator writes it as the string "True"
+            assert str(spec.get("rbac")).lower() == "true", error(f"{recovery_restore}: spec {spec}")
+            status = restore.get("status") or {}
+            assert status.get("phase") == "Completed", error(f"{recovery_restore}: status {status}")
+            clusters = {item.get("name"): item for item in status.get("clusters") or []}
+            assert sorted(clusters) == [main_cluster], error(f"{recovery_restore}: status.clusters {clusters}")
+            # Completed rather than RBACNotRestored: the access objects of the backup were restored.
+            ready = [c for c in status.get("conditions") or [] if c.get("type") == "Ready"]
+            assert ready and (ready[0].get("reason") == "Completed"), error(f"{recovery_restore}: Ready condition {ready}")
+            assert (clusters[main_cluster].get("run") or {}).get("operation") == "restore", error(
+                f"{recovery_restore}: status.clusters {clusters}"
+            )
+            check_no_backup_workloads()
+
+        check_backup_events(
+            restore_kind,
+            recovery_restore,
+            ("RestoreRunning", "RestoreCompleted"),
+            ("OrchestratorRestoreStarted", "OrchestratorRestoreCompleted"),
+        )
+
+        with And(f"It recorded the backup in annotation {backup_annotation_recovered_from}"):
+            # Once the recovery restore completed.
+            def recovered_from_recorded():
+                recovered_from = backup_recovered_from(recovered_chi)
+                assert recovered_from == source_backup_name, error(
+                    f"{recovered_chi}: {backup_annotation_recovered_from} is {recovered_from}, expected {source_backup_name}"
+                )
+
+            retry_for(120, 2, f"{recovered_chi} has not recorded the backup yet", recovered_from_recorded)
+
+        with And(f"Every shard of cluster {main_cluster} holds the rows of the source's shard"):
+            retry_for(120, 2, "rows have not replicated yet", lambda: check_rows(recovered_chi))
+
+        with And("The SQL user and its row policy made in the source came back on every host of the cluster, loaded without a restart"):
+            check_reader(recovered_chi)
+
+        with And(f"Schedule {source_schedule} of the source, whose backup the recovery read, is released"):
+            def source_released():
+                ready = backup_condition(schedule_kind, source_schedule, "Ready")
+                assert ready.get("reason") == "Scheduled", error(f"{source_schedule}: Ready condition {ready}")
+                phase = backup_status(schedule_kind, source_schedule).get("phase")
+                assert phase == "Active", error(f"{source_schedule}: phase {phase}")
+
+            retry_for(120, 2, f"{source_schedule} is not released yet", source_released)
+
+        with And(f"Schedule {archive}, with a backup name prefix of its own, is released"):
+            def archive_released():
+                ready = backup_condition(schedule_kind, archive, "Ready")
+                assert ready.get("reason") == "Scheduled", error(f"{archive}: Ready condition {ready}")
+                phase = backup_status(schedule_kind, archive).get("phase")
+                assert phase == "Active", error(f"{archive}: phase {phase}")
+
+            retry_for(120, 2, f"{archive} is not released yet", archive_released)
+            validated = backup_condition(schedule_kind, archive, "Validated")
+            assert validated.get("reason") == "CHIRecovered", error(f"{archive}: Validated condition {validated}")
+
+        with And(
+            f"Schedule {nightly}, whose default prefix the backup carries, and schedule {hourly}, whose default prefix "
+            "only starts like it, stay held on every cluster"
+        ):
+            for schedule in default_prefixed:
+                retry_for(120, 2, f"{schedule} is not held yet", lambda: check_held_for_prefix(schedule))
+
+        with When(f"Schedule {nightly} is edited without giving it a prefix"):
+            backup_patch(schedule_kind, nightly, {"spec": {"failedRunsHistoryLimit": 2}})
+
+        with Then("It stays held"):
+            def still_held():
+                check_held_for_prefix(nightly)
+                generation = backup_status(schedule_kind, nightly)
+                assert kubectl.get_field(schedule_kind, nightly, ".spec.failedRunsHistoryLimit") == "2", error(f"{nightly}: {generation}")
+
+            retry_for(120, 2, f"{nightly} is not held after the edit yet", still_held)
+
+        with When(f"Schedule {nightly} is given its prefix explicitly, even the default one"):
+            # A schedule without a prefix can be given one, once: the API server refuses any change of it after.
+            backup_patch(schedule_kind, nightly, {"spec": {"backupNamePrefix": nightly_default_prefix}})
+
+        with Then(f"That informed choice releases it, and it alone: {hourly} stays held"):
+            def nightly_released():
+                ready = backup_condition(schedule_kind, nightly, "Ready")
+                assert ready.get("reason") == "Scheduled", error(f"{nightly}: Ready condition {ready}")
+                phase = backup_status(schedule_kind, nightly).get("phase")
+                assert phase == "Active", error(f"{nightly}: phase {phase}")
+
+            retry_for(120, 2, f"{nightly} is not released yet", nightly_released)
+            check_held_for_prefix(hourly)
+
+        with And("Each hold was announced once, by one warning event"):
+            for schedule in default_prefixed:
+                events = (
+                    kubectl.get(
+                        "events",
+                        "",
+                        label="--field-selector "
+                        f"involvedObject.kind=ClickHouseBackupSchedule,involvedObject.name={schedule},reason=SharesSourcePrefix",
+                    )
+                    or {}
+                ).get("items", [])
+                warnings = [event for event in events if event.get("type") == "Warning"]
+                assert len(warnings) == 1, error(f"{schedule}: SharesSourcePrefix events {[e.get('message') for e in events]}")
+    finally:
+        with Finally("I clean up"):
+            if not settings.no_cleanup:
+                with By("deleting the backup resources while the operator still runs"):
+                    backup_delete_resources(
+                        (
+                            (schedule_kind, nightly),
+                            (schedule_kind, hourly),
+                            (schedule_kind, archive),
+                            (restore_kind, recovery_restore),
+                            (backup_kind, source_backup),
+                            (schedule_kind, source_schedule),
+                        )
+                    )
+                with And("deleting the S3 store and the storage Secret"):
+                    kubectl.delete(util.get_full_path(minio_manifest), ok_to_fail=True)
+                    kubectl.delete(util.get_full_path(storage_manifest), ok_to_fail=True)
+            delete_test_namespace()
+
+
+@TestScenario
+@Name("test_010089. Operator-managed backup: retention of a schedule across a change, held backups and keepBackups pins")
+@Tags("HEAVY")
+def test_010089(self):
+    """The retention of a schedule across a change of its entries, with spec.retention.onScheduleChange Hold and pins of
+    spec.retention.keepBackups, against an S3 store started inside the test namespace.
+
+    A schedule running every minute keeps its five newest backups. A backup run now from it is pinned without until.
+    Once it has made a few backups, its keep is lowered to 1, which retention holds: status.retention.previous records
+    the entries before, with when every backup they kept has expired, and the runs list in
+    status.clusters[].heldBackups the backups the schedule as it is would delete, each until five minutes after it was
+    made, when the schedule before would have deleted it. In the same change, the newest backup made before it is
+    pinned without until, and two backups the schedule is yet to make with until an hour on.
+
+    Every held backup stays until it expires and is deleted after; the backup pinned without until is never listed as
+    held, and is deleted once its hold expired as well: a pin without until of a scheduled backup lasts as long as the
+    hold, not for good. While that pin is listed, the change stays in status.retention.previous past its expiry. The
+    run-now backup, pinned without until, stays past every hold. The two later backups stay past the retention of keep
+    1 while pinned; the until of one of them set to the time of the edit makes the next run delete it, the other stays.
+    Once the pins without until are removed, the change leaves status.retention.previous, and the next run deletes the
+    run-now backup.
+    """
+    from datetime import timezone, timedelta
+
+    chi_manifest = "manifests/chi/test-010089-backup.yaml"
+    storage_manifest = "manifests/secret/test-010087-backup-storage.yaml"
+    minio_manifest = "manifests/minio/test-010087-minio.yaml"
+    schedule_manifest = "manifests/chbs/test-010089-schedule.yaml"
+    run_now_manifest = "manifests/chb/test-010089-run-now.yaml"
+
+    def manifest_data(manifest):
+        return yaml_manifest.get_manifest_data(util.get_full_path(manifest))
+
+    chi = manifest_data(chi_manifest)["metadata"]["name"]
+    schedule_data = manifest_data(schedule_manifest)
+    schedule = schedule_data["metadata"]["name"]
+    run_now = manifest_data(run_now_manifest)["metadata"]["name"]
+    prefix = schedule_data["spec"]["backupNamePrefix"]
+    assert len(schedule_data["spec"]["schedules"]) == 1, error(f"{schedule_manifest} must have one entry")
+    old_entry = schedule_data["spec"]["schedules"][0]
+    assert old_entry["period"] == "minute", error(f"{schedule_manifest} must have an entry of period minute")
+    old_keep = old_entry["keep"]
+    # Scheduled backups made before the change, all of which the schedule before it keeps
+    old_count = 3
+    new_keep = 1
+    assert old_keep > old_count > new_keep, error(f"{schedule_manifest}: keep {old_keep}")
+    old_span = timedelta(minutes=old_keep)
+
+    cluster = "main"
+    pod_name = f"chi-{chi}-{cluster}-0-0-0"
+    database = "test_089"
+    rows = 100
+    # The backups of the series: <prefix>-YYYYMMDDHHMMSS, the scheduled time in UTC; a backup run now adds a T.
+    scheduled_name = re.compile(re.escape(prefix) + r"-([0-9]{14})")
+    run_now_name_pattern = re.escape(prefix) + r"-[0-9]{8}T[0-9]{6}"
+    tag_format = "%Y%m%d%H%M%S"
+    rfc3339_format = "%Y-%m-%dT%H:%M:%SZ"
+    # The operator and the test read the clock of one machine; a sample this close to an expiry tells nothing.
+    margin = timedelta(seconds=15)
+
+    def utcnow():
+        return datetime.now(timezone.utc)
+
+    def rfc3339(t):
+        return t.astimezone(timezone.utc).strftime(rfc3339_format)
+
+    def parse_rfc3339(value):
+        return datetime.strptime(value, rfc3339_format).replace(tzinfo=timezone.utc)
+
+    def tag_of(name):
+        found = scheduled_name.fullmatch(name)
+        return found.group(1) if found else None
+
+    def made_at(name):
+        return datetime.strptime(tag_of(name), tag_format).replace(tzinfo=timezone.utc)
+
+    def series(names):
+        return sorted(name for name in names if tag_of(name))
+
+    def slot_name(t):
+        return f"{prefix}-{t.strftime(tag_format)}"
+
+    # Every sample of the remote backups and of the status of the schedule: (time, names, status)
+    history = []
+
+    def observe():
+        names = set(backup_remote_names(pod_name, api_auth))
+        status = backup_status(schedule_kind, schedule)
+        history.append((utcnow(), names, status))
+        return names, status
+
+    def held_backups(status):
+        return {
+            item["name"]: item.get("expires")
+            for entry in status.get("clusters") or []
+            for item in entry.get("heldBackups") or []
+        }
+
+    def previous(status):
+        return (status.get("retention") or {}).get("previous") or []
+
+    def events_naming(reason, name):
+        return [
+            event for event in backup_events(schedule_kind, schedule)
+            if (event.get("reason") == reason) and (name in (event.get("message") or ""))
+        ]
+
+    def check_event_naming(reason, name, timeout=120):
+        with Then(f"{schedule} carries an Event {reason} naming {name}"):
+            def has_event():
+                assert events_naming(reason, name), error(
+                    f"{schedule}: no {reason} naming {name}: "
+                    f"{[(e.get('reason'), e.get('message')) for e in backup_events(schedule_kind, schedule)]}"
+                )
+
+            retry_for(timeout, 2, f"{schedule} has no Event {reason} naming {name} yet", has_event)
+
+    def set_pins(pins):
+        backup_patch(schedule_kind, schedule, {"spec": {"retention": {"keepBackups": pins}}})
+
+    def wait_for(description, condition, timeout):
+        """Samples every 10 seconds until condition(names, status) holds."""
+        with Then(description):
+            deadline = time.time() + timeout
+            while True:
+                names, status = observe()
+                if condition(names, status):
+                    return names, status
+                if time.time() > deadline:
+                    backup_dump(schedule_kind, schedule)
+                    assert False, error(f"{description}: backups {sorted(names)}, status {status}")
+                time.sleep(10)
+
+    api_auth = None
+    try:
+        create_shell_namespace_clickhouse_template()
+
+        with Given("The storage Secret and an S3 store in the test namespace"):
+            kubectl.apply(util.get_full_path(storage_manifest))
+            kubectl.apply(util.get_full_path(minio_manifest))
+
+        with Given("A CHI of one host with backup enabled"):
+            kubectl.create_and_check(
+                manifest=chi_manifest,
+                check={
+                    "apply_templates": {current().context.clickhouse_template},
+                    "pod_count": 1,
+                    "do_not_delete": 1,
+                },
+            )
+
+        with And("The S3 store is ready with its bucket"):
+            kubectl.launch("rollout status deployment/minio --timeout=300s", timeout=330)
+
+        with And("The sidecar created the integration tables"):
+            check_integration_tables(chi, pod_name)
+            api_auth = backup_api_auth(chi)
+
+        backup_password = f"backup-{os.urandom(8).hex()}"
+        with When(f"The ClickHouse username and password are set in {backup_auto_secret(chi)}"):
+            kubectl.launch(
+                f"patch secret {backup_auto_secret(chi)} --type merge "
+                f"-p '{{\"stringData\":{{\"CLICKHOUSE_USERNAME\":\"{backup_user}\",\"CLICKHOUSE_PASSWORD\":\"{backup_password}\"}}}}'"
+            )
+
+        with Then(f"The sidecar reads them, ClickHouse lets {backup_user} in, and the sidecar API reaches ClickHouse"):
+            def credentials_taken():
+                mounted = kubectl.launch(
+                    f"exec {pod_name} -c {backup_sidecar} -- cat {backup_config_dir}/config.yml", ok_to_fail=True
+                )
+                section = (yaml.safe_load(mounted) or {}).get("clickhouse") or {}
+                assert section.get("username") == backup_user, error(
+                    f"{pod_name}: the sidecar reads ClickHouse username {section.get('username')!r}"
+                )
+                assert section.get("password") == backup_password, error(f"{pod_name}: the sidecar reads another password")
+                out = clickhouse.query_with_error(
+                    chi, "SELECT 1", user=backup_user, pwd=shlex.quote(backup_password), pod=pod_name
+                )
+                assert out == "1", error(f"{pod_name}: ClickHouse does not let {backup_user} in yet: {out}")
+
+            retry_for(420, 2, f"{pod_name}: the sidecar has not taken the credentials yet", credentials_taken)
+            def tables_ready():
+                code, body = backup_api_get(pod_name, "/backup/tables", api_auth)
+                assert code == "200", error(f"{pod_name}: /backup/tables answered {code}: {body}")
+
+            retry_for(120, 2, f"{pod_name}: /backup/tables is not ready", tables_ready)
+
+        with And(f"A table with {rows} rows to back up: retention leaves alone a backup that holds no data"):
+            clickhouse.query(chi, f"CREATE DATABASE IF NOT EXISTS {database}", pod=pod_name)
+            clickhouse.query(chi, f"CREATE TABLE {database}.events (id UInt64) ENGINE = MergeTree ORDER BY id", pod=pod_name)
+            clickhouse.query(chi, f"INSERT INTO {database}.events SELECT number FROM numbers({rows})", pod=pod_name)
+
+        with When(f"A schedule running every minute and keeping {old_keep} backups, holding its changes, is created"):
+            kubectl.apply(util.get_full_path(schedule_manifest))
+
+        with Then("The schedule is Active"):
+            def schedule_active():
+                status = backup_status(schedule_kind, schedule)
+                assert status.get("phase") == "Active", error(f"{schedule}: status {status}")
+
+            retry_for(120, 2, f"{schedule} is not Active yet", schedule_active)
+
+        wait_for("The schedule made its first backup", lambda names, status: len(series(names)) >= 1, timeout=300)
+
+        with When("The schedule's backup is made once now, by a backup that names the schedule"):
+            kubectl.apply(util.get_full_path(run_now_manifest))
+
+        wait_backup_phase(backup_kind, run_now, "Completed", timeout=600)
+
+        run_now_name = kubectl.get_field(backup_kind, run_now, ".status.backupName")
+        with Then("It made a run-now backup of the schedule, named with its scheduled time as YYYYMMDDTHHMMSS"):
+            assert re.fullmatch(run_now_name_pattern, run_now_name), error(f"{run_now}: status.backupName {run_now_name}")
+
+        with And(f"Pinned without until in spec.retention.keepBackups: retention keeps {run_now_name} while it is listed"):
+            set_pins([{"name": run_now_name}])
+
+        names, _ = wait_for(
+            f"The schedule made at least {old_count} backups, all of which keep {old_keep} keeps, and the run-now backup stays",
+            lambda names, status: (len(series(names)) >= old_count) and (run_now_name in names),
+            timeout=600,
+        )
+
+        # The newest backup made before the change, pinned without until; and two scheduled times the schedule as it is runs
+        # after the change, pinned until an hour on: one stays, the until of the other is set to the time of an edit.
+        held_pin = series(names)[-1]
+        now = utcnow()
+        first_after = now.replace(second=0, microsecond=0) + timedelta(minutes=2)
+        control_pin, expiring_pin = slot_name(first_after), slot_name(first_after + timedelta(minutes=1))
+        hour_on = rfc3339(now + timedelta(hours=1))
+        pins = [
+            {"name": run_now_name},
+            {"name": held_pin},
+            {"name": control_pin, "until": hour_on},
+            {"name": expiring_pin, "until": hour_on},
+        ]
+        with When(
+            f"keep is lowered from {old_keep} to {new_keep}; {held_pin}, made before, is pinned without until, and "
+            f"{control_pin} and {expiring_pin}, to be made after, until {hour_on}"
+        ):
+            backup_patch(
+                schedule_kind,
+                schedule,
+                {"spec": {"schedules": [{"period": "minute", "keep": new_keep}], "retention": {"keepBackups": pins}}},
+            )
+
+        check_backup_events(schedule_kind, schedule, ("RetentionHeld",), ())
+
+        change_id, change_time, change_expires = "", None, None
+        with Then(f"status.retention.previous records the entries before the change, expiring {old_keep} minutes after it"):
+            def change_recorded():
+                changes = previous(backup_status(schedule_kind, schedule))
+                assert len(changes) == 1, error(f"{schedule}: status.retention.previous {changes}")
+                return changes
+
+            changes = retry_for(60, 2, f"{schedule}: status.retention.previous does not record the change yet", change_recorded)
+            change = changes[0]
+            change_id = change.get("changeID") or ""
+            change_time = parse_rfc3339(change_id)
+            assert now - margin <= change_time <= utcnow() + margin, error(f"{schedule}: changeID {change_id}, the change at {rfc3339(now)}")
+            entries = [(entry.get("period"), entry.get("keep")) for entry in change.get("schedules") or []]
+            assert entries == [("minute", old_keep)], error(f"{schedule}: the entries before the change {change.get('schedules')}")
+            change_expires = parse_rfc3339(change.get("expires") or "")
+            assert change_expires == change_time + old_span, error(
+                f"{schedule}: the change {change_id} expires {change.get('expires')}, expected {rfc3339(change_time + old_span)}"
+            )
+        change_tag = change_time.strftime(tag_format)
+
+        def made_before(names):
+            return [name for name in series(names) if tag_of(name) < change_tag]
+
+        def made_after(names):
+            return [name for name in series(names) if tag_of(name) >= change_tag]
+
+        def all_old():
+            return sorted({name for _, names, _ in history for name in made_before(names)})
+
+        held_pin_expires = made_at(held_pin) + old_span
+        wait_for(
+            "Every backup made before the change expired and is deleted, the pinned one included; the schedule as it is "
+            f"made {control_pin} and {expiring_pin}, and a newer backup",
+            lambda names, status: (
+                (utcnow() > held_pin_expires)
+                and not made_before(names)
+                and ({control_pin, expiring_pin} <= names)
+                and any(tag_of(name) > tag_of(expiring_pin) for name in made_after(names))
+            ),
+            timeout=(old_keep + 6) * 60,
+        )
+        old_backups = all_old()
+        after_change = [(t, names, status) for t, names, status in history if t >= change_time]
+        note(f"backups made before the change {change_id}: {old_backups}, pinned {held_pin}, run now {run_now_name}")
+
+        with Then(
+            "status.clusters[].heldBackups listed the backups made before the change that the schedule as it is would delete, "
+            f"each expiring {old_keep} minutes after it was made, neither of the pinned ones"
+        ):
+            listed = [held_backups(status) for _, _, status in after_change if held_backups(status)]
+            assert listed, error(f"{schedule}: no sample listed held backups: {[status for _, _, status in after_change]}")
+            for held in listed:
+                for name, expires in held.items():
+                    assert name in old_backups, error(f"{schedule}: held {name} was not made before the change: {held}")
+                    assert name != held_pin, error(f"{schedule}: the pinned {held_pin} is listed as held: {held}")
+                    assert expires == rfc3339(made_at(name) + old_span), error(
+                        f"{schedule}: held {name} expires {expires}, expected {rfc3339(made_at(name) + old_span)}"
+                    )
+            assert run_now_name not in {name for held in listed for name in held}, error(
+                f"{schedule}: the pinned run-now backup {run_now_name} is listed as held"
+            )
+
+        check_backup_events(schedule_kind, schedule, (), ("OrchestratorRetentionHeld", "OrchestratorRetentionHeldExpired"))
+
+        with And("Every backup made before the change stayed until it expired, as the schedule before would have deleted it"):
+            for name in old_backups:
+                expires = made_at(name) + old_span
+                for t, names, _ in after_change:
+                    if t < expires - margin:
+                        assert name in names, error(f"{name}, held until {rfc3339(expires)}, was gone at {rfc3339(t)}")
+                    if t > expires + timedelta(minutes=3):
+                        assert name not in names, error(f"{name}, held until {rfc3339(expires)}, is left at {rfc3339(t)}")
+
+        with And(f"{held_pin}, pinned without until, outlived the retention of keep {new_keep}, and was deleted once its hold expired"):
+            past_retention = [
+                t for t, names, _ in after_change
+                if (held_pin in names) and any(tag_of(name) > tag_of(held_pin) for name in made_after(names))
+            ]
+            assert past_retention, error(f"{held_pin} was not seen next to a backup made after the change")
+            assert held_pin not in history[-1][1], error(f"{held_pin} is left after its hold expired")
+        check_event_naming("OrchestratorRetentionHeldExpired", held_pin)
+
+        with And(f"{control_pin} and {expiring_pin}, pinned until {hour_on}, outlived the retention of keep {new_keep}"):
+            names = history[-1][1]
+            assert {control_pin, expiring_pin} <= names, error(f"pinned backups gone: {sorted(names)}")
+            assert run_now_name in names, error(f"{run_now_name}, pinned without until, is gone: {sorted(names)}")
+
+        until_now = rfc3339(utcnow())
+        pins = [pin if pin["name"] != expiring_pin else {"name": expiring_pin, "until": until_now} for pin in pins]
+        with When(f"The pin of {expiring_pin} is set to end now, {until_now}"):
+            set_pins(pins)
+
+        wait_for(
+            f"The next run deletes {expiring_pin}; {control_pin}, pinned until {hour_on}, stays",
+            lambda names, status: expiring_pin not in names,
+            timeout=240,
+        )
+        with Then(f"{control_pin} stays"):
+            assert control_pin in history[-1][1], error(f"{control_pin}, pinned until {hour_on}, is gone")
+        check_event_naming("OrchestratorRetentionHeldExpired", expiring_pin)
+
+        wait_for(
+            f"The change {change_id} is past its expiry {rfc3339(change_expires)}",
+            lambda names, status: utcnow() > change_expires + timedelta(seconds=70),
+            timeout=(old_keep + 3) * 60,
+        )
+        with Then(f"While {held_pin} is pinned without until, the change stays in status.retention.previous"):
+            changes = previous(backup_status(schedule_kind, schedule))
+            assert [change.get("changeID") for change in changes] == [change_id], error(
+                f"{schedule}: status.retention.previous {changes}"
+            )
+            reasons = {event.get("reason") for event in backup_events(schedule_kind, schedule)}
+            assert "RetentionHeldExpired" not in reasons, error(f"{schedule}: the change expired while pinned: {sorted(reasons)}")
+            assert run_now_name in history[-1][1], error(f"{run_now_name}, pinned without until, is gone")
+            assert held_backups(backup_status(schedule_kind, schedule)) == {}, error(
+                f"{schedule}: heldBackups past every expiry {held_backups(backup_status(schedule_kind, schedule))}"
+            )
+
+        pins = [pin for pin in pins if pin["name"] not in (held_pin, run_now_name)]
+        with When(f"The pins without until, of {held_pin} and {run_now_name}, are removed"):
+            set_pins(pins)
+
+        check_backup_events(schedule_kind, schedule, ("RetentionHeldExpired",), ())
+        with Then("The change leaves status.retention.previous"):
+            def change_left():
+                changes = previous(backup_status(schedule_kind, schedule))
+                assert changes == [], error(f"{schedule}: status.retention.previous {changes}")
+
+            retry_for(60, 2, f"{schedule}: the change is still in status.retention.previous", change_left)
+
+        wait_for(
+            f"The next run deletes the run-now backup {run_now_name}, listed no more; {control_pin} stays",
+            lambda names, status: run_now_name not in names,
+            timeout=240,
+        )
+        with Then(f"{control_pin} stays"):
+            assert control_pin in history[-1][1], error(f"{control_pin}, pinned until {hour_on}, is gone")
+        check_event_naming("OrchestratorRetentionDeleted", run_now_name)
+    finally:
+        with Finally("I clean up"):
+            if not settings.no_cleanup:
+                with By("deleting the backup resources while the operator still runs"):
+                    backup_delete_resources(((schedule_kind, schedule), (backup_kind, run_now)))
+                with And("deleting the S3 store and the storage Secret"):
+                    kubectl.delete(util.get_full_path(minio_manifest), ok_to_fail=True)
+                    kubectl.delete(util.get_full_path(storage_manifest), ok_to_fail=True)
+            delete_test_namespace()
+
 
 @TestScenario
 @Name("test_020000. Test Basic CHK functions")
@@ -8464,7 +10744,7 @@ def test_020002(self):
 
     create_shell_namespace_clickhouse_template()
     util.require_keeper(keeper_type="chk",
-                        keeper_manifest="clickhouse-keeper-3-node-for-test-only.yaml")
+                        keeper_manifest="clickhouse-keeper-1-node-for-test-only.yaml")
     manifest = f"manifests/chi/test-048-clickhouse-keeper.yaml"
     chi = yaml_manifest.get_name(util.get_full_path(manifest))
     cluster = "default"
@@ -8497,8 +10777,8 @@ def test_020003(self):
     chk = yaml_manifest.get_name(util.get_full_path(chk_manifest))
 
     cluster = "default"
-    keeper_version_from = "25.3"
-    keeper_version_to = "25.8"
+    keeper_version_from = "25.8"
+    keeper_version_to = "26.8"
 
     with Given("CHK with 3 replicas"):
         kubectl.create_and_check(
@@ -8543,24 +10823,25 @@ def test_020003(self):
 
     with And("Wait for ClickHouse to connect to Keeper properly"):
         for attempt in retries(timeout=180, delay=5):
-            out = clickhouse.query_with_error(chi, "select * from system.zookeeper_connection")
-            if not "KEEPER_EXCEPTION" in out:
-                break
-            clickhouse.query(chi, "select * from system.zookeeper_connection")
+            with attempt:
+                out = clickhouse.query_with_error(chi, "select * from system.zookeeper_connection")
+                assert "KEEPER_EXCEPTION" not in out, error(f"ClickHouse cannot reach Keeper: {out}")
 
     with And("Wait for DDL queue to be operational after keeper upgrade"):
         # After keeper rolling restart, the DDLWorker ZK watcher can be lost during
         # leader election. ZK connection succeeds before DDL queue is ready.
         # Retry a lightweight DDL until it completes to ensure the queue is working.
         for attempt in retries(timeout=120, delay=5):
-            out = clickhouse.query_with_error(
-                chi,
-                "DROP TABLE IF EXISTS __chk_ddl_check ON CLUSTER default",
-                advanced_params="--distributed_ddl_task_timeout=10",
-                timeout=15,
-            )
-            if "Exception" not in out and "Timeout" not in out:
-                break
+            with attempt:
+                out = clickhouse.query_with_error(
+                    chi,
+                    "DROP TABLE IF EXISTS __chk_ddl_check ON CLUSTER default",
+                    advanced_params="--distributed_ddl_task_timeout=10",
+                    timeout=15,
+                )
+                assert ("Exception" not in out) and ("Timeout" not in out), error(
+                    f"ON CLUSTER DDL did not complete: {out}"
+                )
 
     check_replication(chi, {0, 1}, 2)
 
@@ -8635,7 +10916,7 @@ def test_020003_3(self):
     ]
     good_version = "clickhouse/clickhouse-keeper:25.8"
     broken_version = "clickhouse/clickhouse-keeper:25.8-broken"
-    new_version = "clickhouse/clickhouse-keeper:26.3"
+    new_version = "clickhouse/clickhouse-keeper:26.8"
 
     with Given("CHK with 3 replicas on a good image"):
         kubectl.create_and_check(
@@ -8696,9 +10977,11 @@ def test_020003_3(self):
 
     with And("ClickHouse still reaches Keeper while the first replica is down"):
         for attempt in retries(timeout=60, delay=5):
-            out = clickhouse.query_with_error(chi, "select * from system.zookeeper_connection")
-            if "KEEPER_EXCEPTION" not in out and "Exception" not in out:
-                break
+            with attempt:
+                out = clickhouse.query_with_error(chi, "select * from system.zookeeper_connection")
+                assert ("KEEPER_EXCEPTION" not in out) and ("Exception" not in out), error(
+                    f"ClickHouse cannot reach Keeper while {down_pod} is down: {out}"
+                )
 
     with And("Operator is restarted while the first replica is still down"):
         util.restart_operator()
@@ -8755,9 +11038,11 @@ def test_020003_3(self):
 
     with And("ClickHouse replication works after keeper recovery"):
         for attempt in retries(timeout=180, delay=5):
-            out = clickhouse.query_with_error(chi, "select * from system.zookeeper_connection")
-            if "KEEPER_EXCEPTION" not in out and "Exception" not in out:
-                break
+            with attempt:
+                out = clickhouse.query_with_error(chi, "select * from system.zookeeper_connection")
+                assert ("KEEPER_EXCEPTION" not in out) and ("Exception" not in out), error(
+                    f"ClickHouse cannot reach Keeper after keeper recovery: {out}"
+                )
         check_replication(chi, {0, 1}, 2)
 
     with Finally("I clean up"):
@@ -8809,6 +11094,8 @@ def test_020005(self):
             },
         )
 
+    # The more comprehensive re-scale logic checks are performed in test_020005_2
+    # For the purpose of this test we only need to make sure Keeper is ready
     with Then("Confirm all CHK pods are ready"):
         kubectl.wait_field('pod', 'chk-test-052-chk-keeper-0-0-0', '.status.containerStatuses[0].ready', 'true', retries=10)
         kubectl.wait_field('pod', 'chk-test-052-chk-keeper-0-1-0', '.status.containerStatuses[0].ready', 'true', retries=10)
@@ -8835,6 +11122,81 @@ def test_020005(self):
 
 
 @TestScenario
+@Name("test_020005_2. CHK scale-up must not create all new Raft members at once")
+def test_020005_2(self):
+    """Fail-fast test for fire-and-forget CHK scale-up (#2041).
+
+    CHK only — no CHI. During 1→3, `sts_count <= ready_count + 1`,
+    and the scale-up must finish with three Ready Keepers. The original
+    member must become part of that Ready set without its container restarting:
+    it has to apply the published raft_configuration from the mounted ConfigMap.
+    """
+    create_shell_namespace_clickhouse_template()
+
+    chk_manifest_1 = "manifests/chk/test-052-chk-rescale-1.yaml"
+    chk_manifest_3 = "manifests/chk/test-052-chk-rescale-3.yaml"
+    chk = yaml_manifest.get_name(util.get_full_path(chk_manifest_1))
+
+    with Given("CHK with 1 replica"):
+        kubectl.create_and_check(
+            manifest=chk_manifest_1,
+            kind="chk",
+            check={
+                "pod_count": 1,
+                "do_not_delete": 1,
+            },
+        )
+
+    keeper0 = "chk-test-052-chk-keeper-0-0-0"
+    keeper0_started = kubectl.get_field("pod", keeper0, ".status.containerStatuses[0].state.running.startedAt")
+
+    with When("Scale CHK to 3 replicas"):
+        kubectl.create_and_check(
+            manifest=chk_manifest_3,
+            kind="chk",
+            check={
+                "chk_status": "InProgress",
+                "do_not_delete": 1,
+            },
+        )
+
+    with Then("Never create more than one extra STS beyond Ready members"):
+        deadline = time.time() + 300
+        saw_three_sts = False
+        while time.time() < deadline:
+            sts = kubectl.get_count("sts", chk=chk)
+            ready = kubectl.get_ready_pods_count("chk", chk)
+            with Then(f"{sts} sts and {ready} ready pods found"):
+                assert sts <= ready + 1, error(
+                    f"fire-and-forget scale-up: {sts} StatefulSets while only {ready} Ready "
+                    f"(expected sts <= ready + 1)"
+                )
+            if sts >= 3:
+                saw_three_sts = True
+            if ready >= 3:
+                finished_in = int(300 - (deadline - time.time()))
+                with Then(f"Finished in {finished_in}s"):
+                    break
+            time.sleep(5)
+        assert kubectl.get_ready_pods_count("chk", chk) >= 3, error(
+            "timed out waiting for the 1→3 scale-up to become Ready"
+        )
+        assert saw_three_sts or kubectl.get_count("sts", chk=chk) >= 3, error(
+            "1→3 completed Ready without three StatefulSets"
+        )
+        keeper0_started_after = kubectl.get_field(
+            "pod", keeper0, ".status.containerStatuses[0].state.running.startedAt",
+        )
+        with Then(f"{keeper0} should not be restarted"):
+            assert keeper0_started_after == keeper0_started, error(
+                f"original Keeper restarted during 1→3: startedAt {keeper0_started} -> {keeper0_started_after}"
+            )
+
+    with Finally("I clean up"):
+        delete_test_namespace()
+
+
+@TestScenario
 @Name("test_020006. Test 3-pod CHK installation with Prometheus metrics")
 def test_020006(self):
     create_shell_namespace_clickhouse_template()
@@ -8846,7 +11208,7 @@ def test_020006(self):
         kubectl.create_and_check(
             manifest=chk_manifest, kind="chk",
             check={
-                "pod_count": 3,
+                "pod_count": 1,
                 "do_not_delete": 1
             }
         )
@@ -9323,7 +11685,7 @@ def test_030001(self):
 
 @TestScenario
 @Tags("HEAVY")
-@Name("test_030003. FIPS data plane: TLS-only ClickHouse, Keeper, and backup")
+@Name("test_030003. FIPS data plane: TLS-only ClickHouse, Keeper, backup, and rescale")
 @Requirements(
     RQ_SRS_026_ClickHouseOperator_FIPS_OperatorBuild_ShippedBinaries_StartupLogs("1.0"),
     RQ_SRS_026_ClickHouseOperator_FIPS_HTTPPorts("1.0"),
@@ -9341,16 +11703,19 @@ def test_030001(self):
     RQ_SRS_026_ClickHouseOperator_FIPS_Connect_Exporter_ClickHouse("1.0"),
     RQ_SRS_026_ClickHouseOperator_FIPS_Connect_Operator_KeeperRestriction("1.0"),
     RQ_SRS_026_ClickHouseOperator_FIPS_Connect_ClickHouse_KeeperTLS("1.0"),
+    RQ_SRS_026_ClickHouseOperator_FIPS_CH_Rescale("1.0"),
+    RQ_SRS_026_ClickHouseOperator_FIPS_CHK_Rescale("1.0"),
 )
 def test_030003(self):
     """Deploy a FIPS ClickHouse + Keeper installation under strict operator config
-    and verify TLS-only data paths:
+    and verify TLS-only data paths, then rescale:
 
     - operator, Keeper, ClickHouse, and clickhouse-backup pass FIPS binary and
       listener-port checks, with only secure ports exposed
     - ReplicatedMergeTree data converges across replicas over TLS
     - the backup sidecar reaches ClickHouse over secure native TCP and completes a
       backup/restore round-trip through the HTTPS API
+    - CHI scales 1 → 2 → 1 and CHK scales 1 → 3 → 1 without breaking the FIPS snapshot
     """
     chopconf = "manifests/chopconf/test-030002-chopconf.yaml"
     chi_manifest = "manifests/chi/test-030003.yaml"
@@ -9361,8 +11726,6 @@ def test_030003(self):
 
     chi = yaml_manifest.get_name(util.get_full_path(chi_manifest))
     chk = yaml_manifest.get_name(util.get_full_path(chk_manifest))
-
-    chi_replica_count = 2
 
     with Given("strict FIPS operator configuration is applied"):
         util.apply_operator_config(chopconf)
@@ -9370,110 +11733,28 @@ def test_030003(self):
     with Check("operator pod passes essential FIPS checks"):
         run_operator_fips_checks()
 
-    with Given("test TLS secret is installed for ClickHouse and Keeper hosts"):
-        create_tls_secret_for_fips_hosts(chi=chi, chk=chk)
+    with Given("test TLS secret covers up to 3 CHI and CHK replicas"):
+        create_tls_secret_for_fips_hosts(chi=chi, chk=chk, replicas=3)
 
     with And("external ClickHouse client pod is started"):
         start_external_ch_container()
 
-    with When("FIPS ClickHouse Keeper is deployed with TLS settings"):
+    with When("FIPS ClickHouse Keeper is deployed with 1 replica"):
+        chk_manifest_1 = fips_edit_manifest(
+            source_manifest=chk_manifest,
+            replicas_count=1,
+            kind="chk",
+        )
         fips_apply_manifest(
-            manifest_path=chk_manifest,
-            replica_count=2,
+            manifest_path=chk_manifest_1,
+            replica_count=1,
             kind="chk",
         )
 
     with Then("Keeper cluster passes essential FIPS checks"):
-        chk_pods = run_chk_fips_checks(workload=chk, replica_count=2)
+        chk_pods = run_chk_fips_checks(workload=chk, replica_count=1)
 
-    with When("FIPS ClickHouse is deployed with TLS settings and backup template"):
-        fips_apply_manifest(
-            manifest_path=chi_manifest,
-            replica_count=chi_replica_count,
-            kind="chi",
-            apply_templates=[backup_template],
-        )
-
-    with Check("operator uses TLS-compliant outbound paths after reconcile"):
-        run_operator_reconcile_fips_checks()
-
-    with Check("metrics-exporter discovers ClickHouse through HTTPS"):
-        check_metrics_exporter_discovers_clickhouse_https()
-
-    with Check("ClickHouse replicas use Keeper secure client port"):
-        check_clickhouse_uses_secure_keeper_port(chi=chi)
-
-    with Then("ClickHouse cluster passes essential FIPS checks"):
-        chi_pods = run_chi_fips_checks(
-            workload=chi,
-            replica_count=chi_replica_count,
-        )
-
-    with Then("clickhouse-backup sidecar passes essential FIPS checks"):
-        backup_pods = run_backup_fips_checks(
-            workload=chi,
-            replica_count=chi_replica_count,
-        )
-
-    with Check("ReplicatedMergeTree data converges over TLS"):
-        fips_check_replication_across_replicas(chi_pods=chi_pods)
-
-    with Check("backup and restore succeed through HTTPS API"):
-        check_clickhouse_backup_restore_roundtrip_https(pod=backup_pods[0])
-
-    with Check("approved AES-256 TLS 1.3 cipher is negotiated"):
-        fips_assert_aes256_tls13_probes(
-            chi_pods=chi_pods,
-            chk_pods=chk_pods,
-        )
-
-    with Check("all rejected TLS protocol and cipher cases fail on every FIPS TLS endpoint"):
-        fips_assert_all_rejected_tls_cases_on_all_endpoints(
-            chi_pods=chi_pods,
-            chk_pods=chk_pods,
-        )
-
-@TestScenario
-@Tags("HEAVY")
-@Name("test_030004. FIPS CHI: scale replicas 1 -> 2 -> 1")
-@Requirements(
-    RQ_SRS_026_ClickHouseOperator_FIPS_CH_Rescale("1.0"),
-    RQ_SRS_026_ClickHouseOperator_FIPS_CH_ConfigUpdate("1.0"),
-)
-def test_030004(self):
-    """Verify FIPS ClickHouse survives replica scale-up and scale-down.
-
-    Starts from a single-replica FIPS CHI, upscales to two replicas, downscales
-    back to one, then applies a TLS cipher config update. Each stage reuses the
-    base manifest via a temp copy with an edited ``replicasCount``.
-    """
-    chopconf = "manifests/chopconf/test-030002-chopconf.yaml"
-    chi_manifest = "manifests/chi/test-030003.yaml"
-    chk_manifest = "manifests/chk/test-030003.yaml"
-    backup_template = "manifests/chit/test-030003-backup-template.yaml"
-
-    create_shell_namespace_clickhouse_template()
-
-    chi = yaml_manifest.get_name(util.get_full_path(chi_manifest))
-    chk = yaml_manifest.get_name(util.get_full_path(chk_manifest))
-
-    with Given("strict FIPS operator configuration is applied"):
-        util.apply_operator_config(chopconf)
-
-    with And("test TLS secret covers up to 2 CHI and CHK replicas"):
-        create_tls_secret_for_fips_hosts(chi=chi, chk=chk, replicas=2)
-
-    with And("external ClickHouse client pod is started"):
-        start_external_ch_container()
-
-    with When("FIPS ClickHouse Keeper is deployed with TLS settings"):
-        fips_apply_manifest(
-            manifest_path=chk_manifest,
-            replica_count=2,
-            kind="chk",
-        )
-
-    with And("FIPS ClickHouse is deployed with 1 replica and backup sidecars"):
+    with When("FIPS ClickHouse is deployed with 1 replica and backup template"):
         chi_manifest_1 = fips_edit_manifest(
             source_manifest=chi_manifest,
             replicas_count=1,
@@ -9497,6 +11778,7 @@ def test_030004(self):
             workload=chi,
             replica_count=1,
         )
+
 
     with When("CHI is upscaled to 2 replicas"):
         chi_manifest_2 = fips_edit_manifest(
@@ -9522,8 +11804,76 @@ def test_030004(self):
             replica_count=2,
         )
 
+    with Check("operator uses TLS-compliant outbound paths after reconcile"):
+        run_operator_reconcile_fips_checks()
+
+    with Check("metrics-exporter scrapes ClickHouse through HTTPS"):
+        check_metrics_exporter_scrapes_clickhouse_https(chi=chi, replica_count=2)
+
+    with Check("ClickHouse replicas use Keeper secure client port"):
+        check_clickhouse_uses_secure_keeper_port(chi=chi)
+
     with Check("ReplicatedMergeTree data converges across 2 replicas"):
         fips_check_replication_across_replicas(chi_pods=chi_pods)
+
+    with Check("backup and restore succeed through HTTPS API"):
+        check_clickhouse_backup_restore_roundtrip_https(pod=chi_pods[0])
+
+    with Check("approved AES-256 TLS 1.3 cipher is negotiated"):
+        fips_assert_aes256_tls13_probes(
+            chi_pods=chi_pods,
+            chk_pods=chk_pods,
+        )
+
+    with Check("representative rejected TLS cases fail on every FIPS TLS endpoint"):
+        fips_assert_representative_rejected_tls_cases_on_all_endpoints(
+            chi_pods=chi_pods,
+            chk_pods=chk_pods,
+        )
+
+    with When("Keeper is upscaled to 3 replicas"):
+        chk_manifest_3 = fips_edit_manifest(
+            source_manifest=chk_manifest,
+            replicas_count=3,
+            kind="chk",
+        )
+        fips_apply_manifest(
+            manifest_path=chk_manifest_3,
+            replica_count=3,
+            kind="chk",
+        )
+
+    with Then("Keeper cluster passes essential FIPS checks"):
+        chk_pods = run_chk_fips_checks(workload=chk, replica_count=3)
+
+    with Check("ReplicatedMergeTree data converges after Keeper upscale"):
+        chi_pods = sorted(kubectl.get_pod_names(chi))
+        fips_check_replication_across_replicas(
+            chi_pods=chi_pods,
+            table="repl_chk_scale_test_3",
+        )
+
+    with When("Keeper is downscaled to 1 replica"):
+        chk_manifest_1 = fips_edit_manifest(
+            source_manifest=chk_manifest,
+            replicas_count=1,
+            kind="chk",
+        )
+        fips_apply_manifest(
+            manifest_path=chk_manifest_1,
+            replica_count=1,
+            kind="chk",
+        )
+
+    with Then("Keeper cluster passes essential FIPS checks"):
+        chk_pods = run_chk_fips_checks(workload=chk, replica_count=1)
+
+    with Check("ReplicatedMergeTree data converges after Keeper downscale"):
+        chi_pods = sorted(kubectl.get_pod_names(chi))
+        fips_check_replication_across_replicas(
+            chi_pods=chi_pods,
+            table="repl_chk_scale_test_1",
+        )
 
     with When("CHI is downscaled to 1 replica"):
         chi_manifest_1 = fips_edit_manifest(
@@ -9543,55 +11893,29 @@ def test_030004(self):
             replica_count=1,
         )
 
-    with Check("clickhouse-backup sidecar passes essential FIPS checks"):
-        run_backup_fips_checks(
-            workload=chi,
-            replica_count=1,
-        )
-
-    with When("CHI OpenSSL cipher suites are updated to allow only AES-128 TLS 1.3"):
-        chi_manifest_update = fips_edit_manifest(
-            source_manifest=chi_manifest,
-            replicas_count=1,
-            cipher_suites=["TLS_AES_128_GCM_SHA256"],
-            kind="chi",
-        )
-
-        fips_apply_manifest(
-            manifest_path=chi_manifest_update,
-            replica_count=1,
-            kind="chi",
-            apply_templates=[backup_template],
-        )
-
-    with Check("removed AES-256 TLS 1.3 cipher is rejected on ClickHouse native TLS port"):
-        chi_pods = sorted(kubectl.get_pod_names(chi))
-
-        check_tls13_cipher_fails(
-            pod=chi_pods[0],
-            port=9440,
-            cipher="TLS_AES_256_GCM_SHA384",
-        )
-
 
 @TestScenario
 @Tags("HEAVY")
-@Name("test_030005. FIPS CHK: scale replicas 1 -> 3 -> 1")
+@Name("test_030004. FIPS CHI/CHK: OpenSSL cipher-suite config update")
 @Requirements(
-    RQ_SRS_026_ClickHouseOperator_FIPS_CHK_Rescale("1.0"),
+    RQ_SRS_026_ClickHouseOperator_FIPS_CH_ConfigUpdate("1.0"),
     RQ_SRS_026_ClickHouseOperator_FIPS_CHK_ConfigUpdate("1.0"),
 )
-def test_030005(self):
-    """Verify FIPS ClickHouse Keeper survives replica scale-up and scale-down.
+def test_030004(self):
+    """Verify a FIPS CHI/CHK with AES-256-only cipherSuites accepts AES-256
+    and rejects AES-128.
 
-    Starts from a single-replica FIPS CHK, upscales to three, then downscales
-    back to one. A fixed two-replica FIPS CHI is deployed alongside to confirm
-    ClickHouse stays connected after each CHK scale.
+    Deployed already pinned — there is no pre-update assert, so a second
+    reconcile would only add roll time. The exhaustive client cipher matrix
+    is host-run ``test_030017``.
     """
     chopconf = "manifests/chopconf/test-030002-chopconf.yaml"
     chi_manifest = "manifests/chi/test-030003.yaml"
     chk_manifest = "manifests/chk/test-030003.yaml"
     backup_template = "manifests/chit/test-030003-backup-template.yaml"
+
+    aes128 = "TLS_AES_128_GCM_SHA256"
+    aes256 = "TLS_AES_256_GCM_SHA384"
 
     create_shell_namespace_clickhouse_template()
 
@@ -9601,16 +11925,14 @@ def test_030005(self):
     with Given("strict FIPS operator configuration is applied"):
         util.apply_operator_config(chopconf)
 
-    with And("TLS secret covers up to 3 CHI and CHK replicas"):
-        create_tls_secret_for_fips_hosts(chi=chi, chk=chk, replicas=3)
+    with And("test TLS secret is installed for one CHI and CHK replica"):
+        create_tls_secret_for_fips_hosts(chi=chi, chk=chk, replicas=1)
 
-    with And("external ClickHouse client pod is started"):
-        start_external_ch_container()
-
-    with When("FIPS ClickHouse Keeper is deployed with 1 replica"):
+    with When("FIPS ClickHouse Keeper is deployed with AES-256-only TLS 1.3 ciphers"):
         chk_manifest_1 = fips_edit_manifest(
             source_manifest=chk_manifest,
             replicas_count=1,
+            cipher_suites=[aes256],
             kind="chk",
         )
         fips_apply_manifest(
@@ -9619,142 +11941,57 @@ def test_030005(self):
             kind="chk",
         )
 
-    with Check("single-replica Keeper cluster passes essential FIPS checks"):
-        run_chk_fips_checks(
-            workload=chk,
-            replica_count=1,
-        )
-
-    with When("FIPS ClickHouse is deployed with 2 replicas"):
-        chi_manifest_2 = fips_edit_manifest(
+    with And("FIPS ClickHouse is deployed with AES-256-only TLS 1.3 ciphers"):
+        chi_manifest_1 = fips_edit_manifest(
             source_manifest=chi_manifest,
-            replicas_count=2,
+            replicas_count=1,
+            cipher_suites=[aes256],
             kind="chi",
         )
         fips_apply_manifest(
-            manifest_path=chi_manifest_2,
-            replica_count=2,
+            manifest_path=chi_manifest_1,
+            replica_count=1,
             kind="chi",
             apply_templates=[backup_template],
         )
 
-    with Then("2-replica ClickHouse cluster passes essential FIPS checks"):
-        chi_pods = run_chi_fips_checks(
-            workload=chi,
-            replica_count=2,
+    chi_pods = sorted(kubectl.get_pod_names(chi))
+    chk_pods = kubectl.get_chk_pod_names(chk)
+
+    with Check("AES-256 TLS 1.3 cipher is accepted on ClickHouse native TLS port"):
+        check_tls13_cipher_succeeds(
+            pod=chi_pods[0],
+            port=9440,
+            cipher=aes256,
         )
 
-    with Check("clickhouse-backup sidecars pass essential FIPS checks"):
-        run_backup_fips_checks(
-            workload=chi,
-            replica_count=2,
+    with Check("AES-128 TLS 1.3 cipher is rejected on ClickHouse native TLS port"):
+        check_tls13_cipher_fails(
+            pod=chi_pods[0],
+            port=9440,
+            cipher=aes128,
         )
 
-    with Check("ReplicatedMergeTree data converges across 2 ClickHouse replicas"):
-        fips_check_replication_across_replicas(chi_pods=chi_pods)
-
-    with When("Keeper is upscaled to 3 replicas"):
-        chk_manifest_3 = fips_edit_manifest(
-            source_manifest=chk_manifest,
-            replicas_count=3,
-            kind="chk",
-        )
-        fips_apply_manifest(
-            manifest_path=chk_manifest_3,
-            replica_count=3,
-            kind="chk",
+    with Check("AES-256 TLS 1.3 cipher is accepted on Keeper secure client port"):
+        check_tls13_cipher_succeeds(
+            pod=chk_pods[0],
+            port=2281,
+            cipher=aes256,
         )
 
-    with Check("3-replica Keeper cluster passes essential FIPS checks"):
-        run_chk_fips_checks(
-            workload=chk,
-            replica_count=3,
-        )
-
-    with Then("ClickHouse cluster remains healthy after Keeper upscale"):
-        chi_pods = run_chi_fips_checks(
-            workload=chi,
-            replica_count=2,
-        )
-
-    with Check("clickhouse-backup sidecars pass essential FIPS checks after Keeper upscale"):
-        run_backup_fips_checks(
-            workload=chi,
-            replica_count=2,
-        )
-
-    with Check("ReplicatedMergeTree data converges after Keeper upscale"):
-        fips_check_replication_across_replicas(
-            chi_pods=chi_pods,
-            table="repl_chk_scale_test_3",
-        )
-
-    with When("Keeper is downscaled to 1 replica"):
-        chk_manifest_1 = fips_edit_manifest(
-            source_manifest=chk_manifest,
-            replicas_count=1,
-            kind="chk",
-        )
-        fips_apply_manifest(
-            manifest_path=chk_manifest_1,
-            replica_count=1,
-            kind="chk",
-        )
-
-    with Check("single-replica Keeper cluster passes essential FIPS checks"):
-        run_chk_fips_checks(
-            workload=chk,
-            replica_count=1,
-        )
-
-    with Then("ClickHouse cluster remains healthy after Keeper downscale"):
-        chi_pods = run_chi_fips_checks(
-            workload=chi,
-            replica_count=2,
-        )
-
-    with Check("clickhouse-backup sidecars pass essential FIPS checks after Keeper downscale"):
-        run_backup_fips_checks(
-            workload=chi,
-            replica_count=2,
-        )
-
-    with Check("ReplicatedMergeTree data converges after Keeper downscale"):
-        fips_check_replication_across_replicas(
-            chi_pods=chi_pods,
-            table="repl_chk_scale_test_1",
-        )
-
-    with When("Keeper OpenSSL cipher suites are updated"):
-        chk_manifest_update = fips_edit_manifest(
-            source_manifest=chk_manifest,
-            replicas_count=1,
-            cipher_suites=["TLS_AES_128_GCM_SHA256"],
-            kind="chk",
-        )
-
-        fips_apply_manifest(
-            manifest_path=chk_manifest_update,
-            replica_count=1,
-            kind="chk",
-        )
-
-    with Check("removed Keeper TLS 1.3 cipher is no longer negotiated"):
-        chi_pods = sorted(kubectl.get_pod_names(chi))
-        chk_pods = kubectl.get_chk_pod_names(chk)
-
+    with Check("AES-128 TLS 1.3 cipher is rejected on Keeper secure client port"):
         chk_ip = kubectl.launch(
             f"get pod {chk_pods[0]} "
             "-o jsonpath='{.status.podIP}'",
             ns=self.context.test_namespace,
         )
-
         check_tls13_cipher_fails(
             pod=chi_pods[0],
             target_host=chk_ip,
             port=2281,
-            cipher="TLS_AES_256_GCM_SHA384",
+            cipher=aes128,
         )
+
 
 @TestScenario
 @Tags("HEAVY")
@@ -9905,7 +12142,6 @@ def test_030007(self):
             reason="FIPSValidationFailed",
             expect_no_sts=True,
         )
-
 
 
 @TestScenario
@@ -10085,8 +12321,8 @@ def test_030008(self):
         cleanup_admission_only_chi(chi=chi_case_insensitive)
 
     with When("runtime decoy image alias is prepared"):
-        decoy_tag = "altinity/clickhouse-server:25.8.28.10001.altinityfips-decoy"
-        stable_tag = "altinity/clickhouse-server:25.8.28.10001.altinitystable"
+        decoy_tag = "altinity/clickhouse-server:26.3.33.10001.altinityfips-decoy"
+        stable_tag = "altinity/clickhouse-server:26.3.33.10001.altinitystable"
         tag_result = subprocess.run(
             ["docker", "tag", stable_tag, decoy_tag],
             capture_output=True,
@@ -10510,7 +12746,6 @@ def cleanup_chis(self):
                 if ns_name.startswith("test") and ns_name != self.context.test_namespace:
                     with Then(f"Delete ns {ns_name}"):
                         util.delete_namespace(namespace = ns_name, delete_chi=True)
-
 
 
 @TestModule

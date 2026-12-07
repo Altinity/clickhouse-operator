@@ -13,6 +13,6 @@ spec:
         spec:
           containers:
             - name: clickhouse-pod
-              image: altinity/clickhouse-server:25.8.28.10001.altinitystable
+              image: clickhouse/clickhouse-server:26.8.41.14
               imagePullPolicy: IfNotPresent
 

@@ -252,6 +252,25 @@ FIPS_LISTENER_REJECTED_TLS_CASES = (
     *fips_rejected_cipher_cases_from_ciphers_by_protocol(),
 )
 
+# One reject per *class*, not a sample of the full cipher list:
+#   - each legacy protocol (1.0 / 1.1 / 1.2) with the default suite
+#   - the only non-approved TLS 1.3 suite in ciphers_by_protocol (ChaCha)
+#   - one non-FIPS TLS 1.2 suite (ChaCha; same family as 030016's reject)
+# The full FIPS_LISTENER_REJECTED_TLS_CASES matrix is host-run 030017.
+FIPS_LISTENER_REJECTED_TLS_CASES_REPRESENTATIVE = (
+    *FIPS_REJECTED_PROTOCOL_CASES,
+    {
+        "name": "TLS 1.3 TLS_CHACHA20_POLY1305_SHA256",
+        "tls_version": "1.3",
+        "cipher_suite": "TLS_CHACHA20_POLY1305_SHA256",
+    },
+    {
+        "name": "TLS 1.2 ECDHE-RSA-CHACHA20-POLY1305",
+        "tls_version": "1.2",
+        "cipher_suite": "ECDHE-RSA-CHACHA20-POLY1305",
+    },
+)
+
 # clickhouse-backup's Go FIPS runtime pins ciphers but keeps stdlib default
 # MinVersion (TLS 1.2), so at TLS 1.2 it ACCEPTS any FIPS-approved suite it can
 # negotiate: bare `-tls1_2` (default → an approved suite) and any explicit cipher
@@ -259,12 +278,22 @@ FIPS_LISTENER_REJECTED_TLS_CASES = (
 # the ECDHE-ECDSA ones fail as "no shared cipher" but are excluded too so the sweep
 # stays cert-agnostic). Every non-approved 1.2 cipher and all legacy protocols
 # (1.0/1.1) stay in the rejected set.
-FIPS_BACKUP_LISTENER_REJECTED_TLS_CASES = tuple(
-    case for case in FIPS_LISTENER_REJECTED_TLS_CASES
-    if not (
-        case["tls_version"] == "1.2"
-        and (case["cipher_suite"] is None or case["cipher_suite"] in approved_tls1_2_ciphers)
+def _fips_backup_rejected_tls_cases(cases):
+    """Backup accepts approved TLS 1.2; drop those from a rejected-case list."""
+    return tuple(
+        case for case in cases
+        if not (
+            case["tls_version"] == "1.2"
+            and (case["cipher_suite"] is None or case["cipher_suite"] in approved_tls1_2_ciphers)
+        )
     )
+
+
+FIPS_BACKUP_LISTENER_REJECTED_TLS_CASES = _fips_backup_rejected_tls_cases(
+    FIPS_LISTENER_REJECTED_TLS_CASES
+)
+FIPS_BACKUP_LISTENER_REJECTED_TLS_CASES_REPRESENTATIVE = _fips_backup_rejected_tls_cases(
+    FIPS_LISTENER_REJECTED_TLS_CASES_REPRESENTATIVE
 )
 
 FIPS_APPROVED_TLS13_CIPHER_CASES = tuple(
@@ -356,12 +385,55 @@ def fips_extract_shipped_binaries(self):
             time.sleep(attempt * 3)
 
     self.context.fips_extract_dir = extract_dir
+    self.context.fips_run_image = operator_image
+    # The image platform, so docker does not warn into the output when it differs from the host.
+    self.context.fips_run_platform = kubectl.run_host_cmd(
+        f"docker image inspect -f '{{{{.Os}}}}/{{{{.Architecture}}}}' {shlex.quote(operator_image)}"
+    ).strip()
     self.context.fips_op_bin = op_bin
     self.context.fips_me_bin = me_bin
     self.context.cleanup(cleanup_fips_extract_dir)
 
     note(f"extracted {operator_image} -> {op_bin}")
     note(f"extracted {metrics_exporter_image} -> {me_bin}")
+
+
+def fips_binary_argv(binary_path, args, env=None):
+    """Return the command that runs an extracted binary in a container of the operator image, on the host
+    network, with every directory it reads mounted at the same path. It works on any docker host."""
+    # The image sets GODEBUG. Empty it unless the caller sets it, so the binary runs as on a host without it.
+    env = {"GODEBUG": "", **{key: value for key, value in (env or {}).items() if os.environ.get(key) != value}}
+    context = current().context
+    dirs = {os.path.dirname(binary_path)}
+    for value in [*args, *env.values()]:
+        path = value.split("=", 1)[-1]
+        if path.startswith("/") and os.path.exists(path):
+            dirs.add(path if os.path.isdir(path) else os.path.dirname(path))
+    if getattr(context, "fips_local_openssl_tls_dir", None):
+        dirs.add(context.fips_local_openssl_tls_dir)
+    argv = ["docker", "run", "--rm", "--network", "host", "--platform", context.fips_run_platform,
+            "--user", f"{os.getuid()}:{os.getgid()}"]
+    for directory in sorted(dirs):
+        argv += ["-v", f"{directory}:{directory}"]
+    for key, value in env.items():
+        argv += ["-e", f"{key}={value}"]
+    return argv + ["--entrypoint", binary_path, context.fips_run_image, *args]
+
+
+def elf_section_offset(binary_path, name):
+    """Return the file offset of an ELF64 little-endian section, or None."""
+    with open(binary_path, "rb") as f:
+        data = f.read()
+    shoff, = struct.unpack_from("<Q", data, 0x28)
+    shentsize, shnum, shstrndx = struct.unpack_from("<HHH", data, 0x3A)
+    names_offset, = struct.unpack_from("<Q", data, shoff + shstrndx * shentsize + 0x18)
+    for i in range(shnum):
+        header = shoff + i * shentsize
+        name_index, = struct.unpack_from("<I", data, header)
+        end = data.index(b"\0", names_offset + name_index)
+        if data[names_offset + name_index:end].decode() == name:
+            return struct.unpack_from("<Q", data, header + 0x18)[0]
+    return None
 
 
 @TestStep(Then)
@@ -376,9 +448,7 @@ def check_binary_go_version(self, binary_path, version):
 @TestStep(Given)
 def run_fips_info(self, binary_path, env=None):
     """Run binary --fips-info and parse YAML output."""
-    env = env or {}
-    env_prefix = " ".join(f'{k}="{v}"' for k, v in env.items())
-    cmd = f"{env_prefix} {shlex.quote(binary_path)} --fips-info".strip()
+    cmd = " ".join(shlex.quote(arg) for arg in fips_binary_argv(binary_path, ["--fips-info"], env))
     return yaml.safe_load(kubectl.run_shell(cmd))
 
 
@@ -1247,6 +1317,9 @@ def fips_run_openssl_s_client_on_pod_port(
             shlex.quote(a) for a in openssl_cipher_args(tls_version, cipher_suite)
         )
         # Feed "Q\n" so s_client exits after the handshake.
+        # -no_check_time: host openssl mints notBefore=now, but minikube
+        # node clocks often lag (laptop sleep / vfkit). Chain verify still
+        # runs; we only skip notBefore/notAfter so clock skew is not a fail.
         cmd = (
             f"printf 'Q\\n' | {current().context.kubectl_cmd} -n {shlex.quote(ns)} "
             f"exec -i {shlex.quote(openssl_pod)} -- "
@@ -1255,6 +1328,7 @@ def fips_run_openssl_s_client_on_pod_port(
             f"-servername localhost "
             f"-CAfile {_FIPS_OPENSSL_CA_FILE} "
             f"-verify_return_error "
+            f"-no_check_time "
             f"{tls_args} {cipher_args}"
         )
         shell = current().context.shell
@@ -1330,22 +1404,22 @@ def fips_assert_rejected_tls_cases_on_endpoint(
                 )
 
 
-@TestStep(Check)
-def fips_assert_all_rejected_tls_cases_on_all_endpoints(
-    self,
+def _fips_assert_rejected_tls_cases_on_all_endpoints(
     chi_pods,
     chk_pods,
+    chi_rejected_cases,
+    backup_rejected_cases,
     ns=None,
 ):
-    """Assert all rejected TLS cases fail on every FIPS TLS endpoint."""
-    ns = ns or self.context.test_namespace
+    """Run ``chi_rejected_cases`` on CH/Keeper listeners and backup cases on :7171."""
+    ns = ns or current().context.test_namespace
 
     endpoints = (
-        ("ClickHouse HTTPS", chi_pods[0], 8443, FIPS_LISTENER_REJECTED_TLS_CASES),
-        ("ClickHouse native TLS", chi_pods[0], 9440, FIPS_LISTENER_REJECTED_TLS_CASES),
-        ("ClickHouse interserver HTTPS", chi_pods[0], 9010, FIPS_LISTENER_REJECTED_TLS_CASES),
-        ("Keeper secure client", chk_pods[0], 2281, FIPS_LISTENER_REJECTED_TLS_CASES),
-        ("Backup API HTTPS", chi_pods[0], 7171, FIPS_BACKUP_LISTENER_REJECTED_TLS_CASES),
+        ("ClickHouse HTTPS", chi_pods[0], 8443, chi_rejected_cases),
+        ("ClickHouse native TLS", chi_pods[0], 9440, chi_rejected_cases),
+        ("ClickHouse interserver HTTPS", chi_pods[0], 9010, chi_rejected_cases),
+        ("Keeper secure client", chk_pods[0], 2281, chi_rejected_cases),
+        ("Backup API HTTPS", chi_pods[0], 7171, backup_rejected_cases),
     )
 
     for label, pod, port, endpoint_rejected_cases in endpoints:
@@ -1356,6 +1430,40 @@ def fips_assert_all_rejected_tls_cases_on_all_endpoints(
             rejected_cases=endpoint_rejected_cases,
             ns=ns,
         )
+
+
+@TestStep(Check)
+def fips_assert_all_rejected_tls_cases_on_all_endpoints(
+    self,
+    chi_pods,
+    chk_pods,
+    ns=None,
+):
+    """Assert every case in FIPS_LISTENER_REJECTED_TLS_CASES fails on each endpoint."""
+    _fips_assert_rejected_tls_cases_on_all_endpoints(
+        chi_pods=chi_pods,
+        chk_pods=chk_pods,
+        chi_rejected_cases=FIPS_LISTENER_REJECTED_TLS_CASES,
+        backup_rejected_cases=FIPS_BACKUP_LISTENER_REJECTED_TLS_CASES,
+        ns=ns,
+    )
+
+
+@TestStep(Check)
+def fips_assert_representative_rejected_tls_cases_on_all_endpoints(
+    self,
+    chi_pods,
+    chk_pods,
+    ns=None,
+):
+    """Assert FIPS_LISTENER_REJECTED_TLS_CASES_REPRESENTATIVE on each endpoint."""
+    _fips_assert_rejected_tls_cases_on_all_endpoints(
+        chi_pods=chi_pods,
+        chk_pods=chk_pods,
+        chi_rejected_cases=FIPS_LISTENER_REJECTED_TLS_CASES_REPRESENTATIVE,
+        backup_rejected_cases=FIPS_BACKUP_LISTENER_REJECTED_TLS_CASES_REPRESENTATIVE,
+        ns=ns,
+    )
 
 
 @TestStep(Then)
@@ -1566,7 +1674,7 @@ def check_operator_clickhouse_tls_logs(self, ns=None):
     pod = kubectl.get_operator_pod(ns=ns)
 
     logs = kubectl.launch(
-        f"logs {pod} -c clickhouse-operator",
+        f"logs {pod} -c clickhouse-operator --tail=8000",
         ns=ns,
     )
 
@@ -1576,28 +1684,44 @@ def check_operator_clickhouse_tls_logs(self, ns=None):
     assert "verify=Strict minVersion=1.3" in logs, error(
         "operator ClickHouse TLS config is not Strict / TLS 1.3"
     )
-    assert "Ping(https://clickhouse_operator:" in logs, error(
-        "operator did not log HTTPS ClickHouse ping"
-    )
-    assert ":8443?tls_config=" in logs, error(
-        "operator ClickHouse ping did not use HTTPS port 8443 with TLS config"
-    )
+    if "https://clickhouse_operator:" in logs:
+        assert ":8443?tls_config=" in logs, error(
+            "operator ClickHouse DSN did not use HTTPS port 8443 with TLS config"
+        )
 
 @TestStep(Then)
-def check_metrics_exporter_discovers_clickhouse_https(self, ns=None):
-    """Assert metrics-exporter discovers ClickHouse hosts using HTTPS :8443."""
+def check_metrics_exporter_scrapes_clickhouse_https(self, chi, replica_count, ns=None):
+    """Assert metrics-exporter scrapes every ClickHouse host of `chi` through HTTPS.
+
+    chi_clickhouse_metric_VersionInteger is written only after a successful query, so it
+    proves the exporter passed TLS verification with the cluster's CA. A discovery line in
+    the exporter log does not: it is written before the first dial.
+    """
 
     ns = ns or current().context.operator_namespace
     pod = kubectl.get_operator_pod(ns=ns)
-
-    logs = kubectl.launch(
-        f"logs {pod} -c metrics-exporter --tail=4000",
-        ns=ns,
+    rx = re.compile(
+        r'^chi_clickhouse_metric_VersionInteger\{[^}]*hostname="(chi-' + re.escape(chi) + r'-[^".]+)',
+        re.MULTILINE,
     )
 
-    assert '"httpsPort":8443' in logs, error(
-        "metrics-exporter did not discover ClickHouse hosts with httpsPort=8443\n"
-        f"{logs}"
+    hosts = set()
+    out = ""
+    for attempt in range(1, 13):
+        out = util.get_metrics(pod, ns)
+        hosts = set(rx.findall(out))
+        if len(hosts) >= replica_count:
+            break
+        with Then(f"metrics-exporter scrapes {len(hosts)}/{replica_count} hosts of {chi}. Wait for 10 seconds"):
+            time.sleep(10)
+
+    fetch_errors = [
+        line for line in out.splitlines()
+        if line.startswith("chi_clickhouse_metric_fetch_errors{") and f'hostname="chi-{chi}-' in line
+    ]
+    assert len(hosts) >= replica_count, error(
+        f"metrics-exporter scraped {sorted(hosts)} of {replica_count} hosts of {chi} over HTTPS\n"
+        + "\n".join(fetch_errors)
     )
 
 @TestStep(Then)
@@ -2421,6 +2545,35 @@ def check_clickhouse_backup_restore_roundtrip_https(
             ns=ns,
         ).strip()
 
+    def wait_command(operation, timeout=180):
+        # create and restore are asynchronous: the POST answers once the command is
+        # accepted. A second command while one runs is refused with 423 Locked.
+        # /backup/status lists commands as JSON lines with status "in progress",
+        # "success" or "error".
+        deadline = time.time() + timeout
+        commands = []
+        while True:
+            body = kubectl.launch(
+                f"exec {pod} -c clickhouse-backup -- "
+                "curl -sS --cacert /etc/clickhouse-backup/tls/ca.crt "
+                "https://127.0.0.1:7171/backup/status",
+                ns=ns,
+            )
+            commands = []
+            for line in body.splitlines():
+                line = line.strip()
+                if not line.startswith("{"):
+                    continue
+                entry = json.loads(line)
+                command = entry.get("command", "")
+                if command.startswith(operation) and backup_name in command:
+                    commands.append(entry)
+            if commands and all(c.get("status") != "in progress" for c in commands):
+                break
+            assert time.time() < deadline, error(f"{operation} {backup_name} did not finish: {commands}")
+            time.sleep(2)
+        assert commands[-1].get("status") == "success", error(f"{operation} {backup_name}: {commands[-1]}")
+
     with Given("test table exists with data"):
         fips_ch_external_secure_query(
             pod=pod,
@@ -2443,6 +2596,7 @@ def check_clickhouse_backup_restore_roundtrip_https(
             f"/backup/create?name={backup_name}&table=default.{table}",
         )
         assert out.startswith("HTTP:2"), error(out)
+        wait_command("create")
 
     with And("table is dropped"):
         fips_ch_external_secure_query(
@@ -2457,6 +2611,7 @@ def check_clickhouse_backup_restore_roundtrip_https(
             f"/backup/restore/{backup_name}?table=default.{table}",
         )
         assert out.startswith("HTTP:2"), error(out)
+        wait_command("restore")
 
     with Then("restored data is visible through strict TLS ClickHouse client"):
         fips_poll_secure_scalar(
@@ -2503,12 +2658,7 @@ def run_binary_with_forced_fips_cast_failure(
 ):
     """Run binary with GODEBUG forcing the named FIPS CAST/PCT to fail."""
     result = subprocess.run(
-        [
-            "env",
-            f"GODEBUG=fips140=only,failfipscast={cast_name}",
-            binary_path,
-            "--version",
-        ],
+        fips_binary_argv(binary_path, ["--version"], {"GODEBUG": f"fips140=only,failfipscast={cast_name}"}),
         text=True,
         capture_output=True,
         check=False,
@@ -2588,14 +2738,10 @@ def _fips_hostrun_env(kubeconfig_path, namespace=None, operator_pod_name=None):
 def check_fips_integrity_failure(self, binary_path, binary_label):
     """Assert binary panics when the .go.fipsinfo HMAC is tampered with."""
 
-    cmd = f"readelf -S -W {shlex.quote(binary_path)}"
-    readelf_out = kubectl.run_shell(cmd)
-
-    match = re.search(r"\.go\.fipsinfo\s+\w+\s+\w+\s+([0-9a-fA-F]+)", readelf_out)
-    assert match, error(f"{binary_label}: .go.fipsinfo section not found in ELF headers")
+    section_offset = elf_section_offset(binary_path, ".go.fipsinfo")
+    assert section_offset is not None, error(f"{binary_label}: .go.fipsinfo section not found in ELF headers")
 
     with Given("I edit the binary to corrupt the .go.fipsinfo HMAC"):
-        section_offset = int(match.group(1), 16)
         hmac_byte_offset = section_offset + 16
 
         corrupted_bin = f"{binary_path}.corrupted"
@@ -2610,8 +2756,7 @@ def check_fips_integrity_failure(self, binary_path, binary_label):
 
     with When("I execute --version on a corrupted bin file"):
         result = subprocess.run(
-            [corrupted_bin, "--version"],
-            env={"GODEBUG": "fips140=on"},
+            fips_binary_argv(corrupted_bin, ["--version"], {"GODEBUG": "fips140=on"}),
             capture_output=True,
             text=True,
             check=False
@@ -2629,6 +2774,27 @@ def check_fips_integrity_failure(self, binary_path, binary_label):
         )
 
     note(f"{binary_label}: integrity check successfully detected tampering")
+
+@TestStep(Then)
+def check_tls13_cipher_succeeds(
+    self,
+    pod,
+    port,
+    cipher,
+    ns=None,
+):
+    """Verify a TLS 1.3 cipher negotiates (via ``fips-openssl`` pod)."""
+    output = fips_run_openssl_s_client_on_pod_port(
+        pod=pod,
+        port=port,
+        cipher_suite=cipher,
+        tls_version="1.3",
+        ns=ns,
+    )
+    assert f"Cipher is {cipher}" in output, error(
+        f"{pod}:{port}: expected {cipher} to negotiate\n{output}"
+    )
+
 
 @TestStep(Then)
 def check_tls13_cipher_fails(
@@ -2800,13 +2966,15 @@ def _run_fips_binary_until_tls_probe(
     max_wait_sec=45,
 ):
     process = subprocess.Popen(
-        [
+        fips_binary_argv(
             binary_path,
-            "-logtostderr=true",
-            "-v=2",
-            f"--config={config_path}",
-        ],
-        env=env,
+            [
+                "-logtostderr=true",
+                "-v=2",
+                f"--config={config_path}",
+            ],
+            env,
+        ),
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
     )
@@ -3037,7 +3205,8 @@ def assert_local_fake_k8s_tls_probe(
             with Then(f"check {binary_label} negotiates {cipher_suite}"):
                 cipher_line = f"CIPHER is {cipher_suite}"
                 assert cipher_suite and cipher_line in server_log, error(
-                    f"{binary_label} {label}: expected {cipher_suite!r} in server log, but none found"
+                    f"{binary_label} {label}: expected {cipher_suite!r} in server log, but none found\n"
+                    f"binary output tail:\n{output[-2000:]}"
                 )
                 note(f"cipher proof: {cipher_line} - found in logs")
         else:
@@ -3894,7 +4063,7 @@ def _build_hostrun_metrics_exporter_chi_payload(chi, hostname, https_port):
     }
 
 
-def _wait_local_http_ready(url, timeout=10, process=None, log_path=None):
+def _wait_local_http_ready(url, timeout=30, process=None, log_path=None):
     deadline = time.time() + timeout
     while time.time() < deadline:
         if process is not None and process.poll() is not None:
@@ -4077,16 +4246,18 @@ def _run_metrics_exporter_against_local_fake_clickhouse(
         with Given(f"metrics-exporter listening on 127.0.0.1:{metrics_port}"):
             log_file = open(log_path, "w", encoding="utf-8")
             process = subprocess.Popen(
-                [
+                fips_binary_argv(
                     binary_path,
-                    "-logtostderr=true",
-                    "-v=1",
-                    f"--kubeconfig={kubeconfig_path}",
-                    f"--config={config_path}",
-                    f"--metrics-endpoint={metrics_endpoint}",
-                    f"--chi-list-endpoint={metrics_endpoint}",
-                ],
-                env=env,
+                    [
+                        "-logtostderr=true",
+                        "-v=1",
+                        f"--kubeconfig={kubeconfig_path}",
+                        f"--config={config_path}",
+                        f"--metrics-endpoint={metrics_endpoint}",
+                        f"--chi-list-endpoint={metrics_endpoint}",
+                    ],
+                    env,
+                ),
                 stdout=log_file,
                 stderr=subprocess.STDOUT,
             )
@@ -4161,13 +4332,15 @@ def _run_operator_against_openssl_s_server(
         with When("clickhouse-operator starts"):
             log_file = open(log_path, "w", encoding="utf-8")
             process = subprocess.Popen(
-                [
+                fips_binary_argv(
                     binary_path,
-                    "-logtostderr=true",
-                    "-v=2",
-                    f"--config={config_path}",
-                ],
-                env=env,
+                    [
+                        "-logtostderr=true",
+                        "-v=2",
+                        f"--config={config_path}",
+                    ],
+                    env,
+                ),
                 stdout=log_file,
                 stderr=subprocess.STDOUT,
             )

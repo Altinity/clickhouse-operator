@@ -83,17 +83,57 @@ func (p *ClusterConnectionParams) OverlayClusterSecurityTLS(tls *api.ClusterSecu
 	if (p == nil) || (tls == nil) {
 		return p
 	}
-	if v := tls.GetVerify(); v != "" {
-		p.TLSVerify = v
+	return p.OverlayTLS(tls.GetVerify(), tls.GetMinVersion(), tls.GetServerName(), tls.GetRootCA())
+}
+
+// OverlayTLS layers TLS knobs over the CHOP-config-derived defaults. Empty values leave
+// the existing value alone, same as OverlayClusterSecurityTLS.
+func (p *ClusterConnectionParams) OverlayTLS(
+	verify api.TLSVerify,
+	minVersion api.TLSMinVersion,
+	serverName string,
+	rootCA string,
+) *ClusterConnectionParams {
+	if p == nil {
+		return p
 	}
-	if mv := tls.GetMinVersion(); mv != "" {
-		p.TLSMinVersion = mv
+	if verify != "" {
+		p.TLSVerify = verify
 	}
-	if sn := tls.GetServerName(); sn != "" {
-		p.TLSServerName = sn
+	if minVersion != "" {
+		p.TLSMinVersion = minVersion
 	}
-	if ca := tls.GetRootCA(); ca != "" {
-		p.RootCA = ca
+	if serverName != "" {
+		p.TLSServerName = serverName
+	}
+	if rootCA != "" {
+		p.RootCA = rootCA
+	}
+	return p
+}
+
+// OverlayHostPorts sets the port of the scheme from the ports of a host, 0 for a port the host has not.
+// With the auto scheme the HTTP port wins, then the HTTPS one.
+func (p *ClusterConnectionParams) OverlayHostPorts(httpPort, httpsPort int) *ClusterConnectionParams {
+	if p == nil {
+		return p
+	}
+	switch p.Scheme {
+	case api.ChSchemeAuto:
+		switch {
+		case httpPort != 0:
+			p.Scheme, p.Port = api.ChSchemeHTTP, httpPort
+		case httpsPort != 0:
+			p.Scheme, p.Port = api.ChSchemeHTTPS, httpsPort
+		}
+	case api.ChSchemeHTTP:
+		if httpPort != 0 {
+			p.Port = httpPort
+		}
+	case api.ChSchemeHTTPS:
+		if httpsPort != 0 {
+			p.Port = httpsPort
+		}
 	}
 	return p
 }

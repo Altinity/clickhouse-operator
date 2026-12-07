@@ -120,6 +120,71 @@ else
     report "ch-metrics is gated on metrics.enabled" yes
 fi
 
+# The operator reads its configuration once at startup and has no file watcher, so a missed
+# restart strands stale confd/configd/templatesd/usersd config. These two assertions are the
+# contract: nothing version-derived may sit in the pod template, and a real data change must
+# still move the matching checksum. Chart version is not settable via --set, so the first one
+# renders a copy of the chart with Chart.yaml edited.
+pod_template() {
+    render "$@" | awk '/^  template:/{t=1} t{print} t&&/^      containers:/{exit}'
+}
+
+tmp_chart="$(mktemp -d)"
+cp -R "${CHART}" "${tmp_chart}/chart"
+pinned=(--set operator.image.tag=pinned --set metrics.image.tag=pinned)
+before="$(pod_template "${pinned[@]}")"
+yq e -i '.version = "99.99.99" | .appVersion = "99.99.99"' "${tmp_chart}/chart/Chart.yaml"
+after="$(helm template "${RELEASE}" "${tmp_chart}/chart" -n "${NS}" "${pinned[@]}" 2>&1 | awk '/^  template:/{t=1} t{print} t&&/^      containers:/{exit}')"
+rm -rf "${tmp_chart}"
+if [[ "${before}" == "${after}" ]]; then
+    report "pod template is unchanged by a version bump" yes
+else
+    report "pod template is unchanged by a version bump" no \
+        "$(diff <(printf '%s\n' "${before}") <(printf '%s\n' "${after}") | head -6 | tr '\n' ' ')"
+fi
+
+# ... but a real change to the mounted data must still roll the pods.
+# watchNamespaces is rendered into config.yaml, so it must move checksum/files. Both renders must
+# succeed and carry the annotation: a failed render yields an empty value, which differs from any hash.
+base_files="$(render | grep -E '^[[:space:]]+checksum/files:')"
+changed_out="$(render --set 'watchNamespaces={ns1,ns2}')"
+changed_files="$(grep -E '^[[:space:]]+checksum/files:' <<<"${changed_out}")"
+if grep -qE '^Error:' <<<"${changed_out}"; then
+    report "checksum/files tracks a data change" no "$(grep -E '^Error:' <<<"${changed_out}" | head -1)"
+elif [[ -n "${base_files}" && -n "${changed_files}" && "${base_files}" != "${changed_files}" ]]; then
+    report "checksum/files tracks a data change" yes
+else
+    report "checksum/files tracks a data change" no "checksum/files did not move when the mounted data changed"
+fi
+
+echo
+echo "security context"
+# The defaults meet the restricted Pod Security Standard. Both images run as `nobody`, a non-numeric
+# user, so runAsNonRoot is only verifiable by the kubelet when runAsUser is set by number.
+expect_contains "pod runs as non-root uid 65534 by default" "runAsUser: 65534"
+expect_contains "pod uses the RuntimeDefault seccomp profile" "type: RuntimeDefault"
+restricted_containers="$(render | awk '/Deployment-clickhouse-operator.yaml/{f=1} /^---/{f=0} f' | grep -c "allowPrivilegeEscalation: false")"
+if [[ "${restricted_containers}" == "2" ]]; then
+    report "both containers get the restricted container defaults" yes
+else
+    report "both containers get the restricted container defaults" no "expected 2 containers with allowPrivilegeEscalation false, got ${restricted_containers}"
+fi
+# A user with an image that needs another uid drops a single default by nulling it.
+if render --set podSecurityContext.runAsUser=null | awk '/Deployment-clickhouse-operator.yaml/{f=1} /^---/{f=0} f' | grep -qF "runAsUser: 65534"; then
+    report "podSecurityContext.runAsUser=null drops the uid" no "operator Deployment still sets runAsUser: 65534"
+else
+    report "podSecurityContext.runAsUser=null drops the uid" yes
+fi
+expect_renders "an empty podSecurityContext still renders" --set-json 'podSecurityContext={}'
+# The CRD hook runs at pre-install in the release namespace, so a hook pod the namespace rejects
+# fails the whole install. The kubectl image runs as root, so the non-root uid is set explicitly.
+hook="$(render | awk '/crd-install-job.yaml/{f=1} f')"
+if grep -qF "runAsUser: 65534" <<<"${hook}" && grep -qF "allowPrivilegeEscalation: false" <<<"${hook}"; then
+    report "crd-install hook gets the restricted defaults" yes
+else
+    report "crd-install hook gets the restricted defaults" no "hook pod is missing runAsUser 65534 or allowPrivilegeEscalation false"
+fi
+
 echo
 echo "crd-install hook"
 # The hook runs at pre-install/pre-upgrade, so anything wrong here fails the whole release with
