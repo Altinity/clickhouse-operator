@@ -7,7 +7,7 @@ kind: CustomResourceDefinition
 metadata:
   name: clickhouseoperatorconfigurations.clickhouse.altinity.com
   labels:
-    clickhouse.altinity.com/chop: 0.28.0
+    clickhouse.altinity.com/chop: 0.28.1
 spec:
   group: clickhouse.altinity.com
   scope: Namespaced
@@ -441,20 +441,20 @@ spec:
                               # escape hatch x-kubernetes-preserve-unknown-fields.
                               x-kubernetes-preserve-unknown-fields: true
                             queries:
-                              <<: *TypeStringBool
+                              !!merge <<: *TypeStringBool
                               description: "Whether the operator during reconcile procedure should wait for a ClickHouse host to complete all running queries"
                             include:
-                              <<: *TypeStringBool
+                              !!merge <<: *TypeStringBool
                               description: "Whether the operator during reconcile procedure should wait for a ClickHouse host to be included into a ClickHouse cluster"
                             replicas:
                               type: object
                               description: "Whether the operator during reconcile procedure should wait for replicas to catch-up"
                               properties:
                                 all:
-                                  <<: *TypeStringBool
+                                  !!merge <<: *TypeStringBool
                                   description: "Whether the operator during reconcile procedure should wait for all replicas to catch-up"
                                 new:
-                                  <<: *TypeStringBool
+                                  !!merge <<: *TypeStringBool
                                   description: "Whether the operator during reconcile procedure should wait for new replicas to catch-up"
                                 delay:
                                   type: integer
@@ -464,13 +464,13 @@ spec:
                               description: "What probes the operator should wait during host launch procedure"
                               properties:
                                 startup:
-                                  <<: *TypeStringBool
+                                  !!merge <<: *TypeStringBool
                                   description: |
                                     Whether the operator during host launch procedure should wait for startup probe to succeed.
                                     In case probe is unspecified wait is assumed to be completed successfully.
                                     Default option value is to do not wait.
                                 readiness:
-                                  <<: *TypeStringBool
+                                  !!merge <<: *TypeStringBool
                                   description: |
                                     Whether the operator during host launch procedure should wait for readiness probe to succeed.
                                     In case probe is unspecified wait is assumed to be completed successfully.
@@ -484,15 +484,15 @@ spec:
                                 Whether the operator during reconcile procedure should drop replicas when replica is deleted or recreated
                               properties:
                                 onDelete:
-                                  <<: *TypeStringBool
+                                  !!merge <<: *TypeStringBool
                                   description: |
                                     Whether the operator during reconcile procedure should drop replicas when replica is deleted
                                 onLostVolume:
-                                  <<: *TypeStringBool
+                                  !!merge <<: *TypeStringBool
                                   description: |
                                     Whether the operator during reconcile procedure should drop replicas when replica volume is lost
                                 active:
-                                  <<: *TypeStringBool
+                                  !!merge <<: *TypeStringBool
                                   description: |
                                     Whether the operator during reconcile procedure should drop active replicas when replica is deleted or recreated
                         hooks:
@@ -606,7 +606,7 @@ spec:
                               description: "actions to execute after host reconcile"
                               nullable: true
                               items:
-                                <<: *TypeHookActionChop
+                                !!merge <<: *TypeHookActionChop
                     coordination:
                       type: object
                       description: "Coordination with external systems during reconcile"
@@ -716,7 +716,7 @@ spec:
                         When propagating labels from the chi's `metadata.labels` section to child objects' `metadata.labels`,
                         exclude labels from the following list
                     appendScope:
-                      <<: *TypeStringBool
+                      !!merge <<: *TypeStringBool
                       description: |
                         Whether to append *Scope* labels to StatefulSet and Pod
                         - "LabelShardScopeIndex"
@@ -752,16 +752,16 @@ spec:
                       description: "defines status fields options"
                       properties:
                         action:
-                          <<: *TypeStringBool
+                          !!merge <<: *TypeStringBool
                           description: "Whether the operator should fill status field 'action'"
                         actions:
-                          <<: *TypeStringBool
+                          !!merge <<: *TypeStringBool
                           description: "Whether the operator should fill status field 'actions'"
                         error:
-                          <<: *TypeStringBool
+                          !!merge <<: *TypeStringBool
                           description: "Whether the operator should fill status field 'error'"
                         errors:
-                          <<: *TypeStringBool
+                          !!merge <<: *TypeStringBool
                           description: "Whether the operator should fill status field 'errors'"
                 statefulSet:
                   type: object
@@ -769,19 +769,14 @@ spec:
                   properties:
                     revisionHistoryLimit:
                       type: integer
-                      description: |
-                        revisionHistoryLimit is the maximum number of revisions that will be
-                        maintained in the StatefulSet's revision history.                         
-                        Look details in `statefulset.spec.revisionHistoryLimit`
+                      description: "revisionHistoryLimit is the maximum number of revisions that will be\nmaintained in the StatefulSet's revision history.                         \nLook details in `statefulset.spec.revisionHistoryLimit`\n"
                 pod:
                   type: object
                   description: "define pod specific parameters"
                   properties:
                     terminationGracePeriod:
                       type: integer
-                      description: |
-                        Optional duration in seconds the pod needs to terminate gracefully. 
-                        Look details in `pod.spec.terminationGracePeriodSeconds`
+                      description: "Optional duration in seconds the pod needs to terminate gracefully. \nLook details in `pod.spec.terminationGracePeriodSeconds`\n"
                 backup:
                   type: object
                   description: "EXPERIMENTAL. Defaults of operator-managed backup, see docs/backup.md"
