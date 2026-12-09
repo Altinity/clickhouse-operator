@@ -3,7 +3,7 @@ kind: CustomResourceDefinition
 metadata:
   name: clickhousebackupschedules.clickhouse.altinity.com
   labels:
-    clickhouse.altinity.com/chop: 0.28.0
+    clickhouse.altinity.com/chop: 0.28.1
 spec:
   group: clickhouse.altinity.com
   scope: Namespaced
@@ -198,7 +198,7 @@ spec:
                   description: |
                     Number of failed runs that status.recentRuns keeps, at least 1. Default 1.
                 schemaOnly:
-                  <<: *TypeStringBool
+                  !!merge <<: *TypeStringBool
                   description: "Back up only table and database definitions, no data."
                 replicaSelection:
                   type: string

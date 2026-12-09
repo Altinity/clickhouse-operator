@@ -38,6 +38,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 * **BACKWARD INCOMPATIBLE: Invalid `security.fips.enforced` values now prevent startup.** The operator and metrics exporter require a valid boolean value. by [@sunsingerus](https://github.com/sunsingerus)
 
+* **BACKWARD INCOMPATIBLE: Helm chart now uses restricted security contexts by default.** Operator and CRD hook pods run as UID/GID `65534` with `RuntimeDefault` seccomp, dropped capabilities, and privilege escalation disabled. On OpenShift, set `runAsUser` and `runAsGroup` to `null` in `podSecurityContext` and `crdHook.podSecurityContext` to allow SCC-assigned IDs. These security contexts can be overridden through Helm values. by [@DrFaust92](https://github.com/DrFaust92) in [#2174](https://github.com/Altinity/clickhouse-operator/pull/2174)
+
 * **Removed deprecated `OnePerHost` pod distribution configuration.** Use `podDistribution` with `ClickHouseAntiAffinity` instead. by [@Tyagiquamar](https://github.com/Tyagiquamar) in [#2083](https://github.com/Altinity/clickhouse-operator/pull/2083). Fixes [#1978](https://github.com/Altinity/clickhouse-operator/issues/1978)
 
 * **Keeper scale-up from one or two replicas is now staged.** New members join one at a time to avoid Raft initialization issues. by [@alex-zaitsev](https://github.com/alex-zaitsev) in [#2087](https://github.com/Altinity/clickhouse-operator/pull/2087). Partially addresses [#2041](https://github.com/Altinity/clickhouse-operator/issues/2041)
