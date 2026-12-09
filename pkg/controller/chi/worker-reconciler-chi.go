@@ -417,7 +417,6 @@ func (w *worker) reconcileCRAuxObjectsPreliminary(ctx context.Context, cr *api.C
 }
 
 func (w *worker) reconcileCRAuxObjectsPreliminaryDomain(ctx context.Context, cr *api.ClickHouseInstallation) error {
-	w.warnBackupWithoutStorage(cr)
 	w.warnUnpublishedBackupAPI(cr)
 	if err := w.reconcileBackupSecret(ctx, cr); err != nil {
 		return err
@@ -1454,6 +1453,9 @@ func (w *worker) reconcileHostTables(ctx context.Context, host *api.Host, opts *
 			return err
 		}
 		version = v
+		// A new host whose image tag carries no version gets MinVersion from findMinMaxVersions.
+		// The schemer is built from host.Runtime.Version, so hand it the version the host just reported.
+		host.Runtime.Version = v
 		w.a.V(1).
 			M(host).F().
 			Info("Check host for ClickHouse availability. Host: %s ClickHouse version available: %s", host.GetName(), version)
