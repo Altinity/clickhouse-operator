@@ -79,6 +79,18 @@ rules:
       - update
       - watch
       - delete
+  # begin namespaced-only: dropped from the ClusterRole, see rbac-03-leader-election.yaml
+  # The backup controllers are leader-elected by a Lease in the namespace of the operator, which a Role of that
+  # namespace grants: a ClusterRole would grant it in every namespace
+  - apiGroups:
+      - coordination.k8s.io
+    resources:
+      - leases
+    verbs:
+      - create
+      - get
+      - update
+  # end namespaced-only
   - apiGroups:
       - ""
     resources:
@@ -241,6 +253,40 @@ rules:
       - patch
       - create
       - delete
+
+  # clickhouse backup - related resources
+  # The operator sets and removes its finalizers on the backups, schedules and restores
+  - apiGroups:
+      - clickhouse.altinity.com
+    resources:
+      - clickhousebackups
+      - clickhousebackupschedules
+    verbs:
+      - get
+      - list
+      - watch
+      - update
+      - patch
+  # The operator creates a restore itself to recover an installation from a backup
+  - apiGroups:
+      - clickhouse.altinity.com
+    resources:
+      - clickhouserestores
+    verbs:
+      - get
+      - list
+      - watch
+      - create
+      - update
+      - patch
+  - apiGroups:
+      - clickhouse.altinity.com
+    resources:
+      - clickhousebackups/status
+      - clickhousebackupschedules/status
+      - clickhouserestores/status
+    verbs:
+      - update
 ---
 # Specifies either
 #   ClusterRoleBinding between ClusterRole and ServiceAccount.

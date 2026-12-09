@@ -219,4 +219,37 @@ rules:
       - patch
       - create
       - delete
+  # clickhouse backup - related resources
+  # The operator sets and removes its finalizers on the backups, schedules and restores
+  - apiGroups:
+      - clickhouse.altinity.com
+    resources:
+      - clickhousebackups
+      - clickhousebackupschedules
+    verbs:
+      - get
+      - list
+      - watch
+      - update
+      - patch
+  # The operator creates a restore itself to recover an installation from a backup
+  - apiGroups:
+      - clickhouse.altinity.com
+    resources:
+      - clickhouserestores
+    verbs:
+      - get
+      - list
+      - watch
+      - create
+      - update
+      - patch
+  - apiGroups:
+      - clickhouse.altinity.com
+    resources:
+      - clickhousebackups/status
+      - clickhousebackupschedules/status
+      - clickhouserestores/status
+    verbs:
+      - update
 {{- end }}
