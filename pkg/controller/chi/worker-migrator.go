@@ -199,23 +199,7 @@ func (w *worker) ensureClusterSchemer(host *api.Host) *schemer.ClusterSchemer {
 	// wouldn't reach the dial — CHOP-config values would silently win.
 	clusterConnectionParams := clickhouse.NewClusterConnectionParamsFromCHOpConfig(chop.Config())
 	clusterConnectionParams.OverlayClusterSecurityTLS(host.GetCluster().GetSecurity().GetClickHouse().GetTLS())
-	// Adjust base cluster connection params with per-host props
-	switch clusterConnectionParams.Scheme {
-	case api.ChSchemeAuto:
-		switch {
-		case host.HTTPPort.HasValue():
-			clusterConnectionParams.Scheme = api.ChSchemeHTTP
-			clusterConnectionParams.Port = host.HTTPPort.IntValue()
-		case host.HTTPSPort.HasValue():
-			clusterConnectionParams.Scheme = api.ChSchemeHTTPS
-			clusterConnectionParams.Port = host.HTTPSPort.IntValue()
-		}
-	case api.ChSchemeHTTP:
-		clusterConnectionParams.Port = host.HTTPPort.IntValue()
-	case api.ChSchemeHTTPS:
-		clusterConnectionParams.Port = host.HTTPSPort.IntValue()
-	}
-	w.schemer = schemer.NewClusterSchemer(clusterConnectionParams, host.Runtime.Version)
-
-	return w.schemer
+	clusterConnectionParams.OverlayHostPorts(host.HTTPPort.IntValue(), host.HTTPSPort.IntValue())
+	// Each call gets its own schemer. Shard reconcile runs several of these at once.
+	return schemer.NewClusterSchemer(clusterConnectionParams, host.Runtime.Version)
 }
