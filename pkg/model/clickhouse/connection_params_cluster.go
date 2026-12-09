@@ -112,6 +112,32 @@ func (p *ClusterConnectionParams) OverlayTLS(
 	return p
 }
 
+// OverlayHostPorts sets the port of the scheme from the ports of a host, 0 for a port the host has not.
+// With the auto scheme the HTTP port wins, then the HTTPS one.
+func (p *ClusterConnectionParams) OverlayHostPorts(httpPort, httpsPort int) *ClusterConnectionParams {
+	if p == nil {
+		return p
+	}
+	switch p.Scheme {
+	case api.ChSchemeAuto:
+		switch {
+		case httpPort != 0:
+			p.Scheme, p.Port = api.ChSchemeHTTP, httpPort
+		case httpsPort != 0:
+			p.Scheme, p.Port = api.ChSchemeHTTPS, httpsPort
+		}
+	case api.ChSchemeHTTP:
+		if httpPort != 0 {
+			p.Port = httpPort
+		}
+	case api.ChSchemeHTTPS:
+		if httpsPort != 0 {
+			p.Port = httpsPort
+		}
+	}
+	return p
+}
+
 // NewEndpointConnectionParams creates endpoint connection params for a specified host in the cluster
 func (p *ClusterConnectionParams) NewEndpointConnectionParams(host string) *EndpointConnectionParams {
 	if p == nil {
