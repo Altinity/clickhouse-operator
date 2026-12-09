@@ -4,14 +4,14 @@
 # SINGULAR=clickhouseinstallation
 # PLURAL=clickhouseinstallations
 # SHORT=chi
-# OPERATOR_VERSION=0.28.0
+# OPERATOR_VERSION=0.28.1
 #
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   name: clickhouseinstallations.clickhouse.altinity.com
   labels:
-    clickhouse.altinity.com/chop: 0.28.0
+    clickhouse.altinity.com/chop: 0.28.1
 spec:
   group: clickhouse.altinity.com
   scope: Namespaced
@@ -1826,7 +1826,10 @@ spec:
                             # nullable: true
                             x-kubernetes-preserve-unknown-fields: true
                           spec:
-                            # TODO specify PodSpec
+                            # Schemaless on purpose: passed to the Pod as is. A structural schema would make the apiserver
+                            # silently prune PodSpec fields newer than the k8s.io/api version the operator is built with,
+                            # and the full PodSpec schema would push this CRD past the 256KB client-side apply / Helm ConfigMap limits.
+                            # See https://github.com/Altinity/clickhouse-operator/pull/2084
                             type: object
                             description: "allows define whole Pod.spec inside StaefulSet.spec, look to https://kubernetes.io/docs/concepts/workloads/pods/#pod-templates for details"
                             # nullable: true
@@ -1893,7 +1896,7 @@ spec:
                               look to https://github.com/Altinity/clickhouse-operator/blob/master/docs/custom_resource_explained.md#spectemplatesservicetemplates
                               for details about available template variables"
                           metadata:
-                            # TODO specify ObjectMeta
+                            # Schemaless on purpose: labels and annotations are passed to the Service as is.
                             type: object
                             description: |
                               allows pass standard object's metadata from template to Service
@@ -1902,7 +1905,9 @@ spec:
                             # nullable: true
                             x-kubernetes-preserve-unknown-fields: true
                           spec:
-                            # TODO specify ServiceSpec
+                            # Schemaless on purpose: passed to the Service as is. A structural schema would make the apiserver
+                            # silently prune ServiceSpec fields newer than the k8s.io/api version the operator is built with.
+                            # See https://github.com/Altinity/clickhouse-operator/pull/2084
                             type: object
                             description: |
                               describe behavior of generated Service
@@ -1956,14 +1961,14 @@ spec:
 # SINGULAR=clickhouseinstallationtemplate
 # PLURAL=clickhouseinstallationtemplates
 # SHORT=chit
-# OPERATOR_VERSION=0.28.0
+# OPERATOR_VERSION=0.28.1
 #
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   name: clickhouseinstallationtemplates.clickhouse.altinity.com
   labels:
-    clickhouse.altinity.com/chop: 0.28.0
+    clickhouse.altinity.com/chop: 0.28.1
 spec:
   group: clickhouse.altinity.com
   scope: Namespaced
@@ -3778,7 +3783,10 @@ spec:
                             # nullable: true
                             x-kubernetes-preserve-unknown-fields: true
                           spec:
-                            # TODO specify PodSpec
+                            # Schemaless on purpose: passed to the Pod as is. A structural schema would make the apiserver
+                            # silently prune PodSpec fields newer than the k8s.io/api version the operator is built with,
+                            # and the full PodSpec schema would push this CRD past the 256KB client-side apply / Helm ConfigMap limits.
+                            # See https://github.com/Altinity/clickhouse-operator/pull/2084
                             type: object
                             description: "allows define whole Pod.spec inside StaefulSet.spec, look to https://kubernetes.io/docs/concepts/workloads/pods/#pod-templates for details"
                             # nullable: true
@@ -3845,7 +3853,7 @@ spec:
                               look to https://github.com/Altinity/clickhouse-operator/blob/master/docs/custom_resource_explained.md#spectemplatesservicetemplates
                               for details about available template variables"
                           metadata:
-                            # TODO specify ObjectMeta
+                            # Schemaless on purpose: labels and annotations are passed to the Service as is.
                             type: object
                             description: |
                               allows pass standard object's metadata from template to Service
@@ -3854,7 +3862,9 @@ spec:
                             # nullable: true
                             x-kubernetes-preserve-unknown-fields: true
                           spec:
-                            # TODO specify ServiceSpec
+                            # Schemaless on purpose: passed to the Service as is. A structural schema would make the apiserver
+                            # silently prune ServiceSpec fields newer than the k8s.io/api version the operator is built with.
+                            # See https://github.com/Altinity/clickhouse-operator/pull/2084
                             type: object
                             description: |
                               describe behavior of generated Service
@@ -3911,7 +3921,7 @@ kind: CustomResourceDefinition
 metadata:
   name: clickhouseoperatorconfigurations.clickhouse.altinity.com
   labels:
-    clickhouse.altinity.com/chop: 0.28.0
+    clickhouse.altinity.com/chop: 0.28.1
 spec:
   group: clickhouse.altinity.com
   scope: Namespaced
@@ -4675,7 +4685,7 @@ spec:
                       type: integer
                       description: |
                         revisionHistoryLimit is the maximum number of revisions that will be
-                        maintained in the StatefulSet's revision history.                         
+                        maintained in the StatefulSet's revision history.
                         Look details in `statefulset.spec.revisionHistoryLimit`
                 pod:
                   type: object
@@ -4684,7 +4694,7 @@ spec:
                     terminationGracePeriod:
                       type: integer
                       description: |
-                        Optional duration in seconds the pod needs to terminate gracefully. 
+                        Optional duration in seconds the pod needs to terminate gracefully.
                         Look details in `pod.spec.terminationGracePeriodSeconds`
                 backup:
                   type: object
@@ -4756,14 +4766,14 @@ spec:
 ---
 # Template Parameters:
 #
-# OPERATOR_VERSION=0.28.0
+# OPERATOR_VERSION=0.28.1
 #
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   name: clickhousekeeperinstallations.clickhouse-keeper.altinity.com
   labels:
-    clickhouse-keeper.altinity.com/chop: 0.28.0
+    clickhouse-keeper.altinity.com/chop: 0.28.1
 spec:
   group: clickhouse-keeper.altinity.com
   scope: Namespaced
@@ -5601,7 +5611,10 @@ spec:
                             # nullable: true
                             x-kubernetes-preserve-unknown-fields: true
                           spec:
-                            # TODO specify PodSpec
+                            # Schemaless on purpose: passed to the Pod as is. A structural schema would make the apiserver
+                            # silently prune PodSpec fields newer than the k8s.io/api version the operator is built with,
+                            # and the full PodSpec schema would push this CRD past the 256KB client-side apply / Helm ConfigMap limits.
+                            # See https://github.com/Altinity/clickhouse-operator/pull/2084
                             type: object
                             description: "allows define whole Pod.spec inside StaefulSet.spec, look to https://kubernetes.io/docs/concepts/workloads/pods/#pod-templates for details"
                             # nullable: true
@@ -5668,7 +5681,7 @@ spec:
                               look to https://github.com/Altinity/clickhouse-operator/blob/master/docs/custom_resource_explained.md#spectemplatesservicetemplates
                               for details about available template variables"
                           metadata:
-                            # TODO specify ObjectMeta
+                            # Schemaless on purpose: labels and annotations are passed to the Service as is.
                             type: object
                             description: |
                               allows pass standard object's metadata from template to Service
@@ -5677,7 +5690,9 @@ spec:
                             # nullable: true
                             x-kubernetes-preserve-unknown-fields: true
                           spec:
-                            # TODO specify ServiceSpec
+                            # Schemaless on purpose: passed to the Service as is. A structural schema would make the apiserver
+                            # silently prune ServiceSpec fields newer than the k8s.io/api version the operator is built with.
+                            # See https://github.com/Altinity/clickhouse-operator/pull/2084
                             type: object
                             description: |
                               describe behavior of generated Service
@@ -5687,14 +5702,14 @@ spec:
 ---
 # Template Parameters:
 #
-# OPERATOR_VERSION=0.28.0
+# OPERATOR_VERSION=0.28.1
 #
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   name: clickhousebackups.clickhouse.altinity.com
   labels:
-    clickhouse.altinity.com/chop: 0.28.0
+    clickhouse.altinity.com/chop: 0.28.1
 spec:
   group: clickhouse.altinity.com
   scope: Namespaced
@@ -6399,7 +6414,7 @@ kind: CustomResourceDefinition
 metadata:
   name: clickhousebackupschedules.clickhouse.altinity.com
   labels:
-    clickhouse.altinity.com/chop: 0.28.0
+    clickhouse.altinity.com/chop: 0.28.1
 spec:
   group: clickhouse.altinity.com
   scope: Namespaced
@@ -7319,7 +7334,7 @@ kind: CustomResourceDefinition
 metadata:
   name: clickhouserestores.clickhouse.altinity.com
   labels:
-    clickhouse.altinity.com/chop: 0.28.0
+    clickhouse.altinity.com/chop: 0.28.1
 spec:
   group: clickhouse.altinity.com
   scope: Namespaced
@@ -7805,7 +7820,7 @@ metadata:
   name: clickhouse-operator
   namespace: ${OPERATOR_NAMESPACE}
   labels:
-    clickhouse.altinity.com/chop: 0.28.0
+    clickhouse.altinity.com/chop: 0.28.1
 ---
 # Template Parameters:
 #
@@ -7831,7 +7846,7 @@ metadata:
   name: clickhouse-operator-${OPERATOR_NAMESPACE}
   #namespace: ${OPERATOR_NAMESPACE}
   labels:
-    clickhouse.altinity.com/chop: 0.28.0
+    clickhouse.altinity.com/chop: 0.28.1
 rules:
 
   #
@@ -8097,7 +8112,7 @@ metadata:
   name: clickhouse-operator-${OPERATOR_NAMESPACE}
   #namespace: ${OPERATOR_NAMESPACE}
   labels:
-    clickhouse.altinity.com/chop: 0.28.0
+    clickhouse.altinity.com/chop: 0.28.1
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
@@ -8122,7 +8137,7 @@ metadata:
   name: clickhouse-operator-leader-election
   namespace: ${OPERATOR_NAMESPACE}
   labels:
-    clickhouse.altinity.com/chop: 0.28.0
+    clickhouse.altinity.com/chop: 0.28.1
 rules:
   - apiGroups:
       - coordination.k8s.io
@@ -8139,7 +8154,7 @@ metadata:
   name: clickhouse-operator-leader-election
   namespace: ${OPERATOR_NAMESPACE}
   labels:
-    clickhouse.altinity.com/chop: 0.28.0
+    clickhouse.altinity.com/chop: 0.28.1
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
@@ -8161,7 +8176,7 @@ metadata:
   name: etc-clickhouse-operator-files
   namespace: ${OPERATOR_NAMESPACE}
   labels:
-    clickhouse.altinity.com/chop: 0.28.0
+    clickhouse.altinity.com/chop: 0.28.1
     app: clickhouse-operator
 data:
   config.yaml: |
@@ -8903,7 +8918,7 @@ metadata:
   name: etc-clickhouse-operator-confd-files
   namespace: ${OPERATOR_NAMESPACE}
   labels:
-    clickhouse.altinity.com/chop: 0.28.0
+    clickhouse.altinity.com/chop: 0.28.1
     app: clickhouse-operator
 data:
 ---
@@ -8919,7 +8934,7 @@ metadata:
   name: etc-clickhouse-operator-configd-files
   namespace: ${OPERATOR_NAMESPACE}
   labels:
-    clickhouse.altinity.com/chop: 0.28.0
+    clickhouse.altinity.com/chop: 0.28.1
     app: clickhouse-operator
 data:
   01-clickhouse-01-listen.xml: |
@@ -9018,7 +9033,7 @@ metadata:
   name: etc-clickhouse-operator-templatesd-files
   namespace: ${OPERATOR_NAMESPACE}
   labels:
-    clickhouse.altinity.com/chop: 0.28.0
+    clickhouse.altinity.com/chop: 0.28.1
     app: clickhouse-operator
 data:
   001-templates.json.example: |
@@ -9123,7 +9138,7 @@ metadata:
   name: etc-clickhouse-operator-usersd-files
   namespace: ${OPERATOR_NAMESPACE}
   labels:
-    clickhouse.altinity.com/chop: 0.28.0
+    clickhouse.altinity.com/chop: 0.28.1
     app: clickhouse-operator
 data:
   01-clickhouse-operator-profile.xml: |
@@ -9186,7 +9201,7 @@ metadata:
   name: etc-keeper-operator-confd-files
   namespace: ${OPERATOR_NAMESPACE}
   labels:
-    clickhouse.altinity.com/chop: 0.28.0
+    clickhouse.altinity.com/chop: 0.28.1
     app: clickhouse-operator
 data:
 ---
@@ -9202,7 +9217,7 @@ metadata:
   name: etc-keeper-operator-configd-files
   namespace: ${OPERATOR_NAMESPACE}
   labels:
-    clickhouse.altinity.com/chop: 0.28.0
+    clickhouse.altinity.com/chop: 0.28.1
     app: clickhouse-operator
 data:
   01-keeper-01-default-config.xml: |
@@ -9299,7 +9314,7 @@ metadata:
   name: etc-keeper-operator-templatesd-files
   namespace: ${OPERATOR_NAMESPACE}
   labels:
-    clickhouse.altinity.com/chop: 0.28.0
+    clickhouse.altinity.com/chop: 0.28.1
     app: clickhouse-operator
 data:
   readme: |
@@ -9317,7 +9332,7 @@ metadata:
   name: etc-keeper-operator-usersd-files
   namespace: ${OPERATOR_NAMESPACE}
   labels:
-    clickhouse.altinity.com/chop: 0.28.0
+    clickhouse.altinity.com/chop: 0.28.1
     app: clickhouse-operator
 data:
 ---
@@ -9325,7 +9340,7 @@ data:
 # Template parameters available:
 #   NAMESPACE=${OPERATOR_NAMESPACE}
 #   COMMENT=
-#   OPERATOR_VERSION=0.28.0
+#   OPERATOR_VERSION=0.28.1
 #   CH_USERNAME_SECRET_PLAIN=clickhouse_operator
 #   CH_PASSWORD_SECRET_PLAIN=clickhouse_operator_password
 #
@@ -9335,7 +9350,7 @@ metadata:
   name: clickhouse-operator
   namespace: ${OPERATOR_NAMESPACE}
   labels:
-    clickhouse.altinity.com/chop: 0.28.0
+    clickhouse.altinity.com/chop: 0.28.1
     app: clickhouse-operator
 type: Opaque
 stringData:
@@ -9359,7 +9374,7 @@ metadata:
   name: clickhouse-operator
   namespace: ${OPERATOR_NAMESPACE}
   labels:
-    clickhouse.altinity.com/chop: 0.28.0
+    clickhouse.altinity.com/chop: 0.28.1
     app: clickhouse-operator
 spec:
   replicas: 1
@@ -9594,7 +9609,7 @@ metadata:
   name: clickhouse-operator-metrics
   namespace: ${OPERATOR_NAMESPACE}
   labels:
-    clickhouse.altinity.com/chop: 0.28.0
+    clickhouse.altinity.com/chop: 0.28.1
     app: clickhouse-operator
 spec:
   ports:
