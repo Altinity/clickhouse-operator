@@ -26,8 +26,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/altinity/clickhouse-operator/pkg/util/mergo"
 	log "github.com/golang/glog"
-	"github.com/imdario/mergo"
 	"gopkg.in/yaml.v3"
 
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -263,6 +263,13 @@ type OperatorConfigRuntime struct {
 
 	// Namespace specifies namespace where the operator runs
 	Namespace string `json:"namespace" yaml:"namespace"`
+
+	// Nil until normalization. Backup uses only explicit credentials, never the defaults.
+	ClickHouseAccessExplicit *bool `json:"clickHouseAccessExplicit,omitempty" yaml:"clickHouseAccessExplicit,omitempty"`
+}
+
+func (c *OperatorConfig) HasExplicitClickHouseAccess() bool {
+	return (c != nil) && (c.Runtime.ClickHouseAccessExplicit != nil) && *c.Runtime.ClickHouseAccessExplicit
 }
 
 // OperatorConfigWatch specifies watch section
@@ -685,6 +692,11 @@ type OperatorConfigReconcileRuntime struct {
 	ReconcileShardsThreadsNumber         int `json:"reconcileShardsThreadsNumber"         yaml:"reconcileShardsThreadsNumber"`
 	ReconcileShardsMaxConcurrencyPercent int `json:"reconcileShardsMaxConcurrencyPercent" yaml:"reconcileShardsMaxConcurrencyPercent"`
 
+	// K8s API client rate limit. Read from the config file only, before the client is built.
+	// 0 keeps the client-go defaults. The OPERATOR_K8S_CLIENT_*_LIMIT env vars win when set.
+	K8sClientQPS   float32 `json:"k8sClientQPS"   yaml:"k8sClientQPS"`
+	K8sClientBurst int     `json:"k8sClientBurst" yaml:"k8sClientBurst"`
+
 	// DEPRECATED, is replaced with reconcileCHIsThreadsNumber
 	ThreadsNumber int `json:"threadsNumber" yaml:"threadsNumber"`
 }
@@ -1061,11 +1073,13 @@ type OperatorConfigBackup struct {
 	// StoragePath and StorageObjectDiskPath are where in its storage the clickhouse-backup sidecar of a host keeps the
 	// backups it makes, and their data on object disks, when the settings of the storage of its cluster set no path of
 	// their own. Each is a template that clickhouse-backup expands with the ClickHouse macros of the host - {namespace},
-	// {installation}, {cluster}, {shard} and {replica} - and the backup Jobs alike. The sidecar takes them as arguments
+	// {installation}, {cluster}, {shard} and {replica} - and so does the storage path check. The sidecar takes them as arguments
 	// of its command: changing either rolls the pods of every backup-enabled cluster, and leaves the backups made under
 	// the old paths where they are.
 	StoragePath           string `json:"storagePath"           yaml:"storagePath"`
 	StorageObjectDiskPath string `json:"storageObjectDiskPath" yaml:"storageObjectDiskPath"`
+	// Defaults for spec.timeouts; a resource overrides them field by field.
+	Timeouts BackupTimeouts `json:"timeouts" yaml:"timeouts"`
 }
 
 // OperatorConfig specifies operator config
@@ -1501,6 +1515,13 @@ func (c *OperatorConfig) normalizeSectionClickHouseAccess() {
 	default:
 		c.ClickHouse.Access.Scheme = defaultChScheme
 	}
+	// Decide once, before the defaults fill the credentials in; a second normalization would see the defaults.
+	if c.Runtime.ClickHouseAccessExplicit == nil {
+		inline := (c.ClickHouse.Access.Username != "") && (c.ClickHouse.Access.Password != "")
+		secret := (c.ClickHouse.Access.Secret.Runtime.Username != "") && (c.ClickHouse.Access.Secret.Runtime.Password != "")
+		explicit := inline || secret
+		c.Runtime.ClickHouseAccessExplicit = &explicit
+	}
 	if c.ClickHouse.Access.Username == "" {
 		c.ClickHouse.Access.Username = defaultChUsername
 	}
@@ -1615,6 +1636,7 @@ func (c *OperatorConfig) normalizeSectionBackup() {
 	if c.Backup.StorageObjectDiskPath == "" {
 		c.Backup.StorageObjectDiskPath = defaultBackupStorageObjectDiskPath
 	}
+	c.Backup.Timeouts = *c.Backup.Timeouts.Sanitized()
 }
 
 // normalize() makes fully-and-correctly filled OperatorConfig

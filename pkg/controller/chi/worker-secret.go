@@ -76,8 +76,9 @@ func (w *worker) createSecret(ctx context.Context, cr api.ICustomResource, secre
 }
 
 // prepareBackupSecret makes sure the backup Secret of a backup-enabled CR is complete before the CR is
-// normalized for reconcile, as the normalizer takes the backup user's password from it. A CR normalized
-// before the Secret was complete lacks that user, so it is normalized anew, and reported as changed. Whether
+// normalized for reconcile, as the normalizer reads the backup user's credentials from it. A CR normalized
+// before the Secret was complete is normalized anew, and reported as changed, so that the reconcile goes on to
+// give the sidecars the new REST API credentials. Whether
 // backup is enabled is told by the normalized CR, as backup may come from a template. A suspended CR is not
 // reconciled, so its Secret is left as it is: new values would reach the sidecars, but not the users config.
 // An error is left to reconcileBackupSecret, which fails the reconcile on it.
@@ -120,7 +121,7 @@ func (w *worker) ensureBackupSecret(ctx context.Context, cr *api.ClickHouseInsta
 }
 
 // reconcileSecretKeepValues reconciles core.Secret whose values, once generated, must never change: ClickHouse,
-// the sidecars and the backup Jobs pick them up at different times, so a new password would lock one out of
+// the sidecars and the integration tables pick them up at different times, so a new password would lock one out of
 // the other until every pod restarted. An existing Secret only gets the keys it lacks or has empty, and an
 // error reading it is returned rather than taken for its absence. Reports whether the Secret has been changed.
 func (w *worker) reconcileSecretKeepValues(ctx context.Context, cr api.ICustomResource, secret *core.Secret) (bool, error) {
