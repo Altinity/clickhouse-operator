@@ -124,7 +124,6 @@ func TestMeasurementsCarryTheInstallationLabels(t *testing.T) {
 
 	BackupCompleted(context.Background(), "ns", "demo", "main", 90*time.Second, completed)
 	BackupFailed(context.Background(), "ns", "demo", "main", completed.Add(time.Hour))
-	VerificationFailed(context.Background(), "ns", "demo", "main")
 	RestoreStarted(context.Background(), "ns", "demo", "main")
 	RestoreCompleted(context.Background(), "ns", "demo", "main")
 	RestoreFailed(context.Background(), "ns", "demo", "main")
@@ -133,7 +132,6 @@ func TestMeasurementsCarryTheInstallationLabels(t *testing.T) {
 	for _, name := range []string{
 		"clickhouse_operator_backups_completed",
 		"clickhouse_operator_backups_failed",
-		"clickhouse_operator_backup_verifications_failed",
 		"clickhouse_operator_restores_started",
 		"clickhouse_operator_restores_completed",
 		"clickhouse_operator_restores_failed",
@@ -186,11 +184,11 @@ func TestLastOutcomeGaugesKeepTheLatestTime(t *testing.T) {
 	reader := newReader(t)
 	older, newer := time.Unix(1700000000, 0), time.Unix(1700086400, 0)
 
-	BackupSucceededAt(context.Background(), "ns", "demo", "hot", newer)
-	BackupSucceededAt(context.Background(), "ns", "demo", "hot", older)
-	BackupSucceededAt(context.Background(), "ns", "demo", "cold", older)
-	BackupSucceededAt(context.Background(), "ns", "other", "hot", older)
-	BackupFailedAt(context.Background(), "ns", "demo", "hot", newer)
+	BackupSucceededAt("ns", "demo", "hot", newer)
+	BackupSucceededAt("ns", "demo", "hot", older)
+	BackupSucceededAt("ns", "demo", "cold", older)
+	BackupSucceededAt("ns", "other", "hot", older)
+	BackupFailedAt("ns", "demo", "hot", newer)
 	BackupFailed(context.Background(), "ns", "demo", "hot", older)
 
 	require.Equal(t, map[string]int64{"demo/hot": newer.Unix(), "demo/cold": older.Unix(), "other/hot": older.Unix()},
@@ -205,11 +203,11 @@ func TestLastOutcomeGaugesKeepTheLatestTime(t *testing.T) {
 func TestRetainClustersDropsTheSeriesOfClustersThatLeft(t *testing.T) {
 	reader := newReader(t)
 	older, newer := time.Unix(1700000000, 0), time.Unix(1700086400, 0)
-	BackupSucceededAt(context.Background(), "ns", "demo", "hot", newer)
-	BackupSucceededAt(context.Background(), "ns", "demo", "cold", older)
-	BackupFailedAt(context.Background(), "ns", "demo", "cold", older)
-	BackupSucceededAt(context.Background(), "ns", "other", "cold", older)
-	BackupSucceededAt(context.Background(), "elsewhere", "demo", "cold", older)
+	BackupSucceededAt("ns", "demo", "hot", newer)
+	BackupSucceededAt("ns", "demo", "cold", older)
+	BackupFailedAt("ns", "demo", "cold", older)
+	BackupSucceededAt("ns", "other", "cold", older)
+	BackupSucceededAt("elsewhere", "demo", "cold", older)
 
 	RetainClusters("ns", "demo", []string{"hot"})
 
@@ -217,7 +215,7 @@ func TestRetainClustersDropsTheSeriesOfClustersThatLeft(t *testing.T) {
 		series(t, reader, lastSuccessName))
 	require.Empty(t, series(t, reader, lastFailureName))
 
-	BackupSucceededAt(context.Background(), "ns", "demo", "hot", older)
+	BackupSucceededAt("ns", "demo", "hot", older)
 	require.Equal(t, newer.Unix(), series(t, reader, lastSuccessName)["ns/demo/hot"], "a retained series still only moves forward")
 }
 
@@ -227,12 +225,12 @@ func TestLastOutcomesBeforeTheMeterAreExportedOnceItExists(t *testing.T) {
 	var meter metric.Meter
 	useMeter(t, func() metric.Meter { return meter })
 	at := time.Unix(1700000000, 0)
-	BackupSucceededAt(context.Background(), "ns", "demo", "main", at)
+	BackupSucceededAt("ns", "demo", "main", at)
 	require.Nil(t, created)
 
 	reader := sdkMetric.NewManualReader()
 	meter = sdkMetric.NewMeterProvider(sdkMetric.WithReader(reader)).Meter("test")
-	BackupFailedAt(context.Background(), "ns", "demo", "main", at.Add(time.Hour))
+	BackupFailedAt("ns", "demo", "main", at.Add(time.Hour))
 
 	require.Equal(t, map[string]int64{"ns/demo/main": at.Unix()}, series(t, reader, lastSuccessName))
 	require.Equal(t, map[string]int64{"ns/demo/main": at.Add(time.Hour).Unix()}, series(t, reader, lastFailureName))

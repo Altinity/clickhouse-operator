@@ -30,7 +30,6 @@ spec:
       max_concurrent_queries: 200
       # test_setting in test_010016. settings/* says restart; changeable_without_restart = Yes must win.
       max_concurrent_select_queries: 50
-      models_config: /var/lib/clickhouse/user_data/models/*.xml
       user_defined_executable_functions_config: /var/lib/clickhouse/user_data/udf/*.xml
     files:
       custom.xml: |
