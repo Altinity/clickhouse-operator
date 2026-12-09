@@ -3,7 +3,7 @@ kind: CustomResourceDefinition
 metadata:
   name: clickhouserestores.clickhouse.altinity.com
   labels:
-    clickhouse.altinity.com/chop: 0.28.0
+    clickhouse.altinity.com/chop: 0.28.1
 spec:
   group: clickhouse.altinity.com
   scope: Namespaced
@@ -112,12 +112,12 @@ spec:
                   # A structural schema cannot express this union, so the field uses x-kubernetes-preserve-unknown-fields.
                   x-kubernetes-preserve-unknown-fields: true
                 overwrite:
-                  <<: *TypeStringBool
+                  !!merge <<: *TypeStringBool
                   description: |
                     Without tables: recreate the databases of the backup (clickhouse-backup restore --rm) and drop their tables that are not in the backup.
                     With tables, or when false (default): recreate only the tables of the backup and keep all other tables.
                 validateTopology:
-                  <<: *TypeStringBool
+                  !!merge <<: *TypeStringBool
                   description: "If true (default), the operator refuses the restore unless every target shard has the backup. This prevents a partial restore from a different layout."
                 tables:
                   type: array
@@ -174,19 +174,19 @@ spec:
                     type: string
                     pattern: '^(--env=)?[A-Z][A-Z0-9_]{0,63}=[A-Za-z0-9_.,:/@+=-]{1,256}$'
                 rbac:
-                  <<: *TypeStringBool
+                  !!merge <<: *TypeStringBool
                   description: |
                     Also restore users, roles, grants and other access entities from the backup.
                     Allowed only when cluster is empty, because these belong to the whole installation. Needs ClickHouse 23.3 or later.
                 replicatedCopyToDetached:
-                  <<: *TypeStringBool
+                  !!merge <<: *TypeStringBool
                   description: |
                     If true (default), all replicas download the data. The replicas other than the first copy it to the detached directories
                     of their Replicated*MergeTree tables (--replicated-copy-to-detached). Replication then uses these local parts, not the network.
                     If false, the other replicas download only the schema and fetch the data by replication: less disk and download, more replication traffic.
                     See docs/backup.md.
                 resumeDownload:
-                  <<: *TypeStringBool
+                  !!merge <<: *TypeStringBool
                   description: |
                     If true (default), a rerun by spec.taskID resumes the downloads of earlier runs on each host (--hardlink-exists-files).
                     If false, a rerun deletes the local copies (delete local) and downloads the backup again. The first run is the same either way.
