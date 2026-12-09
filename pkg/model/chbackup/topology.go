@@ -12,9 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package chbackup builds the Kubernetes Job/CronJob resources that drive the operator-managed
-// clickhouse-backup sidecars for the ClickHouseBackup, ClickHouseBackupSchedule and
-// ClickHouseRestore custom resources.
 package chbackup
 
 import (
@@ -28,16 +25,10 @@ import (
 	core "k8s.io/api/core/v1"
 
 	api "github.com/altinity/clickhouse-operator/pkg/apis/clickhouse.altinity.com/v1"
+	"github.com/altinity/clickhouse-operator/pkg/chop"
 	"github.com/altinity/clickhouse-operator/pkg/interfaces"
 	"github.com/altinity/clickhouse-operator/pkg/model/chi/config"
 	"github.com/altinity/clickhouse-operator/pkg/model/managers"
-)
-
-// settingMaxTableSizeToDrop is the server setting that bounds the size of a table ClickHouse drops, and
-// clickHouseDefaultMaxTableSizeToDrop its default, in bytes.
-const (
-	settingMaxTableSizeToDrop                  = "max_table_size_to_drop"
-	clickHouseDefaultMaxTableSizeToDrop uint64 = 50_000_000_000
 )
 
 var (
@@ -55,8 +46,9 @@ var (
 // topologyShard lists the host Service names of one shard, in replica order.
 type topologyShard struct {
 	// name is the value of the {shard} macro on the hosts of the shard
-	name  string
-	hosts []string
+	name   string
+	hosts  []string
+	macros []map[string]string
 }
 
 // topologyCluster is one backup-enabled cluster of an installation.
@@ -64,37 +56,23 @@ type topologyCluster struct {
 	name string
 	// configSecret is the Secret of the clickhouse-backup configuration the sidecars of the cluster keep backups by
 	configSecret string
-	// pod holds what a Job inherits from the cluster's first host: its sidecar and its pod template.
-	pod    podSettings
-	shards []topologyShard
-	// sidecar tells how the sidecars of the cluster take the settings that tell where they keep their
-	// backups, which every host of the cluster has to take alike for a Job to know them
-	sidecar sidecarSettings
-	// replicated tells whether the hosts of the cluster have ZooKeeper, which ON CLUSTER DDL needs
-	replicated bool
-	// maxTableSizeToDrop is the smallest max_table_size_to_drop of the hosts of the cluster, 0 when none
-	// of them limits the size of a table it drops
-	maxTableSizeToDrop uint64
+	shards       []topologyShard
+	// All hosts of the cluster must get them the same way, else the operator cannot know them.
+	sidecar          sidecarSettings
+	preferredReplica int
+	naming           string
+	endpoints        map[string]HostEndpoint
 }
 
-// podSettings are the settings a Job inherits from a host it drives: the image of its clickhouse-backup
-// sidecar, as it pulls it, and the identity, security context and registry access admission already
-// accepts for the installation's own pods in that namespace.
-type podSettings struct {
-	// image and imagePullPolicy are the sidecar's: the Job needs bash 4.4 or newer and curl from the image
-	image           string
-	imagePullPolicy core.PullPolicy
-	securityContext *core.PodSecurityContext
-	// containerSecurityContext is the sidecar's security context, whose identity the Job takes where
-	// the pod level leaves it open
-	containerSecurityContext *core.SecurityContext
-	imagePullSecrets         []core.LocalObjectReference
-	serviceAccountName       string
+type HostEndpoint struct {
+	Address string
+	// HTTPPort and HTTPSPort are 0 for none
+	HTTPPort  int
+	HTTPSPort int
+	TLS       *api.ClusterSecurityClickHouseTLS
 }
 
-// Topology is the set of backup-enabled clusters, and their hosts, an operation targets. Every Job
-// targets one of them; it also knows every other backup-enabled cluster of the installation, whose
-// storage paths its own must not collide with.
+// Topology also knows the other backup-enabled clusters, because their storage paths must not collide.
 type Topology struct {
 	// installation is the value of the {installation} macro on every host
 	installation string
@@ -110,6 +88,9 @@ type Topology struct {
 	// which leaves their backup off
 	withoutStorage []string
 }
+
+// SettingResolver returns false for an optional source that does not have the key.
+type SettingResolver func(source core.EnvVar) (string, bool, error)
 
 // NewTopology resolves the hosts of every backup-enabled cluster of a normalized installation,
 // restricted to the named cluster when cluster is not empty.
@@ -140,127 +121,9 @@ func NewTopology(normalized *api.ClickHouseInstallation, cluster string) (*Topol
 			topology.disabled = append(topology.disabled, c.GetName())
 			continue
 		}
-		topology.enabled = append(topology.enabled, newTopologyCluster(c, chi.GetSpecT().GetConfiguration().GetSettings(), namer, containers))
+		topology.enabled = append(topology.enabled, newTopologyCluster(c, namer, containers))
 	}
 	return topology.restrict(cluster)
-}
-
-// ForCluster returns the topology restricted to one of the clusters it targets, or why that cluster
-// cannot be targeted.
-func (t *Topology) ForCluster(cluster string) (*Topology, error) {
-	if !slices.Contains(t.ClusterNames(), cluster) {
-		if err := t.backupOff(cluster); err != nil {
-			return nil, err
-		}
-		return nil, fmt.Errorf("%w: %s", ErrClusterNotFound, cluster)
-	}
-	return t.restrict(cluster)
-}
-
-// backupOff tells why backup is off on the named cluster of the installation, nil when it is not a cluster
-// of the installation whose backup is off.
-func (t *Topology) backupOff(cluster string) error {
-	switch {
-	case slices.Contains(t.withoutStorage, cluster):
-		return fmt.Errorf("%w: %s", ErrNoBackupStorage, cluster)
-	case slices.Contains(t.disabled, cluster):
-		return fmt.Errorf("%w: %s", ErrBackupDisabled, cluster)
-	}
-	return nil
-}
-
-// restrict returns a copy of the topology that targets the named cluster, or every backup-enabled
-// cluster for "".
-func (t *Topology) restrict(cluster string) (*Topology, error) {
-	restricted := &Topology{
-		installation:   t.installation,
-		namespace:      t.namespace,
-		enabled:        t.enabled,
-		disabled:       t.disabled,
-		withoutStorage: t.withoutStorage,
-	}
-	for _, c := range t.enabled {
-		if (cluster == "") || (c.name == cluster) {
-			restricted.clusters = append(restricted.clusters, c)
-		}
-	}
-	if cluster != "" {
-		if err := t.backupOff(cluster); err != nil {
-			return nil, err
-		}
-	}
-	switch {
-	case (cluster != "") && (len(restricted.clusters) == 0):
-		return nil, fmt.Errorf("%w: %s", ErrClusterNotFound, cluster)
-	case (len(restricted.clusters) == 0) && (len(t.withoutStorage) > 0):
-		return nil, fmt.Errorf("%w: %s", ErrNoBackupStorage, strings.Join(t.withoutStorage, ", "))
-	case len(restricted.clusters) == 0:
-		return nil, ErrBackupDisabled
-	case len(restricted.allReplicas()) == 0:
-		return nil, ErrNoTargetHosts
-	}
-	return restricted, nil
-}
-
-// ClusterNames returns the names of the clusters the topology targets, in spec order.
-func (t *Topology) ClusterNames() []string {
-	if t == nil {
-		return nil
-	}
-	var names []string
-	for _, c := range t.clusters {
-		names = append(names, c.name)
-	}
-	return names
-}
-
-// EnabledClusterNames returns the names of every backup-enabled cluster of the installation, in spec
-// order, whatever clusters the topology targets.
-func (t *Topology) EnabledClusterNames() []string {
-	if t == nil {
-		return nil
-	}
-	var names []string
-	for _, c := range t.enabled {
-		names = append(names, c.name)
-	}
-	return names
-}
-
-// ClustersWithoutStorage returns the names of the clusters of the installation that turn backup on without a
-// storage, in spec order, whatever clusters the topology targets. An operation of every cluster leaves them out.
-func (t *Topology) ClustersWithoutStorage() []string {
-	if t == nil {
-		return nil
-	}
-	return slices.Clone(t.withoutStorage)
-}
-
-// BackupRequestedClusters returns the names of the clusters of a normalized installation that turn backup on, in
-// spec order, none for none: the backup-enabled ones, and those whose backup a missing storage leaves off.
-func BackupRequestedClusters(normalized *api.ClickHouseInstallation) []string {
-	return clusterNamesOf(normalized, (*api.ClusterBackup).IsRequested)
-}
-
-// BackupClustersWithoutStorage returns the names of the clusters of a normalized installation that turn backup
-// on without a storage, which leaves their backup off, in spec order, none for none.
-func BackupClustersWithoutStorage(normalized *api.ClickHouseInstallation) []string {
-	return clusterNamesOf(normalized, (*api.ClusterBackup).LacksStorage)
-}
-
-// clusterNamesOf returns the names of the clusters of a normalized installation whose backup the filter takes, in
-// spec order.
-func clusterNamesOf(normalized *api.ClickHouseInstallation, filter func(*api.ClusterBackup) bool) []string {
-	if normalized == nil {
-		return nil
-	}
-	var names []string
-	for _, cluster := range normalized.GetSpecT().GetConfiguration().GetClusters() {
-		if filter(cluster.GetBackup()) {
-			names = append(names, cluster.GetName())
-		}
-	}
-	return names
 }
 
 // prepareNormalized returns an addressable copy of a normalized installation. Template indexes
@@ -301,18 +164,18 @@ func indexTemplates[T any, PT interface {
 	}
 }
 
-// newTopologyCluster resolves the hosts of a cluster of a normalized installation, whose own settings,
-// the server settings at the installation level, are given.
+// newTopologyCluster resolves the hosts of a cluster of a normalized installation.
 func newTopologyCluster(
 	c *api.Cluster,
-	installationSettings *api.Settings,
 	namer interfaces.INameManager,
 	containers interfaces.IContainerManager,
 ) topologyCluster {
 	cluster := topologyCluster{
-		name:         c.GetName(),
-		configSecret: c.GetBackup().GetConfigSecretName(),
-		replicated:   !c.GetZookeeper().IsEmpty(),
+		name:             c.GetName(),
+		configSecret:     c.GetBackup().GetStorageConfigSecretName(),
+		preferredReplica: c.GetBackup().GetPreferredReplica(),
+		naming:           c.GetBackup().GetNaming(),
+		endpoints:        map[string]HostEndpoint{},
 	}
 	if c.GetLayout() == nil {
 		return cluster
@@ -323,7 +186,21 @@ func newTopologyCluster(
 		for _, host := range s.Hosts {
 			service := namer.Name(interfaces.NameStatefulSetService, host)
 			shard.hosts = append(shard.hosts, service)
-			cluster.maxTableSizeToDrop = smallerLimit(cluster.maxTableSizeToDrop, hostMaxTableSizeToDrop(installationSettings, host))
+			shard.macros = append(shard.macros, map[string]string{
+				MacroReplica:         namer.Name(interfaces.NamePodHostname, host),
+				macroAllShardedShard: strconv.Itoa(host.Runtime.Address.CHIScopeIndex),
+			})
+			endpoint := HostEndpoint{
+				Address: namer.Name(interfaces.NameFQDN, host),
+				TLS:     c.GetSecurity().GetClickHouse().GetTLS(),
+			}
+			if host.HTTPPort.HasValue() {
+				endpoint.HTTPPort = host.HTTPPort.IntValue()
+			}
+			if host.HTTPSPort.HasValue() {
+				endpoint.HTTPSPort = host.HTTPSPort.IntValue()
+			}
+			cluster.endpoints[service] = endpoint
 			sidecar := newSidecarSettings(host, containers)
 			switch {
 			case first == "":
@@ -341,101 +218,46 @@ func newTopologyCluster(
 		if len(shard.hosts) == 0 {
 			continue
 		}
-		if len(cluster.shards) == 0 {
-			cluster.pod = newPodSettings(s.Hosts[0], containers)
-		}
 		cluster.shards = append(cluster.shards, shard)
 	}
 	return cluster
 }
 
-// hostMaxTableSizeToDrop returns the max_table_size_to_drop a host runs with, 0 for no limit. The
-// installation-level settings and the host's own ones go to configuration files ClickHouse merges in an
-// order of their own, so a host set at both levels is taken by the smaller limit, which refuses no less
-// than either. A value that is no number of bytes counts as ClickHouse's default.
-func hostMaxTableSizeToDrop(installationSettings *api.Settings, host *api.Host) uint64 {
-	set := false
-	limit := uint64(0)
-	for _, settings := range []*api.Settings{installationSettings, host.Settings} {
-		setting := settings.Get(settingMaxTableSizeToDrop)
-		if !setting.HasValue() {
-			continue
-		}
-		value, err := strconv.ParseUint(strings.TrimSpace(setting.String()), 10, 64)
-		if err != nil {
-			value = clickHouseDefaultMaxTableSizeToDrop
-		}
-		if !set {
-			set, limit = true, value
-			continue
-		}
-		limit = smallerLimit(limit, value)
+// restrict returns a copy of the topology that targets the named cluster, or every backup-enabled
+// cluster for "".
+func (t *Topology) restrict(cluster string) (*Topology, error) {
+	restricted := &Topology{
+		installation:   t.installation,
+		namespace:      t.namespace,
+		enabled:        t.enabled,
+		disabled:       t.disabled,
+		withoutStorage: t.withoutStorage,
 	}
-	if !set {
-		return clickHouseDefaultMaxTableSizeToDrop
-	}
-	return limit
-}
-
-// smallerLimit returns the smaller of two limits, 0 standing for none.
-func smallerLimit(x, y uint64) uint64 {
-	if (x == 0) || ((y > 0) && (y < x)) {
-		return y
-	}
-	return x
-}
-
-// newPodSettings returns what a Job inherits from a host: the image, its pull policy and the identity of the
-// host's clickhouse-backup sidecar, and what its pod template sets at the pod level
-func newPodSettings(host *api.Host, containers interfaces.IContainerManager) podSettings {
-	sidecar, _ := containers.NewBackupContainer(host)
-	settings := podSettings{
-		image:                    sidecar.Image,
-		imagePullPolicy:          sidecar.ImagePullPolicy,
-		containerSecurityContext: sidecar.SecurityContext,
-	}
-	if template, ok := host.GetPodTemplate(); ok {
-		settings.securityContext = template.Spec.SecurityContext
-		settings.imagePullSecrets = template.Spec.ImagePullSecrets
-		settings.serviceAccountName = template.Spec.ServiceAccountName
-	}
-	return settings
-}
-
-// cluster returns the name of the cluster a Job built from the topology targets: the first one, as a
-// Job targets one.
-func (t *Topology) cluster() string {
-	if (t == nil) || (len(t.clusters) == 0) {
-		return ""
-	}
-	return t.clusters[0].name
-}
-
-// configSecret returns the configuration Secret of the cluster a Job built from the topology targets.
-func (t *Topology) configSecret() string {
-	if (t == nil) || (len(t.clusters) == 0) {
-		return ""
-	}
-	return t.clusters[0].configSecret
-}
-
-// firstPerShard returns the first host of every shard. Replicas of a shard hold the same
-// replicated data, so one host per shard is enough to back it up or restore it.
-func (t *Topology) firstPerShard() []string {
-	if t == nil {
-		return nil
-	}
-	var hosts []string
-	for _, cluster := range t.clusters {
-		for _, shard := range cluster.shards {
-			hosts = append(hosts, shard.hosts[0])
+	for _, c := range t.enabled {
+		if (cluster == "") || (c.name == cluster) {
+			restricted.clusters = append(restricted.clusters, c)
 		}
 	}
-	return hosts
+	if cluster != "" {
+		if err := t.backupOff(cluster); err != nil {
+			return nil, err
+		}
+	}
+	switch {
+	case (cluster != "") && (len(restricted.clusters) == 0):
+		return nil, fmt.Errorf("%w: %s", ErrClusterNotFound, cluster)
+	case (len(restricted.clusters) == 0) && (len(t.withoutStorage) > 0):
+		return nil, fmt.Errorf("%w: %s", ErrNoBackupStorage, strings.Join(t.withoutStorage, ", "))
+	case len(restricted.clusters) == 0:
+		return nil, ErrBackupDisabled
+	case len(restricted.AllReplicas()) == 0:
+		return nil, ErrNoTargetHosts
+	}
+	return restricted, nil
 }
 
-// allReplicas returns every host of every shard.
-func (t *Topology) allReplicas() []string {
+// AllReplicas returns every host of every shard.
+func (t *Topology) AllReplicas() []string {
 	if t == nil {
 		return nil
 	}
@@ -448,34 +270,232 @@ func (t *Topology) allReplicas() []string {
 	return hosts
 }
 
-// hosts returns the hosts a backup with the given replica selection targets.
-func (t *Topology) hosts(selection api.ReplicaSelection) []string {
+// ForCluster returns the topology restricted to one of the clusters it targets, or why that cluster
+// cannot be targeted.
+func (t *Topology) ForCluster(cluster string) (*Topology, error) {
+	if !slices.Contains(t.ClusterNames(), cluster) {
+		if err := t.backupOff(cluster); err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%w: %s", ErrClusterNotFound, cluster)
+	}
+	return t.restrict(cluster)
+}
+
+// ClusterNames returns the names of the clusters the topology targets, in spec order.
+func (t *Topology) ClusterNames() []string {
+	if t == nil {
+		return nil
+	}
+	var names []string
+	for _, c := range t.clusters {
+		names = append(names, c.name)
+	}
+	return names
+}
+
+// backupOff tells why backup is off on the named cluster of the installation, nil when it is not a cluster
+// of the installation whose backup is off.
+func (t *Topology) backupOff(cluster string) error {
+	switch {
+	case slices.Contains(t.withoutStorage, cluster):
+		return fmt.Errorf("%w: %s", ErrNoBackupStorage, cluster)
+	case slices.Contains(t.disabled, cluster):
+		return fmt.Errorf("%w: %s", ErrBackupDisabled, cluster)
+	}
+	return nil
+}
+
+// ClustersWithoutStorage returns the names of the clusters of the installation that turn backup on without a
+// storage, in spec order, whatever clusters the topology targets. An operation of every cluster leaves them out.
+func (t *Topology) ClustersWithoutStorage() []string {
+	if t == nil {
+		return nil
+	}
+	return slices.Clone(t.withoutStorage)
+}
+
+// BackupRequestedClusters returns the names of the clusters of a normalized installation that turn backup on, in
+// spec order, none for none: the backup-enabled ones, and those whose backup a missing storage leaves off.
+func BackupRequestedClusters(normalized *api.ClickHouseInstallation) []string {
+	return clusterNamesOf(normalized, (*api.ClusterBackup).IsRequested)
+}
+
+// clusterNamesOf returns the names of the clusters of a normalized installation whose backup the filter takes, in
+// spec order.
+func clusterNamesOf(normalized *api.ClickHouseInstallation, filter func(*api.ClusterBackup) bool) []string {
+	if normalized == nil {
+		return nil
+	}
+	var names []string
+	for _, cluster := range normalized.GetSpecT().GetConfiguration().GetClusters() {
+		if filter(cluster.GetBackup()) {
+			names = append(names, cluster.GetName())
+		}
+	}
+	return names
+}
+
+func (t *Topology) ClusterNamings() map[string]string {
+	namings := map[string]string{}
+	if t == nil {
+		return namings
+	}
+	for _, cluster := range t.clusters {
+		namings[cluster.name] = cluster.naming
+	}
+	return namings
+}
+
+// An operation targets one cluster, the first.
+func (t *Topology) cluster() string {
+	if len(t.clusters) == 0 {
+		return ""
+	}
+	return t.clusters[0].name
+}
+
+func (t *Topology) namingTemplate() string {
+	if len(t.clusters) == 0 {
+		return ""
+	}
+	return t.clusters[0].naming
+}
+
+// FirstPerShard returns the first host of every shard. Replicas of a shard hold the same
+// replicated data, so one host per shard is enough to back it up or restore it.
+func (t *Topology) FirstPerShard() []string {
+	if t == nil {
+		return nil
+	}
+	var hosts []string
+	for _, cluster := range t.clusters {
+		for _, shard := range cluster.shards {
+			hosts = append(hosts, shard.hosts[0])
+		}
+	}
+	return hosts
+}
+
+// Hosts returns the hosts a backup with the given replica selection targets.
+func (t *Topology) Hosts(selection api.ReplicaSelection) []string {
 	if selection == api.ReplicaSelectionAllReplicas {
-		return t.allReplicas()
+		return t.AllReplicas()
 	}
-	return t.firstPerShard()
+	return t.FirstPerShard()
 }
 
-// pod returns what the operation Job inherits from a pod template, taken from the first target
-// cluster: a Job targets one.
-func (t *Topology) pod() podSettings {
+func (t *Topology) pathCheck(operation api.BackupRunOperation, selection api.ReplicaSelection, resolve SettingResolver) (*PathCheck, error) {
+	check := &PathCheck{
+		Installation:          t.installation,
+		Namespace:             t.namespace,
+		Operation:             operation,
+		ReplicaSelection:      selection,
+		DefaultPath:           chop.Config().Backup.StoragePath,
+		DefaultObjectDiskPath: chop.Config().Backup.StorageObjectDiskPath,
+		NamingTemplate:        t.namingTemplate(),
+	}
+	for index, cluster := range t.enabled {
+		if cluster.name == t.cluster() {
+			check.Self = index
+		}
+		pathCluster := PathCluster{Name: cluster.name, Unverifiable: cluster.sidecar.unverifiable, Settings: map[string]string{}}
+		for i, shard := range cluster.shards {
+			pathCluster.Shards = append(pathCluster.Shards, shard.name)
+			for j, host := range shard.hosts {
+				pathCluster.Hosts = append(pathCluster.Hosts, PathHost{Name: host, Shard: i, Macros: shard.macros[j]})
+			}
+		}
+		if pathCluster.Unverifiable == "" {
+			for _, key := range pathCheckKeys {
+				for _, source := range cluster.sidecar.sources[key] {
+					value, set, err := resolve(source)
+					if err != nil {
+						return nil, err
+					}
+					if set {
+						pathCluster.Settings[key] = value
+					}
+				}
+			}
+		}
+		check.Clusters = append(check.Clusters, pathCluster)
+	}
+	return check, nil
+}
+
+// A shard counts as backed up when any of its replicas made the backup.
+func (t *Topology) ShardOf(host string) string {
+	if t == nil {
+		return ""
+	}
+	for _, c := range t.enabled {
+		for _, shard := range c.shards {
+			if slices.Contains(shard.hosts, host) {
+				return c.name + "/" + shard.name
+			}
+		}
+	}
+	return ""
+}
+
+// Endpoint returns how to reach the host: its FQDN, ports and TLS. A host outside the backup-enabled clusters
+// gets its bare name.
+func (t *Topology) Endpoint(host string) HostEndpoint {
+	if t != nil {
+		for _, c := range t.enabled {
+			if found, ok := c.endpoints[host]; ok {
+				return found
+			}
+		}
+	}
+	return HostEndpoint{Address: host}
+}
+
+func (t *Topology) ConfigSecret() string {
 	if (t == nil) || (len(t.clusters) == 0) {
-		return podSettings{}
+		return ""
 	}
-	return t.clusters[0].pod
+	return t.clusters[0].configSecret
 }
 
-// replicated reports whether the cluster an operation Job targets has ZooKeeper, which ON CLUSTER DDL
-// needs.
-func (t *Topology) replicated() bool {
-	return (t != nil) && (len(t.clusters) > 0) && t.clusters[0].replicated
+func (t *Topology) BackupHosts(selection api.ReplicaSelection) []string {
+	if selection == api.ReplicaSelectionAllReplicas {
+		return t.AllReplicas()
+	}
+	return t.preferredPerShard()
 }
 
-// maxTableSizeToDrop returns the max_table_size_to_drop of the cluster an operation Job targets, 0 for no
-// limit.
-func (t *Topology) maxTableSizeToDrop() uint64 {
-	if (t == nil) || (len(t.clusters) == 0) {
-		return 0
+// A shard with fewer replicas uses its first one.
+func (t *Topology) preferredPerShard() []string {
+	if t == nil {
+		return nil
 	}
-	return t.clusters[0].maxTableSizeToDrop
+	var hosts []string
+	for _, cluster := range t.clusters {
+		for _, shard := range cluster.shards {
+			if cluster.preferredReplica < len(shard.hosts) {
+				hosts = append(hosts, shard.hosts[cluster.preferredReplica])
+			} else {
+				hosts = append(hosts, shard.hosts[0])
+			}
+		}
+	}
+	return hosts
+}
+
+func (t *Topology) BackupNaming() BackupNaming {
+	naming := BackupNaming{Template: t.namingTemplate(), Cluster: t.cluster(), Installation: t.installation, Namespace: t.namespace,
+		ShardOf: map[string]int{}}
+	if len(t.clusters) == 0 {
+		return naming
+	}
+	// system.clusters numbers the shards of the layout from 1, in layout order
+	for i, shard := range t.clusters[0].shards {
+		naming.Shards = append(naming.Shards, shard.name)
+		for _, host := range shard.hosts {
+			naming.ShardOf[host] = i
+		}
+	}
+	return naming
 }
