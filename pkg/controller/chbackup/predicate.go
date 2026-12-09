@@ -15,7 +15,10 @@
 package chbackup
 
 import (
+	"slices"
+
 	core "k8s.io/api/core/v1"
+	apiEquality "k8s.io/apimachinery/pkg/api/equality"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
@@ -24,20 +27,14 @@ import (
 	"github.com/altinity/clickhouse-operator/pkg/chop"
 )
 
-// WatchedNamespacePredicate passes events of objects in the namespaces the operator watches.
-func WatchedNamespacePredicate() predicate.Predicate {
-	return predicate.NewPredicateFuncs(func(obj client.Object) bool {
-		return chop.Config().IsNamespaceWatched(obj.GetNamespace())
-	})
-}
-
-// RecoveryPredicate passes events of installations in watched namespaces whose spec names a backup to
-// recover from and that have not been recovered yet. Of their updates it passes the ones that may
-// start the recovery: a completed reconcile, which the recovery waits for and which follows every
-// change of the spec, and a change of the annotation that records the recovery. The recovery
-// restores are watched as owned objects: a change of their status records the recovery.
+// RecoveryPredicate passes events of installations whose spec names a backup to recover from and that
+// have not been recovered yet. Of their updates it passes the ones that may start the recovery: a
+// completed reconcile, which the recovery waits for and which follows every change of the spec, and a
+// change of the annotation that records the recovery. The recovery restores are watched as owned
+// objects: a change of their status records the recovery. The recovery controller filters the
+// namespaces it watches with WatchedNamespacePredicate, as every backup controller does.
 func RecoveryPredicate() predicate.Predicate {
-	return predicate.And(WatchedNamespacePredicate(), predicate.Funcs{
+	return predicate.Funcs{
 		CreateFunc: func(e event.CreateEvent) bool {
 			return wantsRecovery(e.Object)
 		},
@@ -51,6 +48,13 @@ func RecoveryPredicate() predicate.Predicate {
 		GenericFunc: func(e event.GenericEvent) bool {
 			return wantsRecovery(e.Object)
 		},
+	}
+}
+
+// WatchedNamespacePredicate passes events of objects in the namespaces the operator watches.
+func WatchedNamespacePredicate() predicate.Predicate {
+	return predicate.NewPredicateFuncs(func(obj client.Object) bool {
+		return chop.Config().IsNamespaceWatched(obj.GetNamespace())
 	})
 }
 
@@ -105,6 +109,32 @@ func CHITopologyPredicate() predicate.Predicate {
 			return false
 		},
 	}
+}
+
+// RestoreHoldPredicate passes the restore events that may change how a restore holds schedules. A running
+// restore writes its status after every command: an update passes only when it changes what restoreHolds
+// reads, the spec, the owners, the phase, and the name, phase, reason and presence of a run of each cluster.
+func RestoreHoldPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			old, ok := e.ObjectOld.(*api.ClickHouseRestore)
+			if !ok {
+				return true
+			}
+			cur, ok := e.ObjectNew.(*api.ClickHouseRestore)
+			if !ok {
+				return true
+			}
+			return !apiEquality.Semantic.DeepEqual(old.Spec, cur.Spec) ||
+				!apiEquality.Semantic.DeepEqual(old.GetOwnerReferences(), cur.GetOwnerReferences()) ||
+				(old.Status.Phase != cur.Status.Phase) ||
+				!slices.EqualFunc(old.Status.Clusters, cur.Status.Clusters, sameHold)
+		},
+	}
+}
+
+func sameHold(a, b api.OperationClusterStatus) bool {
+	return (a.Name == b.Name) && (a.Phase == b.Phase) && (a.Reason == b.Reason) && ((a.Run == nil) == (b.Run == nil))
 }
 
 // TrimInstallation reduces an installation to what the backup controllers read from their cache:
