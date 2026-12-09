@@ -282,6 +282,53 @@ spec:
 
 See [Keeper Reference](keeper_reference.md) for details on how CHI references CHK resources.
 
+## Logging
+
+The `logger:` block sets [glog](https://github.com/golang/glog) options. It is applied by both the
+operator and the metrics-exporter, since both read the same configuration.
+
+```yaml
+logger:
+  logtostderr: "true"
+  alsologtostderr: "false"
+  v: "1"
+  stderrthreshold: ""
+  vmodule: ""
+  log_backtrace_at: ""
+```
+
+Each option can be overridden by an environment variable of the container, which takes precedence
+over the configuration value. An empty or unset variable keeps the configuration value. Since the
+variable is read by the process of the container it is set for, the operator and the metrics-exporter
+can use different logging options with the same configuration.
+
+| Setting | Environment variable |
+|---|---|
+| `logtostderr` | `CHOP_LOGGER_LOGTOSTDERR` |
+| `alsologtostderr` | `CHOP_LOGGER_ALSOLOGTOSTDERR` |
+| `stderrthreshold` | `CHOP_LOGGER_STDERRTHRESHOLD` |
+| `v` | `CHOP_LOGGER_V` |
+| `vmodule` | `CHOP_LOGGER_VMODULE` |
+| `log_backtrace_at` | `CHOP_LOGGER_LOG_BACKTRACE_AT` |
+
+For example, to make the metrics-exporter less verbose while keeping the operator at `v: "1"`,
+set `CHOP_LOGGER_V=0` in the `metrics-exporter` container. With the Helm chart, `operator.logVerbosity`
+and `metrics.logVerbosity` set `CHOP_LOGGER_V` for the corresponding container, other options can be
+set through `operator.env` and `metrics.env`:
+
+```yaml
+operator:
+  logVerbosity: 3
+  env:
+    - name: CHOP_LOGGER_VMODULE
+      value: "worker*=5"
+metrics:
+  logVerbosity: 0
+  env:
+    - name: CHOP_LOGGER_VMODULE
+      value: "exporter=2"
+```
+
 ## Backup
 
 EXPERIMENTAL. The `backup:` block sets the defaults of operator-managed backup: where in its storage
@@ -292,6 +339,11 @@ settings of that storage set no path of their own.
 backup:
   storagePath: "backup/{namespace}/{installation}/{cluster}/{shard}"
   storageObjectDiskPath: "object_disks/{namespace}/{installation}/{cluster}/{shard}"
+  timeouts:
+    actionTimeout: "12h"
+    unreachableTimeout: "10m"
+    errorResponsesMax: 5
+    httpReceiveTimeout: "4h"
 ```
 
 | Setting | Default | Description |
@@ -299,8 +351,21 @@ backup:
 | `storagePath` | `backup/{namespace}/{installation}/{cluster}/{shard}` | Storage path template, expanded on every host with its macros: `{namespace}`, `{installation}`, `{cluster}`, `{shard}`, `{replica}` |
 | `storageObjectDiskPath` | `object_disks/{namespace}/{installation}/{cluster}/{shard}` | Object disk path template, the same way |
 
-Changing either rolls the Pods of every backup-enabled cluster, and leaves the backups made under the
+Changing either changes the paths of every backup-enabled cluster within minutes, without a Pod restart. It leaves the backups made under the
 old paths where they are. See [Storage paths](backup.md#storage-paths).
+
+`timeouts` sets the defaults for `spec.timeouts` of each `ClickHouseBackup`, `ClickHouseRestore` and
+`ClickHouseBackupSchedule`. A resource can override each field. Durations are Go durations, such as
+`"12h"` or `"90m"`. A field that is not set, or is out of its bounds, uses the built-in default.
+
+| Setting | Default | Description |
+|---|---|---|
+| `actionTimeout` | `12h` | How long the operator waits for one command on a host |
+| `unreachableTimeout` | `10m` | How long the operator retries a host that does not answer |
+| `errorResponsesMax` | `5` | How many reads in a row that find no row of a command mark the command as lost |
+| `httpReceiveTimeout` | `4h` | The `http_receive_timeout` of the inserts into `system.backup_actions` |
+
+See [Timeouts](backup.md#timeouts).
 
 ## Security
 

@@ -57,6 +57,8 @@ const (
 	// operator restart or auto-recovery - on a pod turning Ready, say - which this reason does not opt
 	// out of, as the Secret may well be readable by then.
 	StatusReasonBackupSecretUnresolved = "BackupSecretUnresolved"
+	// StatusReasonBackupConfigInvalid: the backup block or its storageConfig Secret is unusable; fixing the Secret is enough.
+	StatusReasonBackupConfigInvalid = "BackupConfigInvalid"
 	// StatusReasonFIPSImagePolicyViolation: security.images.policy=Required
 	// rejected this CR because a ClickHouse/Keeper container image lacks the
 	// "fips" tag substring (admission gate) or the running binary's
@@ -85,6 +87,14 @@ const (
 	// leaves the account on the default password from ClickHouse.Config.User.Default.Password.
 	// Requires a spec edit to migrate to valueFrom.secretKeyRef.
 	StatusReasonRemovedSecretRefSyntax = "RemovedSecretRefSyntax"
+	// StatusReasonHotReloadRejected: hotReload is set on a field that is not a
+	// user password, password_sha256_hex, or password_double_sha1_hex, or it is
+	// set without secretKeyRef. The Secret key is a credential, not a config document.
+	StatusReasonHotReloadRejected = "HotReloadRejected"
+	// StatusReasonHotReloadSecretUnresolved: a hotReload password points at a Secret
+	// or key that cannot be read. Reconcile aborts and the last written users
+	// configuration is left in place. The account must not fall back to the default password.
+	StatusReasonHotReloadSecretUnresolved = "HotReloadSecretUnresolved"
 	// StatusReasonInvalidPodTemplate: a host's resolved pod template has a container that cannot
 	// run - without a name or an image, or named like another - or, merged from several layers,
 	// starts a duplicate ClickHouse server, since a template's container named unlike the one it was
@@ -93,12 +103,6 @@ const (
 	// only on its next reconcile as template.chi.policy allows - such as after a new taskID under
 	// ApplyOnNextReconcile, or after an operator restart under ReadOnStart.
 	StatusReasonInvalidPodTemplate = "InvalidPodTemplate"
-	// StatusReasonInvalidBackupStorage: a cluster that turns backup on uses a backup storage neither it nor the
-	// installation declares, or declares several without naming the one it uses. Aborts rather than leaving the
-	// cluster without a storage: that would turn its backup off, which removes the sidecars and restarts every
-	// host, over what is mostly a typo. Requires an edit of the CR, or of its template, which reaches the CR only
-	// on its next reconcile as template.chi.policy allows.
-	StatusReasonInvalidBackupStorage = "InvalidBackupStorage"
 )
 
 // Status defines status section of the custom resource.

@@ -21,6 +21,7 @@ const (
 	NameConfigMapCommon        NameType = "ConfigMapCommon"
 	NameConfigMapCommonUsers   NameType = "NameConfigMapCommonUsers"
 	NameConfigMapRemoteServers NameType = "NameConfigMapRemoteServers"
+	NameSecretCommonUsers      NameType = "NameSecretCommonUsers"
 )
 const (
 	NameCRService                    NameType = "NameCRService"
@@ -43,5 +44,6 @@ const (
 	NamePVCNameByVolumeClaimTemplate NameType = "NamePVCNameByVolumeClaimTemplate"
 	NameClusterAutoSecret            NameType = "NameClusterAutoSecret"
 	NameBackupAutoSecret             NameType = "NameBackupAutoSecret"
+	NameBackupConfigSecret           NameType = "NameBackupConfigSecret"
 	NameClusterPDB                   NameType = "NameClusterPDB"
 )
