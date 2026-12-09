@@ -44,22 +44,24 @@ crdHook:
   podAnnotations: {}
   # crdHook.podSecurityContext -- pod-level security context for CRD installation job
   # required by some admission policies (e.g. Kyverno `restrict-seccomp-strict`)
-  # check `kubectl explain pod.spec.securityContext` for details
-  podSecurityContext: {}
-  #  runAsNonRoot: true
-  #  runAsUser: 1000
-  #  seccompProfile:
-  #    type: RuntimeDefault
+  # check `kubectl explain pod.spec.securityContext` for details.
+  # The default meets the restricted Pod Security Standard, so the pre-install hook is not rejected in a namespace
+  # that enforces it. The kubectl image runs as root by default; it only talks to the API server, so it runs as
+  # uid/gid 65534 here. Set a key to `null` to drop that default. On OpenShift, set `runAsUser` and `runAsGroup`
+  # to `null` so the restricted-v2 SCC can assign a uid from the namespace range.
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 65534
+    runAsGroup: 65534
+    seccompProfile:
+      type: RuntimeDefault
   # crdHook.containerSecurityContext -- container security context for CRD installation job
   # check `kubectl explain pod.spec.containers.securityContext` for details
-  containerSecurityContext: {}
-  #  allowPrivilegeEscalation: false
-  #  capabilities:
-  #    drop:
-  #      - ALL
-  #  runAsNonRoot: true
-  #  seccompProfile:
-  #    type: RuntimeDefault
+  containerSecurityContext:
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop:
+        - ALL
 operator:
   image:
     # operator.image.registry -- optional image registry prefix (e.g. 1234567890.dkr.ecr.us-east-1.amazonaws.com)
@@ -70,7 +72,13 @@ operator:
     tag: ""
     # operator.image.pullPolicy -- image pull policy
     pullPolicy: IfNotPresent
-  containerSecurityContext: {}
+  # operator.containerSecurityContext -- security context of the clickhouse-operator container, check `kubectl explain pod.spec.containers.securityContext` for details.
+  # The default meets the restricted Pod Security Standard. Set a key to `null` to drop that default.
+  containerSecurityContext:
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop:
+        - ALL
   # operator.resources -- custom resource configuration, check `kubectl explain pod.spec.containers.resources` for details
   resources: {}
   #  limits:
@@ -119,7 +127,13 @@ metrics:
     tag: ""
     # metrics.image.pullPolicy -- image pull policy
     pullPolicy: IfNotPresent
-  containerSecurityContext: {}
+  # metrics.containerSecurityContext -- security context of the metrics-exporter container, check `kubectl explain pod.spec.containers.securityContext` for details.
+  # The default meets the restricted Pod Security Standard. Set a key to `null` to drop that default.
+  containerSecurityContext:
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop:
+        - ALL
   # metrics.resources -- custom resource configuration
   resources: {}
   #  limits:
@@ -203,8 +217,17 @@ nodeSelector: {}
 tolerations: []
 # affinity -- affinity for scheduler pod assignment, check `kubectl explain pod.spec.affinity` for details
 affinity: {}
-# podSecurityContext - operator deployment SecurityContext, check `kubectl explain pod.spec.securityContext` for details
-podSecurityContext: {}
+# podSecurityContext -- operator deployment SecurityContext, check `kubectl explain pod.spec.securityContext` for details.
+# The default meets the restricted Pod Security Standard. Both images run as `nobody` (uid and gid 65534); the user is
+# set by number because the kubelet can only verify `runAsNonRoot` against a numeric user. Set a key to `null` to drop that default.
+# On OpenShift, the restricted-v2 SCC rejects a uid outside the namespace range, so set `runAsUser` and `runAsGroup` to `null`
+# here and in `crdHook.podSecurityContext` to let it assign one.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65534
+  runAsGroup: 65534
+  seccompProfile:
+    type: RuntimeDefault
 # topologySpreadConstraints - topologySpreadConstraints affinity for scheduler pod assignment, check `kubectl explain pod.spec.topologySpreadConstraints` for details
 topologySpreadConstraints: []
 serviceMonitor:
@@ -1006,6 +1029,20 @@ configs:
         # See docs/backup.md#storage-paths.
         storagePath: "backup/{namespace}/{installation}/{cluster}/{shard}"
         storageObjectDiskPath: "object_disks/{namespace}/{installation}/{cluster}/{shard}"
+        # How the operator waits for the commands it runs on the clickhouse-backup sidecars: the defaults
+        # of spec.timeouts of every ClickHouseBackup, ClickHouseRestore and ClickHouseBackupSchedule, which
+        # a resource overrides field by field. See docs/backup.md#timeouts.
+        timeouts:
+          # How long the operator waits for one command on one host. A Go duration, e.g. 12h, 90m.
+          actionTimeout: "12h"
+          # How long a host whose ClickHouse does not answer is retried, from the first error in a row,
+          # before the host fails. A Go duration.
+          unreachableTimeout: "10m"
+          # How many polls in a row may find no row of a submitted command before it is taken as lost.
+          errorResponsesMax: 5
+          # http_receive_timeout and http_send_timeout of every insert into system.backup_actions:
+          # a synchronous delete local|remote answers once it is done. A Go duration.
+          httpReceiveTimeout: "4h"
       ################################################
       ##
       ## Log parameters section

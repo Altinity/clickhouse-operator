@@ -36,16 +36,13 @@ const (
 )
 
 type instruments struct {
-	backupsStarted      metric.Int64Counter
-	backupsCompleted    metric.Int64Counter
-	backupsFailed       metric.Int64Counter
-	restoresStarted     metric.Int64Counter
-	restoresCompleted   metric.Int64Counter
-	restoresFailed      metric.Int64Counter
-	verificationsFailed metric.Int64Counter
-	backupDuration      metric.Float64Histogram
-	lastSuccess         metric.Int64ObservableGauge
-	lastFailure         metric.Int64ObservableGauge
+	backupsStarted    metric.Int64Counter
+	backupsCompleted  metric.Int64Counter
+	backupsFailed     metric.Int64Counter
+	restoresStarted   metric.Int64Counter
+	restoresCompleted metric.Int64Counter
+	restoresFailed    metric.Int64Counter
+	backupDuration    metric.Float64Histogram
 }
 
 // latestKey identifies a series of a last-outcome gauge.
@@ -121,23 +118,18 @@ func create(meter metric.Meter) *instruments {
 		metric.WithDescription("number of restores failed"),
 		metric.WithUnit("items"),
 	)
-	i.verificationsFailed, _ = meter.Int64Counter(
-		"clickhouse_operator_backup_verifications_failed",
-		metric.WithDescription("number of backup verifications failed"),
-		metric.WithUnit("items"),
-	)
 	i.backupDuration, _ = meter.Float64Histogram(
 		"clickhouse_operator_backup_duration_seconds",
 		metric.WithDescription("duration of backups completed successfully"),
 		metric.WithUnit("s"),
 	)
-	i.lastSuccess, _ = meter.Int64ObservableGauge(
+	_, _ = meter.Int64ObservableGauge(
 		lastSuccessName,
 		metric.WithDescription("unix timestamp of the last backup completed successfully"),
 		metric.WithUnit("s"),
 		metric.WithInt64Callback(observeLatest(lastSuccessName)),
 	)
-	i.lastFailure, _ = meter.Int64ObservableGauge(
+	_, _ = meter.Int64ObservableGauge(
 		lastFailureName,
 		metric.WithDescription("unix timestamp of the last backup failed"),
 		metric.WithUnit("s"),
@@ -181,13 +173,13 @@ func recordLatest(name, namespace, chi, cluster string, at time.Time) {
 // BackupSucceededAt sets the time of the last successful backup of a cluster of an installation,
 // unless a later one is set. The controllers call it with what the status of every backup and
 // schedule they reconcile records, so the gauge is back after an operator restart.
-func BackupSucceededAt(_ context.Context, namespace, chi, cluster string, at time.Time) {
+func BackupSucceededAt(namespace, chi, cluster string, at time.Time) {
 	recordLatest(lastSuccessName, namespace, chi, cluster, at)
 }
 
 // BackupFailedAt sets the time of the last failed backup of a cluster of an installation, unless a
 // later one is set, as BackupSucceededAt does for successful ones.
-func BackupFailedAt(_ context.Context, namespace, chi, cluster string, at time.Time) {
+func BackupFailedAt(namespace, chi, cluster string, at time.Time) {
 	recordLatest(lastFailureName, namespace, chi, cluster, at)
 }
 
@@ -205,8 +197,6 @@ func RetainClusters(namespace, chi string, clusters []string) {
 	}
 }
 
-// attributes identify the cluster of an installation a measurement is about. Every Job drives one
-// cluster, which an alert on the last backup of an installation has to tell apart.
 func attributes(namespace, chi, cluster string) metric.MeasurementOption {
 	return metric.WithAttributes(
 		attribute.String(operator.LabelNamespace, namespace),
@@ -237,13 +227,6 @@ func BackupFailed(ctx context.Context, namespace, chi, cluster string, failed ti
 		i.backupsFailed.Add(ctx, 1, attributes(namespace, chi, cluster))
 	}
 	recordLatest(lastFailureName, namespace, chi, cluster, failed)
-}
-
-// VerificationFailed counts a backup verification failed on a cluster.
-func VerificationFailed(ctx context.Context, namespace, chi, cluster string) {
-	if i := ensure(); i != nil {
-		i.verificationsFailed.Add(ctx, 1, attributes(namespace, chi, cluster))
-	}
 }
 
 // RestoreStarted counts a restore started on a cluster.
