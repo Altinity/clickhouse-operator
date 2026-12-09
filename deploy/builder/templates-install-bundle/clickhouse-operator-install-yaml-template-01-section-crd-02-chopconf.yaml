@@ -784,7 +784,7 @@ spec:
                       type: integer
                       description: |
                         revisionHistoryLimit is the maximum number of revisions that will be
-                        maintained in the StatefulSet's revision history.                         
+                        maintained in the StatefulSet's revision history.
                         Look details in `statefulset.spec.revisionHistoryLimit`
                 pod:
                   type: object
@@ -793,7 +793,7 @@ spec:
                     terminationGracePeriod:
                       type: integer
                       description: |
-                        Optional duration in seconds the pod needs to terminate gracefully. 
+                        Optional duration in seconds the pod needs to terminate gracefully.
                         Look details in `pod.spec.terminationGracePeriodSeconds`
                 backup:
                   type: object
