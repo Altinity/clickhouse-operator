@@ -8,7 +8,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-* **EXPERIMENTAL: Operator-managed backup and restore.** Added `ClickHouseBackup`, `ClickHouseBackupSchedule`, and `ClickHouseRestore` resources using `clickhouse-backup`. Supports per-cluster backups and restores, scheduled backups, retention, configurable storage paths, and cross-installation restores. Enable with `spec.backup.enabled: "yes"`. See [backup documentation](docs/backup.md). by [@discostur](https://github.com/discostur) and [@sunsingerus](https://github.com/sunsingerus) in [#2015](https://github.com/Altinity/clickhouse-operator/pull/2015). Related [#1795](https://github.com/Altinity/clickhouse-operator/issues/1795), [#862](https://github.com/Altinity/clickhouse-operator/issues/862)
+* **EXPERIMENTAL: Operator-managed backup and restore.** Added `ClickHouseBackup`, `ClickHouseBackupSchedule`, and `ClickHouseRestore` resources using `clickhouse-backup`. Supports per-cluster backups and restores, scheduled backups, retention, configurable storage paths, and cross-installation restores. Enable with `spec.backup.enabled: "yes"` and set `backup.storageConfig.valueFrom.secretKeyRef` to the key of a Kubernetes Secret with the `clickhouse-backup` configuration. Storage configuration changes can be applied without restarting backup sidecars. See [backup documentation](docs/backup.md). by [@discostur](https://github.com/discostur), [@sunsingerus](https://github.com/sunsingerus), and [@Slach](https://github.com/Slach) in [#2015](https://github.com/Altinity/clickhouse-operator/pull/2015) and [#2118](https://github.com/Altinity/clickhouse-operator/pull/2118). Related [#1795](https://github.com/Altinity/clickhouse-operator/issues/1795), [#862](https://github.com/Altinity/clickhouse-operator/issues/862)
+
+* **Hot-reload ClickHouse user passwords from Kubernetes Secrets.** Set `valueFrom.hotReload: true` on `password`, `password_sha256_hex`, or `password_double_sha1_hex` to rotate credentials without restarting Pods. Enabling requires a one-time rollout; automatic Secret-change detection applies to references declared directly in the CHI. See [documentation](docs/security_hardening.md#rotating-user-passwords-without-pod-restarts).
+
+  ```yaml
+  users:
+    user1/password:
+      valueFrom:
+        secretKeyRef:
+          name: clickhouse-secret
+          key: pwduser1
+        hotReload: true
+  ```
+
+  by [@alex-zaitsev](https://github.com/alex-zaitsev) in [#2100](https://github.com/Altinity/clickhouse-operator/pull/2100). Fixes [#2092](https://github.com/Altinity/clickhouse-operator/issues/2092)
+
+* **Volume downscale tool now supports StorageClass migration.** Set `NEW_STORAGE_CLASS` in `tools/volume_downscale.sh` to move a volume to another StorageClass at the same or a smaller size; the script also detects repeated volume attachment and mount failures. See [runbook](tools/volume_downscale.md). by [@lesandie](https://github.com/lesandie) in [#2125](https://github.com/Altinity/clickhouse-operator/pull/2125)
+
+* **Operator and metrics-exporter logging verbosity can now be configured independently.** Set `operator.logVerbosity` and `metrics.logVerbosity` in Helm, or use per-container `CHOP_LOGGER_*` environment variables to override shared logging settings. See [logging documentation](docs/operator_configuration.md#logging). by [@Slach](https://github.com/Slach) in [#2131](https://github.com/Altinity/clickhouse-operator/pull/2131). Fixes [#1793](https://github.com/Altinity/clickhouse-operator/issues/1793)
+
+* **Kubernetes API client QPS and burst can be set in the operator configuration** as `reconcile.runtime.k8sClientQPS` and `reconcile.runtime.k8sClientBurst`. The `OPERATOR_K8S_CLIENT_QPS_LIMIT` and `OPERATOR_K8S_CLIENT_BURST_LIMIT` env vars still override them. The operator now warns at startup when `reconcileShardsThreadsNumber` is above the client QPS. by [@shubhamkapoor01](https://github.com/shubhamkapoor01) in [#2137](https://github.com/Altinity/clickhouse-operator/pull/2137). Fixes [#2045](https://github.com/Altinity/clickhouse-operator/issues/2045)
 
 ### Changed
 
@@ -18,21 +38,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 * **BACKWARD INCOMPATIBLE: Invalid `security.fips.enforced` values now prevent startup.** The operator and metrics exporter require a valid boolean value. by [@sunsingerus](https://github.com/sunsingerus)
 
-* **ClickHouse settings supporting live reload no longer require a restart** when matched by wildcard `configurationRestartPolicy` rules. Explicit restart rules still take precedence. by [@alex-zaitsev](https://github.com/alex-zaitsev) in [#2109](https://github.com/Altinity/clickhouse-operator/pull/2109)
-
-* **Keeper scale-up from one or two replicas is now staged.** New members join one at a time to avoid Raft initialization issues. by [@alex-zaitsev](https://github.com/alex-zaitsev) in [#2087](https://github.com/Altinity/clickhouse-operator/pull/2087). Partially addresses [#2041](https://github.com/Altinity/clickhouse-operator/issues/2041)
+* **BACKWARD INCOMPATIBLE: Helm chart now uses restricted security contexts by default.** Operator and CRD hook pods run as UID/GID `65534` with `RuntimeDefault` seccomp, dropped capabilities, and privilege escalation disabled. On OpenShift, set `runAsUser` and `runAsGroup` to `null` in `podSecurityContext` and `crdHook.podSecurityContext` to allow SCC-assigned IDs. These security contexts can be overridden through Helm values. by [@DrFaust92](https://github.com/DrFaust92) in [#2174](https://github.com/Altinity/clickhouse-operator/pull/2174)
 
 * **Removed deprecated `OnePerHost` pod distribution configuration.** Use `podDistribution` with `ClickHouseAntiAffinity` instead. by [@Tyagiquamar](https://github.com/Tyagiquamar) in [#2083](https://github.com/Altinity/clickhouse-operator/pull/2083). Fixes [#1978](https://github.com/Altinity/clickhouse-operator/issues/1978)
 
+* **Keeper scale-up from one or two replicas is now staged.** New members join one at a time to avoid Raft initialization issues. by [@alex-zaitsev](https://github.com/alex-zaitsev) in [#2087](https://github.com/Altinity/clickhouse-operator/pull/2087). Partially addresses [#2041](https://github.com/Altinity/clickhouse-operator/issues/2041)
+
+* **ClickHouse settings supporting live reload no longer require a restart** when matched by wildcard `configurationRestartPolicy` rules. Explicit restart rules still take precedence. by [@alex-zaitsev](https://github.com/alex-zaitsev) in [#2109](https://github.com/Altinity/clickhouse-operator/pull/2109)
+
 ### Fixed
 
-* **ClickHouse credentials containing URL-reserved characters no longer break operator or metrics-exporter connections.** Usernames and passwords are now percent-encoded in connection URLs. by [@mraj602](https://github.com/mraj602) in [#2123](https://github.com/Altinity/clickhouse-operator/pull/2123). Addresses [#1822](https://github.com/Altinity/clickhouse-operator/issues/1822)
+* **Invalid StatefulSet specifications no longer delete running StatefulSets during recreation.** The operator validates the desired StatefulSet with a server-side dry run before deleting the existing one, preserving ClickHouse and Keeper workloads on validation errors. by [@atsarevskiy](https://github.com/atsarevskiy) in [#2071](https://github.com/Altinity/clickhouse-operator/pull/2071). Fixes [#1420](https://github.com/Altinity/clickhouse-operator/issues/1420)
+
+* **Helm chart upgrades with unchanged configuration no longer restart the operator.** ConfigMap checksums now exclude chart metadata, and version labels no longer trigger pod recreation. The first upgrade to this version still restarts the operator once; ClickHouse clusters are unaffected. by [@DrFaust92](https://github.com/DrFaust92) in [#2079](https://github.com/Altinity/clickhouse-operator/pull/2079)
 
 * **Fixed incorrect function names in logs from Go generic functions.** by [@matthewhudsonedb](https://github.com/matthewhudsonedb) in [#2102](https://github.com/Altinity/clickhouse-operator/pull/2102). Fixes [#2101](https://github.com/Altinity/clickhouse-operator/issues/2101)
 
+* **Kubernetes resource creation and updates now retry transient owner-reference admission failures**, fixing installation failures immediately after CRD creation, particularly on OpenShift. by [@matthewhudsonedb](https://github.com/matthewhudsonedb) in [#2103](https://github.com/Altinity/clickhouse-operator/pull/2103). Fixes [#2094](https://github.com/Altinity/clickhouse-operator/issues/2094)
+
 * **Metrics exporter now respects cluster-specific ClickHouse TLS settings**, including custom CAs and certificate verification. by [@Slach](https://github.com/Slach) in [#2113](https://github.com/Altinity/clickhouse-operator/pull/2113)
 
-* **Kubernetes resource creation and updates now retry transient owner-reference admission failures**, fixing installation failures immediately after CRD creation, particularly on OpenShift. by [@matthewhudsonedb](https://github.com/matthewhudsonedb) in [#2103](https://github.com/Altinity/clickhouse-operator/pull/2103). Addresses [#2094](https://github.com/Altinity/clickhouse-operator/issues/2094)
+* **Adding a volume mount now triggers a StatefulSet rollout before restarting ClickHouse**, preventing startup failures when adding disks to existing installations on ClickHouse 26.7 and later. by [@lizardoluis](https://github.com/lizardoluis) in [#2122](https://github.com/Altinity/clickhouse-operator/pull/2122). Fixes [#2121](https://github.com/Altinity/clickhouse-operator/issues/2121)
+
+* **ClickHouse credentials containing URL-reserved characters no longer break operator or metrics-exporter connections.** Usernames and passwords are now percent-encoded in connection URLs. by [@mraj602](https://github.com/mraj602) in [#2123](https://github.com/Altinity/clickhouse-operator/pull/2123). Fixes [#1822](https://github.com/Altinity/clickhouse-operator/issues/1822)
+
+* **Reduced StatefulSet API requests during ClickHouse and Keeper reconciliation.** StatefulSets are now listed once per build pass instead of fetched individually for each host, reducing API-server load and reconciliation latency on large installations. by [@shubhamkapoor01](https://github.com/shubhamkapoor01) in [#2134](https://github.com/Altinity/clickhouse-operator/pull/2134). Fixes [#2063](https://github.com/Altinity/clickhouse-operator/issues/2063)
+
+* **Metrics exporter now supports ClickHouse 26.8 key-value asynchronous metrics**, restoring per-CPU, disk, network, and other metrics that previously appeared as `NaN`. Existing metric names and exclusion filters are preserved for dashboards and alerts, with compatibility for older ClickHouse versions and the `both` metrics mode. by [@lizardoluis](https://github.com/lizardoluis) in [#2136](https://github.com/Altinity/clickhouse-operator/pull/2136). Fixes [#2135](https://github.com/Altinity/clickhouse-operator/issues/2135)
+
+* **ClickHouse image tags pinned with a digest now retain their version**, preventing missing version-dependent configuration and failures creating replicated databases and tables on new replicas. For images without a parseable version tag, the operator uses the running ClickHouse version when preparing schema migration. by [@clain23](https://github.com/clain23) in [#2151](https://github.com/Altinity/clickhouse-operator/pull/2151). Fixes [#2149](https://github.com/Altinity/clickhouse-operator/issues/2149)
+
+* **Users with non-password authentication methods no longer receive an injected default password**, preventing invalid user configurations and ClickHouse startup failures. Supports certificate, LDAP, Kerberos, SSH, HTTP, `no_password`, and `auth_methods` authentication. by [@ringerc](https://github.com/ringerc) in [#2156](https://github.com/Altinity/clickhouse-operator/pull/2156) and [@alex-zaitsev](https://github.com/alex-zaitsev) in [#2157](https://github.com/Altinity/clickhouse-operator/pull/2157). Fixes [#2155](https://github.com/Altinity/clickhouse-operator/issues/2155)
+
+* **Operator API packages can now be imported as a Go module without additional dependency overrides.** The fork-specific `mergo` implementation is included in `pkg/util/mergo`, removing the need for downstream consumers to add their own `mergo` `replace` directive to build against the operator's Go API packages. by [@sks](https://github.com/sks) in [#2160](https://github.com/Altinity/clickhouse-operator/pull/2160). Fixes [#2150](https://github.com/Altinity/clickhouse-operator/issues/2150)
+
+* **A host that is about to restart is now deprioritized in `remote_servers`.** Marking a host low priority stored nothing, so its `<replica>` entry never received `<priority>1000</priority>`: the common ConfigMap was rendered unchanged, peers had nothing to pick up and kept sending Distributed subqueries to the host at normal priority while it went down. Rolling restarts now render the deprioritization, so each host restart updates the common ConfigMap twice, on exclude and on include. by [@Savid](https://github.com/Savid) in [#2177](https://github.com/Altinity/clickhouse-operator/pull/2177)
 
 * **Malformed boolean-like configuration values no longer interrupt reconciliation** of other resources. by [@sunsingerus](https://github.com/sunsingerus)
 
@@ -40,13 +80,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 * **Fixed configuration inheritance and merging:** installations no longer share mutable clusters from templates, and service ports and host settings merge correctly. by [@sunsingerus](https://github.com/sunsingerus)
 
-* **Helm chart upgrades with unchanged configuration no longer restart the operator.** ConfigMap checksums now exclude chart metadata, and version labels no longer trigger pod recreation. The first upgrade to this version still restarts the operator once; ClickHouse clusters are unaffected. by [@DrFaust92](https://github.com/DrFaust92) in [#2079](https://github.com/Altinity/clickhouse-operator/pull/2079)
-
 ### Security
 
-* **Updated Go from `1.26.8` to `1.27.3`**, including the fix for `CVE-2026-111943`. Go 1.27 also removes support for certain legacy `GODEBUG` settings. Review [upgrade compatibility](docs/security_hardening_fips.md). by [@sunsingerus](https://github.com/sunsingerus) and [@lucas-alpaca](https://github.com/lucas-alpaca) in [#2120](https://github.com/Altinity/clickhouse-operator/pull/2120)
+* **Updated Go from `1.26.8` to `1.27.4`** to address multiple CVEs. Go 1.27 also removes support for certain legacy `GODEBUG` settings. Review [upgrade compatibility](docs/security_hardening_fips.md). by [@sunsingerus](https://github.com/sunsingerus) and [@lucas-alpaca](https://github.com/lucas-alpaca) in [#2120](https://github.com/Altinity/clickhouse-operator/pull/2120)
 
-* **Updated `golang.org/x/net` to `v0.60.0` and `golang.org/x/text` to `v0.42.0`** to address security vulnerabilities. by [@sunsingerus](https://github.com/sunsingerus)
+* **Updated `golang.org/x/net` from `v0.56.0` to `v0.62.0` and `golang.org/x/text` from `v0.39.0` to `v0.43.0`.** `x/net` `v0.60.0` addresses `CVE-2026-78659`, `CVE-2026-78660`, `CVE-2026-78663`, `CVE-2026-78669`, and `CVE-2026-97032`; `v0.62.0` addresses `CVE-2026-78661` and `CVE-2026-97045`. `x/text` `v0.41.0` addresses `CVE-2026-56851`.
+
+* **Updated `go.opentelemetry.io/otel/sdk` and `go.opentelemetry.io/otel/trace` to `v1.47.0`** to address `CVE-2026-128085`. The matching `otel`, `otel/metric`, `otel/sdk/metric`, and `otel/log` modules are `v1.47.0` as well.
 
 ## [0.27.4](https://github.com/Altinity/clickhouse-operator/compare/release-0.27.3...release-0.27.4)
 

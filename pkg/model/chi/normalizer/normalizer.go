@@ -161,8 +161,6 @@ func (n *Normalizer) ensureSubject(subj *chi.ClickHouseInstallation) *chi.ClickH
 func (n *Normalizer) normalizeTarget() (*chi.ClickHouseInstallation, error) {
 	n.normalizeSpec()
 	n.finalize()
-	// A backup storage that cannot be resolved tells nothing about the pod templates, which are checked all the same
-	n.rejectInvalidBackupStorages()
 	// The FIPS image policy reads the images of the pod templates. One error at a time keeps the cause in front: an
 	// image read from an invalid pod template need not be the image a container would run
 	invalidHostTemplates, invalidBackupTemplates := n.rejectInvalidPodTemplates()
@@ -825,7 +823,8 @@ func (n *Normalizer) normalizeConfigurationUsers(users *chi.Settings, scope any)
 	// Ensure and normalize target user settings
 	users = users.Ensure().Normalize(n.settingsNormalizerOptions(replacerUsers, scope, clickhouseOperatorUserMacroReplacer()))
 
-	// Users are common for all clusters, thus the backup user exists as soon as any cluster has backup enabled.
+	// Users are common for all clusters, thus the backup user exists as soon as any cluster has backup enabled and
+	// the backup Secret sets its username and password.
 	// Added once keys are normalized, so no spelling of its keys in the CR can survive next to the operator's.
 	if n.req.GetTarget().IsBackupEnabled() {
 		n.ensureBackupUser(users)
@@ -871,6 +870,7 @@ func (n *Normalizer) normalizeConfigurationProfiles(profiles *chi.Settings, scop
 		return nil
 	}
 	profiles.Normalize(n.settingsNormalizerOptions(replacerProfiles, scope))
+	n.rejectHotReloadInSettings(profiles)
 	return profiles
 }
 
@@ -880,6 +880,7 @@ func (n *Normalizer) normalizeConfigurationQuotas(quotas *chi.Settings, scope an
 		return nil
 	}
 	quotas.Normalize(n.settingsNormalizerOptions(replacerQuotas, scope))
+	n.rejectHotReloadInSettings(quotas)
 	return quotas
 }
 
@@ -893,6 +894,10 @@ func (n *Normalizer) normalizeConfigurationSettings(settings *chi.Settings, scop
 	settings.Normalize(n.settingsNormalizerOptions(replacerSettings, scope))
 
 	settings.WalkSafe(func(name string, setting *chi.Setting) {
+		if setting.IsHotReload() {
+			n.rejectUnsupportedHotReload(name)
+			return
+		}
 		subst.ReplaceSettingsFieldWithEnvRefToSecretField(n.req, settings, name, name, envVarNamePrefixConfigurationSettings)
 	})
 	return settings
@@ -906,6 +911,10 @@ func (n *Normalizer) normalizeConfigurationFiles(files *chi.Settings, scope any)
 	files.Normalize(n.settingsNormalizerOptions(replacerFiles, scope))
 
 	files.WalkSafe(func(key string, setting *chi.Setting) {
+		if setting.IsHotReload() {
+			n.rejectUnsupportedHotReload(key)
+			return
+		}
 		subst.ReplaceSettingsFieldWithMountedFile(n.req, files, key)
 	})
 
@@ -1241,8 +1250,8 @@ func (n *Normalizer) rejectFIPSBypass(security *chi.ClusterSecurity) {
 // Hosts with no PodTemplate at all, or one holding only the operator's sidecars, use the
 // default `clickhouse/clickhouse-server:latest`,
 // which by construction lacks "fips" — so they fail-closed under Required.
-// Hosts of backup-enabled clusters run the operator's clickhouse-backup sidecar as well, whose image
-// the backup Jobs run, so it is held to the policy too — unless checkBackupSidecars is off, as it is
+// Hosts of backup-enabled clusters also run the clickhouse-backup sidecar in the ClickHouse Pods,
+// so the policy applies to it too — unless checkBackupSidecars is off, as it is
 // once a pod template a backup names was found invalid.
 func (n *Normalizer) enforceFIPSImagePolicy(checkBackupSidecars bool) {
 	if !chop.Config().Security.GetImages().IsRequired() {
@@ -1315,9 +1324,6 @@ const (
 	// backupPodTemplateField is the backup field naming the pod template the clickhouse-backup sidecar is built on
 	backupPodTemplateField = "backup.podTemplate"
 
-	// backupStorageField is the backup field naming the storage the clickhouse-backup sidecar keeps the backups in
-	backupStorageField = "backup.storage"
-
 	// backupPodTemplateVolumeHint is how to fix the pod template a backup names rejected for a volume its
 	// clickhouse-backup container uses that only that pod template declares.
 	backupPodTemplateVolumeHint = "the sidecar takes the container alone, not the volumes of its pod template: " +
@@ -1336,42 +1342,6 @@ const (
 	clickHouseBinary           = "clickhouse"
 	clickHouseServerCommand    = "server"
 )
-
-// rejectInvalidBackupStorages aborts the CR when a cluster that turns backup on uses a storage that neither it nor
-// the installation declares, or declares several without naming the one it uses: its sidecar would take no storage,
-// or another one than meant. Runs ahead of any write, so the StatefulSets stay as they are. It reports the first
-// such cluster only.
-func (n *Normalizer) rejectInvalidBackupStorages() {
-	target := n.req.GetTarget()
-	if target == nil {
-		return
-	}
-	aborted := false
-	target.WalkClusters(func(cluster chi.ICluster) error {
-		backup := cluster.GetBackup()
-		if aborted || !backup.IsRequested() {
-			return nil
-		}
-		if _, err := backup.ResolveStorage(); err != nil {
-			field := backupStorageField
-			if storage := backup.GetStorage().Value(); storage != "" {
-				field += " " + strconv.Quote(storage)
-			}
-			declared := "none"
-			if storages := backup.GetStorages(); len(storages) > 0 {
-				names := make([]string, 0, len(storages))
-				for _, storage := range storages {
-					names = append(names, strconv.Quote(storage.Name))
-				}
-				declared = strings.Join(names, ", ")
-			}
-			target.EnsureStatus().ReconcileAbortWithReason(chi.StatusReasonInvalidBackupStorage,
-				fmt.Sprintf("backup of cluster %q, its own or inherited: %s %v (declared: %s)", cluster.GetName(), field, err, declared))
-			aborted = true
-		}
-		return nil
-	})
-}
 
 // rejectInvalidPodTemplates aborts the CR when a host's resolved pod template cannot run: a
 // container without a name or an image, two containers of one name, a clickhouse-backup container
@@ -1582,7 +1552,7 @@ func describeInvalidContainers(spec *core.PodSpec, imageProvided ...string) (str
 }
 
 // describeInvalidBackupContainer describes what keeps a clickhouse-backup container from serving as the base of the
-// operator's sidecar, if anything. A REST API over TLS, which the container asks for, no backup Job could call: the
+// operator's sidecar, if anything. The integration tables cannot call a REST API over TLS: the
 // operator serves it over plain HTTP whatever the container sets, so it refuses such a pod template rather than turn
 // TLS off unasked. Of two entries of one name kubelet sets the last; one taken from a source the operator cannot read
 // is pinned off.
@@ -1593,7 +1563,7 @@ func describeInvalidBackupContainer(sidecar *core.Container) (string, bool) {
 			continue
 		}
 		if secure, err := strconv.ParseBool(envVar.Value); (envVar.ValueFrom == nil) && (err == nil) && secure {
-			return fmt.Sprintf("has container %q with %s=%s, while the backup Jobs call its REST API over plain HTTP",
+			return fmt.Sprintf("has container %q with %s=%s, while ClickHouse calls its REST API over plain HTTP through the integration tables",
 				sidecar.Name, envVar.Name, envVar.Value), true
 		}
 		break
