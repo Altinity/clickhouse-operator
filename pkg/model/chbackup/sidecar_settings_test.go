@@ -15,12 +15,9 @@
 package chbackup
 
 import (
-	"os"
-	"os/exec"
+	"maps"
 	"regexp"
 	"slices"
-	"strconv"
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -29,7 +26,9 @@ import (
 
 	api "github.com/altinity/clickhouse-operator/pkg/apis/clickhouse.altinity.com/v1"
 	"github.com/altinity/clickhouse-operator/pkg/apis/common/types"
+	"github.com/altinity/clickhouse-operator/pkg/chop"
 	"github.com/altinity/clickhouse-operator/pkg/interfaces"
+	"github.com/altinity/clickhouse-operator/pkg/model/chi/backupconfig"
 	"github.com/altinity/clickhouse-operator/pkg/model/chi/config"
 	"github.com/altinity/clickhouse-operator/pkg/model/k8s"
 	"github.com/altinity/clickhouse-operator/pkg/model/managers"
@@ -45,20 +44,6 @@ var kubeEnvReferenceRegexp = regexp.MustCompile(`\$\(([A-Za-z_][A-Za-z0-9_]*)\)`
 
 // resolve returns the environment kubelet starts a container with: envFrom, then env in order. A value
 // refers to the variables set before it; an optional source without the key leaves the variable as it
-// receivedCommand returns a container command as kubelet hands it to the container: $(VAR_NAME) references to env
-// expanded and "$$" reduced to "$".
-func receivedCommand(command []string, env map[string]string) []string {
-	lookup := func(name string) (string, bool) {
-		value, ok := env[name]
-		return value, ok
-	}
-	var received []string
-	for _, arg := range command {
-		received = append(received, k8s.ExpandVariableReferences(arg, lookup))
-	}
-	return received
-}
-
 // was; a field of the pod resolves to podName.
 func (k kubeObjects) resolve(t *testing.T, container *core.Container, podName string) map[string]string {
 	t.Helper()
@@ -118,15 +103,56 @@ func (k kubeObjects) resolve(t *testing.T, container *core.Container, podName st
 	return env
 }
 
-// sidecarOfHost is what the clickhouse-backup sidecar of a host starts the server with.
+// sidecarOfHost is what the clickhouse-backup sidecar of a host runs with.
+// resolver resolves an env var of a sidecar from the objects, as the operator does.
+func (k kubeObjects) resolver() SettingResolver {
+	return func(source core.EnvVar) (string, bool, error) {
+		switch {
+		case source.ValueFrom == nil:
+			return source.Value, true, nil
+		case source.ValueFrom.SecretKeyRef != nil:
+			value, found := k.secrets[source.ValueFrom.SecretKeyRef.Name][source.ValueFrom.SecretKeyRef.Key]
+			return value, found, nil
+		case source.ValueFrom.ConfigMapKeyRef != nil:
+			value, found := k.configMaps[source.ValueFrom.ConfigMapKeyRef.Name][source.ValueFrom.ConfigMapKeyRef.Key]
+			return value, found, nil
+		}
+		return "", false, nil
+	}
+}
+
 type sidecarOfHost struct {
 	cluster, service string
-	env              map[string]string
+	// settings are the settings the path check reads, as clickhouse-backup takes them: from its env, else from its
+	// configuration file
+	settings map[string]string
+}
+
+// withConfigSecrets adds the configuration file Secret the operator generates of every backup-enabled cluster, built
+// from the storage Secret of the cluster as kube holds it.
+func (k kubeObjects) withConfigSecrets(t *testing.T, inMemory *api.ClickHouseInstallation) kubeObjects {
+	t.Helper()
+	names := managers.NewNameManager(managers.NameManagerTypeClickHouse)
+	for _, cluster := range inMemory.GetSpecT().GetConfiguration().GetClusters() {
+		if !cluster.GetBackup().IsEnabled() {
+			continue
+		}
+		storageConfig := k.secrets[cluster.GetBackup().GetStorageConfigSecretName()][backupconfig.FileName]
+		built, err := backupconfig.Build([]byte(storageConfig), backupconfig.Credentials{}, backupconfig.Defaults{
+			Path:           chop.Config().Backup.StoragePath,
+			ObjectDiskPath: chop.Config().Backup.StorageObjectDiskPath,
+		})
+		require.NoError(t, err)
+		data := maps.Clone(built.Settings)
+		data[backupconfig.FileName] = string(built.File)
+		k.secrets[names.Name(interfaces.NameBackupConfigSecret, inMemory, cluster.GetName())] = data
+	}
+	return k
 }
 
 // runSidecars builds the StatefulSet of every backup-enabled host as the operator does, resolves the
-// env of its sidecar as kubelet does, and runs the sidecar's command with the server replaced by
-// `env -0`: what the server would start with, the paths the operator's command defaults included.
+// env of its sidecar as kubelet does, and reads the settings the path check reads as clickhouse-backup does: an env
+// var over the configuration file mounted from the Secret its volume names.
 func runSidecars(t *testing.T, inMemory *api.ClickHouseInstallation, kube kubeObjects) []sidecarOfHost {
 	t.Helper()
 	creator := productionCreator(inMemory)
@@ -140,26 +166,25 @@ func runSidecars(t *testing.T, inMemory *api.ClickHouseInstallation, kube kubeOb
 		container, ok := k8s.StatefulSetContainerGet(statefulSet, config.ClickHouseBackupContainerName)
 		require.True(t, ok)
 		env := kube.resolve(t, container, names.Name(interfaces.NameStatefulSet, host)+"-0")
-		command := []string{"env", "-0"}
-		if received := receivedCommand(container.Command, env); slices.Equal(received[len(received)-2:], []string{config.ClickHouseBackupCommand, config.ClickHouseBackupCommandServer}) {
-			command = append(slices.Clone(received[:len(received)-2]), command...)
+		var file map[string]string
+		for _, volume := range statefulSet.Spec.Template.Spec.Volumes {
+			if volume.Name == config.ClickHouseBackupConfigVolumeName {
+				file = kube.secrets[volume.Secret.SecretName]
+			}
 		}
-		run := exec.Command(command[0], command[1:]...)
-		run.Env = []string{"PATH=" + os.Getenv("PATH")}
-		for name, value := range env {
-			run.Env = append(run.Env, name+"="+value)
-		}
-		out, err := run.Output()
-		require.NoError(t, err, string(out))
-		started := map[string]string{}
-		for _, entry := range strings.Split(strings.TrimSuffix(string(out), "\x00"), "\x00") {
-			name, value, _ := strings.Cut(entry, "=")
-			started[name] = value
+		require.NotNil(t, file, "the sidecar has no configuration file")
+		settings := map[string]string{}
+		for _, key := range pathCheckKeys {
+			if value, set := env[key]; set {
+				settings[key] = value
+			} else if value, set := file[key]; set {
+				settings[key] = value
+			}
 		}
 		sidecars = append(sidecars, sidecarOfHost{
-			cluster: host.Runtime.Address.ClusterName,
-			service: names.Name(interfaces.NameStatefulSetService, host),
-			env:     started,
+			cluster:  host.Runtime.Address.ClusterName,
+			service:  names.Name(interfaces.NameStatefulSetService, host),
+			settings: settings,
 		})
 		return nil
 	})
@@ -169,39 +194,35 @@ func runSidecars(t *testing.T, inMemory *api.ClickHouseInstallation, kube kubeOb
 // providers maps the storage types to the prefix of their settings.
 var providers = map[string]string{"s3": "S3", "gcs": "GCS", "azblob": "AZBLOB", "cos": "COS", "ftp": "FTP", "sftp": "SFTP"}
 
-// jobSetting returns a setting of the cluster at index as the path check of a Job reads it, the defaults
-// of the storage paths applied as the sidecars apply them, and whether it is set.
-func jobSetting(env map[string]string, index int, key string) (string, bool) {
-	if value, set := env[pathClusterEnv(index, key)]; set {
+// checkSetting returns a setting of a cluster as the path check reads it, the defaults of the storage paths applied as
+// the sidecars apply them, and whether it is set.
+func checkSetting(check *PathCheck, cluster PathCluster, key string) (string, bool) {
+	if value, set := cluster.Settings[key]; set {
 		return value, true
 	}
-	prefix := providers[env[pathClusterEnv(index, "REMOTE_STORAGE")]]
-	for suffix, def := range map[string]string{"_PATH": envDefaultPath, "_OBJECT_DISK_PATH": envDefaultObjectDiskPath} {
+	prefix := providers[cluster.Settings["REMOTE_STORAGE"]]
+	for suffix, def := range map[string]string{"_PATH": check.DefaultPath, "_OBJECT_DISK_PATH": check.DefaultObjectDiskPath} {
 		if (prefix == "") || (key != prefix+suffix) {
 			continue
 		}
-		if value, set := env[pathClusterEnv(index, def)]; set {
-			return value, value != ""
-		}
-		value, set := env[def]
-		return value, set
+		return def, def != ""
 	}
 	return "", false
 }
 
 // sidecarSettingsInstallation has a cluster whose sidecars take their settings from its pod template's
-// clickhouse-backup container, a value and a Secret key, over the installation's storage Secret; one without backup; one whose
-// sidecars run a command of their own from a pod template, with a Secret of its own; and warm, which
-// inherits everything, and which the cases change.
+// clickhouse-backup container, a value and a Secret key, over the configuration file of the installation's storage
+// Secret; one without backup; one whose sidecars run a command of their own from a pod template, with a Secret of its
+// own; and warm, which inherits everything, and which the cases change.
 func sidecarSettingsInstallation(t *testing.T, mutate func(chi *api.ClickHouseInstallation, warm *api.Cluster)) (inMemory, stored *api.ClickHouseInstallation) {
 	t.Helper()
 	hot := layoutCluster("hot", 2, 2, &api.ClusterBackup{Enabled: types.NewStringBool(true)})
 	plain := layoutCluster("plain", 1, 1, &api.ClusterBackup{Enabled: types.NewStringBool(false)})
-	cold := layoutCluster("cold", 1, 2, &api.ClusterBackup{Enabled: types.NewStringBool(true), Storages: []api.BackupStorage{{Name: "main", SecretRef: &core.LocalObjectReference{Name: "s3-cold"}}}})
+	cold := layoutCluster("cold", 1, 2, &api.ClusterBackup{Enabled: types.NewStringBool(true), StorageConfig: api.NewStorageConfig("s3-cold", "config.yml")})
 	// warm takes the storage Secret of the installation
 	warm := layoutCluster("warm", 2, 1, &api.ClusterBackup{Enabled: types.NewStringBool(true)})
 	chi := newCHI("demo", hot, plain, cold, warm)
-	chi.Spec.Backup = &api.ClusterBackup{Storages: []api.BackupStorage{{Name: "main", SecretRef: &core.LocalObjectReference{Name: "s3-main"}}}}
+	chi.Spec.Backup = &api.ClusterBackup{StorageConfig: api.NewStorageConfig("s3-main", "config.yml")}
 	chi.Spec.Templates = &api.Templates{PodTemplates: []api.PodTemplate{{
 		Name: "own-command",
 		Spec: core.PodSpec{Containers: []core.Container{
@@ -300,16 +321,16 @@ func pathTemplateEnv(values ...string) []core.EnvVar {
 }
 
 // The path check of a Job sees every setting it reads of every backup-enabled cluster as the sidecars of
-// the cluster start with it, wherever they take it from - the storage Secret, the pod template's
-// own clickhouse-backup container, the defaults of the operator's command - as kubelet
-// resolves both. Where it cannot, the cluster is passed as unverifiable, with why: the Job must never
-// check paths the sidecars do not use.
-func TestJobSeesTheSettingsTheSidecarsRunWith(t *testing.T) {
+// the cluster run with it, wherever they take it from - the configuration file the operator generates from the storage
+// Secret, with its default paths, or the pod template's own clickhouse-backup container - as kubelet resolves both.
+// Where it cannot, the cluster is passed as unverifiable, with why: the Job must never check paths the sidecars do
+// not use. What would have the sidecar read another configuration file the operator overrides.
+func TestPathCheckSeesTheSettingsTheSidecarsRunWith(t *testing.T) {
 	for name, tc := range map[string]struct {
 		mutate       func(chi *api.ClickHouseInstallation, warm *api.Cluster)
 		unverifiable string
 	}{
-		"settings of the Secret, the pod template's container and the operator's defaults": {},
+		"settings of the configuration file, the pod template's container and the operator's defaults": {},
 		"a path of the pod template's container": {mutate: func(chi *api.ClickHouseInstallation, warm *api.Cluster) {
 			sidecarTemplate(chi, "shared", core.Container{Env: pathTemplateEnv("shared/{shard}")})
 			useTemplate(chi, warm, "shared")
@@ -380,36 +401,33 @@ func TestJobSeesTheSettingsTheSidecarsRunWith(t *testing.T) {
 			},
 			unverifiable: "the clickhouse-backup container of pod template env-from takes environment variables from envFrom",
 		},
-		"the storage Secret in the pod template's container": {mutate: func(chi *api.ClickHouseInstallation, warm *api.Cluster) {
-			sidecarTemplate(chi, "env-from", core.Container{EnvFrom: []core.EnvFromSource{{SecretRef: &core.SecretEnvSource{
-				LocalObjectReference: core.LocalObjectReference{Name: "s3-main"},
-			}}}})
-			useTemplate(chi, warm, "env-from")
+		"the storage Secret in the pod template's container": {
+			mutate: func(chi *api.ClickHouseInstallation, warm *api.Cluster) {
+				sidecarTemplate(chi, "env-from", core.Container{EnvFrom: []core.EnvFromSource{{SecretRef: &core.SecretEnvSource{
+					LocalObjectReference: core.LocalObjectReference{Name: "s3-main"},
+				}}}})
+				useTemplate(chi, warm, "env-from")
+			},
+			unverifiable: "the clickhouse-backup container of pod template env-from takes environment variables from envFrom",
+		},
+		"a configuration file the pod template's container names": {mutate: func(chi *api.ClickHouseInstallation, warm *api.Cluster) {
+			sidecarTemplate(chi, "config", core.Container{Env: []core.EnvVar{{Name: config.ClickHouseBackupEnvConfig, Value: "/config/backup.yml"}}})
+			useTemplate(chi, warm, "config")
 		}},
-		"a configuration file the pod template's container names": {
-			mutate: func(chi *api.ClickHouseInstallation, warm *api.Cluster) {
-				sidecarTemplate(chi, "config", core.Container{Env: []core.EnvVar{{Name: config.ClickHouseBackupEnvConfig, Value: "/config/backup.yml"}}})
-				useTemplate(chi, warm, "config")
-			},
-			unverifiable: "the clickhouse-backup sidecar reads a configuration file CLICKHOUSE_BACKUP_CONFIG names",
-		},
-		"a volume where the configuration file is read from": {
-			mutate: func(chi *api.ClickHouseInstallation, warm *api.Cluster) {
-				sidecarTemplate(chi, "mounted", core.Container{VolumeMounts: []core.VolumeMount{{Name: "config", MountPath: "/etc/clickhouse-backup/"}}})
-				chi.Spec.Templates.PodTemplates[len(chi.Spec.Templates.PodTemplates)-1].Spec.Volumes = []core.Volume{{
-					Name: "config", VolumeSource: core.VolumeSource{EmptyDir: &core.EmptyDirVolumeSource{}},
-				}}
-				useTemplate(chi, warm, "mounted")
-			},
-			unverifiable: "the clickhouse-backup sidecar mounts a volume at /etc/clickhouse-backup/, where its configuration file may be",
-		},
+		"a volume where the configuration file is read from": {mutate: func(chi *api.ClickHouseInstallation, warm *api.Cluster) {
+			sidecarTemplate(chi, "mounted", core.Container{VolumeMounts: []core.VolumeMount{{Name: "config", MountPath: "/etc/clickhouse-backup/"}}})
+			chi.Spec.Templates.PodTemplates[len(chi.Spec.Templates.PodTemplates)-1].Spec.Volumes = []core.Volume{{
+				Name: "config", VolumeSource: core.VolumeSource{EmptyDir: &core.EmptyDirVolumeSource{}},
+			}}
+			useTemplate(chi, warm, "mounted")
+		}},
 		"a path from a field of the pod": {
 			mutate: func(chi *api.ClickHouseInstallation, warm *api.Cluster) {
 				sidecarEnv(chi, warm, []core.EnvVar{{Name: "S3_PATH", ValueFrom: &core.EnvVarSource{
 					FieldRef: &core.ObjectFieldSelector{FieldPath: "metadata.name"},
 				}}})
 			},
-			unverifiable: "S3_PATH of the clickhouse-backup sidecar takes its value from the pod, which differs in a Job",
+			unverifiable: "S3_PATH of the clickhouse-backup sidecar takes its value from the pod, which the operator cannot read",
 		},
 		"a path that refers to another variable": {
 			mutate: func(chi *api.ClickHouseInstallation, warm *api.Cluster) {
@@ -418,7 +436,7 @@ func TestJobSeesTheSettingsTheSidecarsRunWith(t *testing.T) {
 					{Name: "S3_PATH", Value: "backup/$(POD)"},
 				})
 			},
-			unverifiable: "S3_PATH of the clickhouse-backup sidecar refers to other environment variables, which resolve otherwise in a Job",
+			unverifiable: "S3_PATH of the clickhouse-backup sidecar refers to other environment variables, which only the pod resolves",
 		},
 		"envFrom of the container of a sidecar-only pod template": {
 			mutate: func(chi *api.ClickHouseInstallation, warm *api.Cluster) {
@@ -435,37 +453,22 @@ func TestJobSeesTheSettingsTheSidecarsRunWith(t *testing.T) {
 			},
 			unverifiable: "the clickhouse-backup container of pod template sidecar-only takes environment variables from envFrom",
 		},
-		"a host after the first whose ClickHouse container mounts a configuration file": {
-			mutate: func(chi *api.ClickHouseInstallation, warm *api.Cluster) {
-				clickHouseTemplate(chi, "config-file", core.VolumeMount{
-					Name: "config", MountPath: "/etc/clickhouse-backup/config.yml", SubPath: "config.yml",
-				})
-				warm.Layout = &api.ChiClusterLayout{Shards: []*api.ChiShard{
-					{Name: "0", ReplicasCount: 1},
-					{Name: "1", ReplicasCount: 1, Templates: &api.TemplatesList{PodTemplate: "config-file"}},
-				}}
-			},
-			unverifiable: "the clickhouse-backup sidecar mounts a volume at /etc/clickhouse-backup/config.yml, where its configuration file may be",
-		},
-		"a configuration file mounted on the ClickHouse container": {
-			mutate: func(chi *api.ClickHouseInstallation, warm *api.Cluster) {
-				clickHouseTemplate(chi, "config-file", core.VolumeMount{
-					Name: "config", MountPath: "/etc/clickhouse-backup/config.yml", SubPath: "config.yml",
-				})
-				useTemplate(chi, warm, "config-file")
-			},
-			unverifiable: "the clickhouse-backup sidecar mounts a volume at /etc/clickhouse-backup/config.yml, where its configuration file may be",
-		},
-		"a volume mounted above where the configuration file is read from": {
-			mutate: func(chi *api.ClickHouseInstallation, warm *api.Cluster) {
-				sidecarTemplate(chi, "etc", core.Container{VolumeMounts: []core.VolumeMount{{Name: "etc", MountPath: "/etc"}}})
-				chi.Spec.Templates.PodTemplates[len(chi.Spec.Templates.PodTemplates)-1].Spec.Volumes = []core.Volume{{
-					Name: "etc", VolumeSource: core.VolumeSource{EmptyDir: &core.EmptyDirVolumeSource{}},
-				}}
-				useTemplate(chi, warm, "etc")
-			},
-			unverifiable: "the clickhouse-backup sidecar mounts a volume at /etc, where its configuration file may be",
-		},
+		"a host after the first whose ClickHouse container mounts a configuration file": {mutate: func(chi *api.ClickHouseInstallation, warm *api.Cluster) {
+			clickHouseTemplate(chi, "config-file", core.VolumeMount{
+				Name: "config", MountPath: "/etc/clickhouse-backup/config.yml", SubPath: "config.yml",
+			})
+			warm.Layout = &api.ChiClusterLayout{Shards: []*api.ChiShard{
+				{Name: "0", ReplicasCount: 1},
+				{Name: "1", ReplicasCount: 1, Templates: &api.TemplatesList{PodTemplate: "config-file"}},
+			}}
+		}},
+		"a volume mounted above where the configuration file is read from": {mutate: func(chi *api.ClickHouseInstallation, warm *api.Cluster) {
+			sidecarTemplate(chi, "etc", core.Container{VolumeMounts: []core.VolumeMount{{Name: "etc", MountPath: "/etc"}}})
+			chi.Spec.Templates.PodTemplates[len(chi.Spec.Templates.PodTemplates)-1].Spec.Volumes = []core.Volume{{
+				Name: "etc", VolumeSource: core.VolumeSource{EmptyDir: &core.EmptyDirVolumeSource{}},
+			}}
+			useTemplate(chi, warm, "etc")
+		}},
 		"a configuration file the command names by the flag and the next argument": {
 			mutate: func(chi *api.ClickHouseInstallation, warm *api.Cluster) {
 				commandTemplate(chi, "config-flag", []string{"clickhouse-backup", "server", "--config", "/config/backup.yml"}, nil)
@@ -515,125 +518,51 @@ func TestJobSeesTheSettingsTheSidecarsRunWith(t *testing.T) {
 			kube := kubeObjects{secrets: map[string]map[string]string{
 				managers.NewNameManager(managers.NameManagerTypeClickHouse).Name(interfaces.NameBackupAutoSecret, inMemory): {
 					config.ClickHouseBackupSecretKeyAPIUsername: "api", config.ClickHouseBackupSecretKeyAPIPassword: "secret",
-					config.ClickHouseBackupSecretKeyClickHouseUsername: config.ClickHouseBackupUsername,
+					config.ClickHouseBackupSecretKeyClickHouseUsername: testBackupUsername,
 					config.ClickHouseBackupSecretKeyClickHousePassword: "secret",
 				},
-				"s3-main":   {"REMOTE_STORAGE": "s3", "S3_BUCKET": "main", "S3_PATH": "main/{cluster}/{shard}", "S3_ACCESS_KEY": "key"},
-				"s3-cold":   {"REMOTE_STORAGE": "s3", "S3_BUCKET": "cold", "S3_ENDPOINT": "", "S3_ACCESS_KEY": "key"},
+				"s3-main":   {backupconfig.FileName: "general:\n  remote_storage: s3\ns3:\n  bucket: main\n  path: main/{cluster}/{shard}\n  access_key: key\n"},
+				"s3-cold":   {backupconfig.FileName: "general:\n  remote_storage: s3\ns3:\n  bucket: cold\n  endpoint: \"\"\n  access_key: key\n"},
 				"bucket":    {"name": "hot"},
 				"paths":     {"S3_PATH": "from-env-from/{shard}"},
 				"own-paths": {"path": "own/{cluster}/{shard}"},
 			}, configMaps: map[string]map[string]string{
 				"paths": {"path": "config-map/{cluster}/{shard}"},
-			}}
+			}}.withConfigSecrets(t, inMemory)
 			topology, err := NewTopology(stored, "")
 			require.NoError(t, err)
 			require.Equal(t, []string{"hot", "cold", "warm"}, topology.ClusterNames())
 			target, err := topology.ForCluster("hot")
 			require.NoError(t, err)
-			job := BuildBackupJob(testBackup("b1"), stored, target)
-			jobEnv := kube.resolve(t, &job.Spec.Template.Spec.Containers[0], job.Name)
+			check, err := target.pathCheck(api.BackupRunOperationBackup, "", kube.resolver())
+			require.NoError(t, err)
 
 			for _, sidecar := range runSidecars(t, inMemory, kube) {
 				index := slices.Index(topology.ClusterNames(), sidecar.cluster)
-				require.Equal(t, sidecar.cluster, jobEnv[pathClusterEnv(index, pathEnvCluster)])
-				unverifiable, marked := jobEnv[pathClusterEnv(index, pathEnvUnverifiable)]
+				cluster := check.Clusters[index]
+				require.Equal(t, sidecar.cluster, cluster.Name)
 				if sidecar.cluster == "warm" && (tc.unverifiable != "") {
-					require.True(t, marked, "%s: the Job cannot know the settings", sidecar.service)
-					require.Equal(t, tc.unverifiable, unverifiable)
-					for _, key := range PathCheckKeys {
-						require.NotContains(t, jobEnv, pathClusterEnv(index, key), "no setting of a cluster the Job cannot know")
-					}
+					require.Equal(t, tc.unverifiable, cluster.Unverifiable, "%s: the operator cannot know the settings", sidecar.service)
+					require.Empty(t, cluster.Settings, "no setting of a cluster the operator cannot know")
 					continue
 				}
-				require.False(t, marked, "%s: %s", sidecar.service, unverifiable)
-				for _, key := range PathCheckKeys {
-					jobValue, jobSet := jobSetting(jobEnv, index, key)
-					sidecarValue, sidecarSet := sidecar.env[key]
-					require.Equal(t, sidecarSet, jobSet, "%s: %s set", sidecar.service, key)
-					require.Equal(t, sidecarValue, jobValue, "%s: %s", sidecar.service, key)
+				require.Empty(t, cluster.Unverifiable, sidecar.service)
+				for _, key := range pathCheckKeys {
+					value, set := checkSetting(check, cluster, key)
+					sidecarValue, sidecarSet := sidecar.settings[key]
+					require.Equal(t, sidecarSet, set, "%s: %s set", sidecar.service, key)
+					require.Equal(t, sidecarValue, value, "%s: %s", sidecar.service, key)
 				}
 			}
 		})
 	}
 }
 
-// The restore Job of a cluster knows whether the cluster can run ON CLUSTER DDL, which needs ZooKeeper,
-// and the smallest max_table_size_to_drop of its hosts, which bounds what a cluster-wide drop may drop:
-// ClickHouse's default where nothing sets it, none for 0. A host set at the installation level and at
-// its own is taken by the smaller limit, as ClickHouse merges the two in an order of its own.
-func TestRestoreJobKnowsWhatDropsOnTheClusterNeed(t *testing.T) {
-	limit := func(value string) *api.Settings {
-		return api.NewSettings().Set(settingMaxTableSizeToDrop, api.NewSettingScalar(value))
-	}
-	keeper := &api.ZookeeperConfig{Nodes: api.ZookeeperNodes{{Host: "keeper", Port: types.NewInt32(2181)}}}
-	for name, tc := range map[string]struct {
-		mutate     func(chi *api.ClickHouseInstallation, cluster *api.Cluster)
-		replicated bool
-		limit      uint64
-	}{
-		"nothing set": {limit: clickHouseDefaultMaxTableSizeToDrop},
-		"ZooKeeper of the installation": {
-			mutate:     func(chi *api.ClickHouseInstallation, cluster *api.Cluster) { chi.Spec.Configuration.Zookeeper = keeper },
-			replicated: true, limit: clickHouseDefaultMaxTableSizeToDrop,
-		},
-		"ZooKeeper of the cluster": {
-			mutate:     func(chi *api.ClickHouseInstallation, cluster *api.Cluster) { cluster.Zookeeper = keeper },
-			replicated: true, limit: clickHouseDefaultMaxTableSizeToDrop,
-		},
-		"a limit of the installation": {
-			mutate: func(chi *api.ClickHouseInstallation, cluster *api.Cluster) {
-				chi.Spec.Configuration.Settings = limit("1000")
-			},
-			limit: 1000,
-		},
-		"no limit of the installation": {
-			mutate: func(chi *api.ClickHouseInstallation, cluster *api.Cluster) {
-				chi.Spec.Configuration.Settings = limit("0")
-			},
-		},
-		"a limit of the cluster": {
-			mutate: func(chi *api.ClickHouseInstallation, cluster *api.Cluster) { cluster.Settings = limit("2000") },
-			limit:  2000,
-		},
-		"no limit of the cluster under a limit of the installation": {
-			mutate: func(chi *api.ClickHouseInstallation, cluster *api.Cluster) {
-				chi.Spec.Configuration.Settings = limit("1000")
-				cluster.Settings = limit("0")
-			},
-			limit: 1000,
-		},
-		"a smaller limit of one shard": {
-			mutate: func(chi *api.ClickHouseInstallation, cluster *api.Cluster) {
-				cluster.Settings = limit("0")
-				cluster.Layout = &api.ChiClusterLayout{Shards: []*api.ChiShard{
-					{Name: "0", ReplicasCount: 1},
-					{Name: "1", ReplicasCount: 1, Settings: limit("3000")},
-				}}
-			},
-			limit: 3000,
-		},
-		"a limit that is no number of bytes": {
-			mutate: func(chi *api.ClickHouseInstallation, cluster *api.Cluster) { cluster.Settings = limit("lots") },
-			limit:  clickHouseDefaultMaxTableSizeToDrop,
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			cluster := layoutCluster("main", 2, 1, enabledBackup())
-			other := layoutCluster("other", 1, 1, enabledBackup())
-			other.Zookeeper = keeper
-			other.Settings = limit("1")
-			chi := newCHI("demo", cluster, other)
-			chi.Spec.Configuration.Settings = nil
-			if tc.mutate != nil {
-				tc.mutate(chi, cluster)
-			}
-			_, stored := normalize(t, chi)
-			topology, err := NewTopology(stored, "main")
-			require.NoError(t, err)
-			values := env(container(t, BuildRestoreJob(testRestore("r1"), stored, topology).Spec.Template.Spec))
-			require.Equal(t, strconv.FormatBool(tc.replicated), values[envReplicated])
-			require.Equal(t, strconv.FormatUint(tc.limit, 10), values[envMaxTableSizeToDrop])
-		})
-	}
+// The configuration file Secret holds every setting the path check reads under its env var name, and nothing the
+// path check does not read
+func TestPathCheckKeysAreTheSettingsOfTheConfigFile(t *testing.T) {
+	require.ElementsMatch(t, pathCheckKeys, slices.Collect(maps.Keys(backupconfig.Settings)))
 }
+
+// testBackupUsername is the ClickHouse username the backup Secrets of the tests set: the operator has none of its own
+const testBackupUsername = "backup_user"
