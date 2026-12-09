@@ -78,7 +78,7 @@ jobs:
           test "$(docker info -f '{{.DockerRootDir}}')" = "/mnt/docker"
           df -h /mnt /
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         id: setup-python
         with:
           # testflows 2.0.231215 is broken on python 3.13+: it uses removed private lzma._MODE_CLOSED,
