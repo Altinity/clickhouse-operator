@@ -445,6 +445,8 @@ def require_expandable_storage_class():
             kubectl.launch(f"patch storageclass {default_storage_class} -p '{{\"allowVolumeExpansion\":true}}'")
 
 def check_query_log(chi_name, log, do_not_log, since = '1970-01-01', flags = None):
+    # system.query_log is written on a timer (about 7.5 s), flush it on every host first
+    clickhouse.query(chi_name, "SYSTEM FLUSH LOGS ON CLUSTER 'all-sharded'")
     out = clickhouse.query(chi_name, f"select query, substring(hostname, 1, locate('.', hostname)-1) from cluster('all-sharded', system.query_log) where user = 'clickhouse_operator' and event_time>='{since}'")
     for q in log:
         found = 0
