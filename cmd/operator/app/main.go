@@ -91,7 +91,7 @@ func Run() {
 	}
 
 	if configmapsSecretRequest {
-		kubeClient, _, _, _ := chop.GetClientset(kubeConfigFile, masterURL, chopConfigFile)
+		kubeClient, _, _, _, _ := chop.GetClientset(kubeConfigFile, masterURL, chopConfigFile)
 		err := chop.HandleConfigmapsCreation(kubeClient)
 		if err != nil {
 			fmt.Printf("Error creating ConfigMaps: %v\n", err)
