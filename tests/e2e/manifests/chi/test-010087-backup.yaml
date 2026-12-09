@@ -8,10 +8,11 @@ spec:
     - name: clickhouse-version
   backup:
     enabled: "yes"
-    storages:
-      - name: main
-        secretRef:
+    storageConfig:
+      valueFrom:
+        secretKeyRef:
           name: backup-storage
+          key: config.yml
   configuration:
     zookeeper:
       nodes:
@@ -49,4 +50,4 @@ spec:
             - ReadWriteOnce
           resources:
             requests:
-              storage: 1Gi
+              storage: 100Mi

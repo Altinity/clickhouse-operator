@@ -16,77 +16,176 @@ package chi
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"slices"
 	"strings"
 
 	core "k8s.io/api/core/v1"
-	apiErrors "k8s.io/apimachinery/pkg/api/errors"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	api "github.com/altinity/clickhouse-operator/pkg/apis/clickhouse.altinity.com/v1"
+	"github.com/altinity/clickhouse-operator/pkg/controller/common"
 	a "github.com/altinity/clickhouse-operator/pkg/controller/common/announcer"
 	"github.com/altinity/clickhouse-operator/pkg/interfaces"
+	"github.com/altinity/clickhouse-operator/pkg/model/chi/backupconfig"
+	"github.com/altinity/clickhouse-operator/pkg/model/chi/config"
 	chiCreator "github.com/altinity/clickhouse-operator/pkg/model/chi/creator"
 	"github.com/altinity/clickhouse-operator/pkg/util"
 )
 
-// warnBackupWithoutStorage warns about the clusters that turn backup on without the settings of a storage,
-// which leaves their backup off: they run without the sidecar, and backups and restores of them are refused -
-// with nothing on the installation itself telling why.
-func (w *worker) warnBackupWithoutStorage(cr *api.ClickHouseInstallation) {
-	var clusters []string
-	cr.WalkClusters(func(cluster api.ICluster) error {
-		if cluster.GetBackup().LacksStorage() {
-			clusters = append(clusters, cluster.GetName())
-		}
-		return nil
-	})
-	if len(clusters) == 0 {
+// warnIncompleteBackupCredentials warns when the backup Secret sets only one of the ClickHouse username and password.
+// The operator creates the backup user only when both are set, so there is none then, and the sidecars connect to
+// ClickHouse with the one set alone - with nothing else telling why they cannot log in, if they cannot.
+func (w *worker) warnIncompleteBackupCredentials(ctx context.Context, cr *api.ClickHouseInstallation) {
+	if !cr.IsBackupEnabled() {
 		return
 	}
+	secret, err := w.c.kube.Secret().Get(ctx, &core.Secret{ObjectMeta: meta.ObjectMeta{
+		Namespace: cr.GetNamespace(),
+		Name:      w.c.namer.Name(interfaces.NameBackupAutoSecret, cr),
+	}})
+	if err != nil {
+		return
+	}
+	set, unset := config.ClickHouseBackupSecretKeyClickHouseUsername, config.ClickHouseBackupSecretKeyClickHousePassword
+	switch username, password := len(secret.Data[set]) > 0, len(secret.Data[unset]) > 0; {
+	case username == password:
+		return
+	case password:
+		set, unset = unset, set
+	}
 	w.a.V(1).M(cr).F().
-		WithEvent(cr, a.EventActionReconcile, a.EventReasonBackupNoStorage).
-		Warning("Backup stays off on the clusters with backup enabled without a storage: %s - %s",
-			strings.Join(clusters, ", "), api.BackupStorageHint)
+		WithEvent(cr, a.EventActionReconcile, a.EventReasonBackupCredentialsIncomplete).
+		Warning("Backup Secret %s sets %s without %s - the operator creates no backup user, and the sidecars "+
+			"connect to ClickHouse with %s alone; set both to have the backup user created, or neither for the "+
+			"defaults of clickhouse-backup", util.NamespaceNameString(secret), set, unset, set)
 }
 
-// warnMissingStorageSecrets warns about the storage Secrets of backup-enabled clusters that do not
-// exist. The sidecars take such a Secret as optional, so the hosts start without a storage to upload to, and
-// every backup and restore of the cluster fails - with nothing else telling why.
-func (w *worker) warnMissingStorageSecrets(ctx context.Context, cr *api.ClickHouseInstallation) {
-	checked := make(map[string]bool)
-	cr.WalkClusters(func(cluster api.ICluster) error {
-		backup := cluster.GetBackup()
-		name := backup.GetStorageSecretName()
-		if !backup.IsEnabled() || (name == "") || checked[name] {
-			return nil
+// An invalid backup config aborts the reconcile, else every backup and restore would fail with no visible cause.
+func (w *worker) reconcileBackupConfigSecrets(ctx context.Context, cr *api.ClickHouseInstallation) error {
+	if problems := backupSpecProblems(cr); len(problems) > 0 {
+		return w.abortOnInvalidBackupConfig(cr, problems)
+	}
+	outcomes, err := w.c.reconcileBackupConfigSecrets(ctx, cr, cr, false)
+	if err != nil {
+		w.a.V(1).M(cr).F().
+			WithEvent(cr, a.EventActionReconcile, a.EventReasonReconcileFailed).
+			Warning("Unable to reconcile backup configuration Secrets err: %v", err)
+		return err
+	}
+	var errs []error
+	var invalid []string
+	for _, cluster := range slices.Sorted(maps.Keys(outcomes)) {
+		outcome := outcomes[cluster]
+		w.c.backupConfigProblems.reported(cr, cluster, outcome)
+		if problem := backupConfigAbortProblem(cr, cluster, outcome); problem != "" {
+			invalid = append(invalid, problem)
+		} else {
+			warnBackupConfigOutcome(w.a, cr, cluster, outcome)
+			if outcome.err != nil {
+				errs = append(errs, outcome.err)
+			}
 		}
-		checked[name] = true
+		if outcome.secret == nil {
+			continue
+		}
+		// A Secret kept as it is for storage settings that cannot be read is kept on purpose
+		if (outcome.err != nil) && !errors.Is(outcome.err, backupconfig.ErrInvalidStorageConfig) {
+			w.task.RegistryFailed().RegisterSecret(outcome.secret.GetObjectMeta())
+		} else {
+			w.task.RegistryReconciled().RegisterSecret(outcome.secret.GetObjectMeta())
+		}
+	}
+	if len(invalid) > 0 {
+		return w.abortOnInvalidBackupConfig(cr, invalid)
+	}
+	return errors.Join(errs...)
+}
 
-		secret := &core.Secret{ObjectMeta: meta.ObjectMeta{Namespace: cr.GetNamespace(), Name: name}}
-		_, err := w.c.getSecret(ctx, secret)
-		switch {
-		case apiErrors.IsNotFound(err):
-			w.a.V(1).M(cr).F().
-				WithEvent(cr, a.EventActionReconcile, a.EventReasonBackupStorageSecretMissing).
-				Warning("Secret %s of backup storage %s of cluster %s does not exist - its backups fail until it is "+
-					"created, and the sidecars restart to pick it up a few minutes after",
-					util.NamespaceNameString(secret), backup.GetStorageName(), cluster.GetName())
-		case err != nil:
-			w.a.V(1).M(cr).F().
-				Warning("Unable to check Secret %s of backup storage %s of cluster %s err: %v",
-					util.NamespaceNameString(secret), backup.GetStorageName(), cluster.GetName(), err)
+func backupSpecProblems(cr *api.ClickHouseInstallation) []string {
+	var problems []string
+	if err := cr.GetSpecT().GetBackup().Validate(); err != nil {
+		problems = append(problems, "spec.backup: "+err.Error())
+	}
+	var lacking []string
+	for _, cluster := range cr.GetSpecT().GetConfiguration().GetClusters() {
+		if err := cluster.GetBackup().Validate(); err != nil {
+			problems = append(problems, "cluster "+cluster.GetName()+": "+err.Error())
 		}
-		return nil
-	})
+		if cr.ClusterBackup(cluster).LacksStorage() {
+			lacking = append(lacking, cluster.GetName())
+		}
+	}
+	if len(lacking) > 0 {
+		problems = append(problems, fmt.Sprintf("backup is enabled without a storage on the clusters: %s - %s",
+			strings.Join(lacking, ", "), api.BackupStorageHint))
+	}
+	return problems
+}
+
+func backupConfigAbortProblem(cr *api.ClickHouseInstallation, cluster string, outcome backupConfigOutcome) string {
+	storageSecret := util.NamespaceNameString(&meta.ObjectMeta{Namespace: cr.GetNamespace(), Name: outcome.storageSecret})
+	switch {
+	case errors.Is(outcome.err, backupconfig.ErrInvalidStorageConfig):
+		return fmt.Sprintf("cluster %s: Secret %s holds a %s that cannot be read: %v", cluster, storageSecret, outcome.storageKey, outcome.err)
+	case errors.Is(outcome.err, errBackupStorageSecretUnreadable):
+		return fmt.Sprintf("cluster %s: Secret %s %v", cluster, storageSecret, outcome.err)
+	case errors.Is(outcome.err, errBackupConfigSecretForeign):
+		return fmt.Sprintf("cluster %s: %v", cluster, outcome.err)
+	case outcome.noStorage != nil:
+		return fmt.Sprintf("cluster %s: Secret %s %v - it has to hold the clickhouse-backup configuration in key %s",
+			cluster, storageSecret, outcome.noStorage, outcome.storageKey)
+	}
+	return ""
+}
+
+// Installation objects stay unchanged. syncBackupConfigs reconciles again once the storage Secrets are usable.
+func (w *worker) abortOnInvalidBackupConfig(cr *api.ClickHouseInstallation, problems []string) error {
+	message := strings.Join(problems, "; ")
+	cr.EnsureStatus().ReconcileAbortWithReason(api.StatusReasonBackupConfigInvalid, message)
+	w.a.V(1).M(cr).F().
+		WithEvent(cr, a.EventActionReconcile, a.EventReasonBackupStorageConfigInvalid).
+		Warning("Reconcile aborted, the backup cannot be configured: %s", message)
+	return fmt.Errorf("%w: %s: %s", common.ErrCRUDAbort, api.StatusReasonBackupConfigInvalid, message)
+}
+
+// warnBackupConfigOutcome warns about the configuration file Secret of the cluster when it names no storage although
+// the cluster has a storage Secret, or could not be reconciled
+func warnBackupConfigOutcome(announcer a.Announcer, cr *api.ClickHouseInstallation, cluster string, outcome backupConfigOutcome) {
+	storageSecret := util.NamespaceNameString(&meta.ObjectMeta{Namespace: cr.GetNamespace(), Name: outcome.storageSecret})
+	switch {
+	case errors.Is(outcome.err, backupconfig.ErrInvalidStorageConfig):
+		announcer.V(1).M(cr).F().
+			WithEvent(cr, a.EventActionReconcile, a.EventReasonBackupStorageConfigInvalid).
+			Warning("Secret %s of the backup storage of cluster %s holds a %s that cannot be read - the sidecars "+
+				"keep their configuration until it is fixed: %v", storageSecret, cluster, outcome.storageKey, outcome.err)
+	case outcome.err != nil:
+		announcer.V(1).M(cr).F().
+			WithEvent(cr, a.EventActionReconcile, a.EventReasonReconcileFailed).
+			Warning("Unable to reconcile backup configuration Secret of cluster %s err: %v", cluster, outcome.err)
+	case (outcome.noStorage != nil) && outcome.keptStorage:
+		announcer.V(1).M(cr).F().
+			WithEvent(cr, a.EventActionReconcile, a.EventReasonBackupStorageSecretMissing).
+			Warning("Secret %s of the backup storage of cluster %s %v - the sidecars keep the storage settings they "+
+				"have until the Secret holds the clickhouse-backup configuration of the storage in key %s again",
+				storageSecret, cluster, outcome.noStorage, outcome.storageKey)
+	case outcome.noStorage != nil:
+		announcer.V(1).M(cr).F().
+			WithEvent(cr, a.EventActionReconcile, a.EventReasonBackupStorageSecretMissing).
+			Warning("Secret %s of the backup storage of cluster %s %v - its backups fail until the Secret holds the "+
+				"clickhouse-backup configuration of the storage in key %s, which the sidecars pick up within a few minutes",
+				storageSecret, cluster, outcome.noStorage, outcome.storageKey)
+	}
 }
 
 // warnUnpublishedBackupAPI warns about the hosts of backup-enabled clusters whose Service does not publish the
-// clickhouse-backup REST API. A Service reachable from outside the cluster does not get the port, so the backup
-// Jobs cannot reach these hosts, and every backup and restore of them fails - with nothing else telling why.
+// clickhouse-backup REST API. A Service reachable from outside the cluster does not get the port.
 func (w *worker) warnUnpublishedBackupAPI(cr *api.ClickHouseInstallation) {
 	var hosts []string
 	cr.WalkHosts(func(host *api.Host) error {
-		if !host.GetCluster().GetBackup().IsEnabled() {
+		if !chiCreator.HostServesBackupAPI(host) {
 			return nil
 		}
 		if service := w.task.Creator().CreateService(interfaces.ServiceHost, host).First(); !chiCreator.ServiceHasBackupPort(service) {
