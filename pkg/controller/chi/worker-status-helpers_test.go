@@ -21,7 +21,9 @@ import (
 
 	"github.com/stretchr/testify/require"
 	core "k8s.io/api/core/v1"
+	apiErrors "k8s.io/apimachinery/pkg/api/errors"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	api "github.com/altinity/clickhouse-operator/pkg/apis/clickhouse.altinity.com/v1"
 	"github.com/altinity/clickhouse-operator/pkg/interfaces"
@@ -312,66 +314,49 @@ func TestIsHostHealthyForReconcileTreatsTerminatingPodAsUnhealthy(t *testing.T) 
 	})
 }
 
-// A ClickHouse container with a startup probe is not safe to restart before it
-// has passed the probe, even if the Pod is Running.
-func startupProtectedPod() *core.Pod {
+func TestPodStartupBlocksForceRestart(t *testing.T) {
 	started := false
-	return &core.Pod{
+	pod := &core.Pod{
 		Spec: core.PodSpec{Containers: []core.Container{
-			{Name: "clickhouse", StartupProbe: &core.Probe{}},
+			{Name: "server", StartupProbe: &core.Probe{}},
+			{Name: "clickhouse-log", StartupProbe: &core.Probe{}},
 		}},
 		Status: core.PodStatus{
 			Phase: core.PodRunning,
 			ContainerStatuses: []core.ContainerStatus{
-				{Name: "clickhouse", Started: &started, State: core.ContainerState{Running: &core.ContainerStateRunning{}}},
+				{Name: "server", Started: &started, State: core.ContainerState{Running: &core.ContainerStateRunning{}}},
 			},
 		},
 	}
-}
-
-func TestPodIsStarting(t *testing.T) {
+	require.True(t, podStartupBlocksForceRestart(pod, nil), "custom ClickHouse name, startup pending")
 	tests := []struct {
 		name   string
 		change func(*core.Pod)
 		want   bool
 	}{
-		{"running, startup pending", func(p *core.Pod) {}, true},
-		{"missing Started", func(p *core.Pod) { p.Status.ContainerStatuses[0].Started = nil }, true},
-		{"pending, no statuses", func(p *core.Pod) { p.Status.Phase = core.PodPending; p.Status.ContainerStatuses = nil }, true},
-		{"missing ClickHouse status", func(p *core.Pod) { p.Status.ContainerStatuses[0].Name = "sidecar" }, true},
-		{"custom container name", func(p *core.Pod) { p.Spec.Containers[0].Name = "server"; p.Status.ContainerStatuses[0].Name = "server" }, true},
-		{"started", func(p *core.Pod) { *p.Status.ContainerStatuses[0].Started = true }, false},
+		{"missing status", func(p *core.Pod) { p.Status.ContainerStatuses = nil }, true},
+		{"nil Started", func(p *core.Pod) { p.Status.ContainerStatuses[0].Started = nil }, true},
+		{"started; sidecar missing", func(p *core.Pod) { *p.Status.ContainerStatuses[0].Started = true }, false},
 		{"no startup probe", func(p *core.Pod) { p.Spec.Containers[0].StartupProbe = nil }, false},
-		{"sidecar starting", func(p *core.Pod) {
-			*p.Status.ContainerStatuses[0].Started = true
-			p.Spec.Containers = append(p.Spec.Containers, core.Container{Name: "sidecar", StartupProbe: &core.Probe{}})
-		}, false},
 		{"crash loop", func(p *core.Pod) {
 			p.Status.ContainerStatuses[0].State = core.ContainerState{Waiting: &core.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}
 		}, false},
-		{"terminated container", func(p *core.Pod) {
+		{"image pull failure", func(p *core.Pod) {
+			p.Status.ContainerStatuses[0].State = core.ContainerState{Waiting: &core.ContainerStateWaiting{Reason: "ImagePullBackOff"}}
+		}, false},
+		{"terminated", func(p *core.Pod) {
 			p.Status.ContainerStatuses[0].State = core.ContainerState{Terminated: &core.ContainerStateTerminated{}}
 		}, false},
 		{"terminating pod", func(p *core.Pod) { now := meta.Now(); p.DeletionTimestamp = &now }, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			pod := startupProtectedPod()
-			tt.change(pod)
-			require.Equal(t, tt.want, podIsStarting(pod))
+			p := pod.DeepCopy()
+			tt.change(p)
+			require.Equal(t, tt.want, podStartupBlocksForceRestart(p, nil))
 		})
 	}
-}
-
-func TestSustainedNotReadyRespectsStartupProbe(t *testing.T) {
-	now := time.Now()
-	pod := startupProtectedPod()
-	pod.Status.Conditions = []core.PodCondition{
-		{Type: core.PodReady, Status: core.ConditionFalse, LastTransitionTime: meta.NewTime(now.Add(-30 * time.Minute))},
-	}
-	require.False(t, podIsSustainedNotReady(pod, 5*time.Minute, now))
-	started := pod.DeepCopy()
-	*started.Status.ContainerStatuses[0].Started = true
-	require.True(t, podIsSustainedNotReady(started, 5*time.Minute, now))
-	require.True(t, isPodStartupFinishedNotReady(pod, started))
+	require.True(t, podStartupBlocksForceRestart(nil, nil))
+	require.True(t, podStartupBlocksForceRestart(nil, apiErrors.NewServiceUnavailable("unavailable")))
+	require.False(t, podStartupBlocksForceRestart(nil, apiErrors.NewNotFound(schema.GroupResource{Resource: "pods"}, "pod")))
 }

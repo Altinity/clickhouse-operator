@@ -19,6 +19,7 @@ import (
 	"time"
 
 	core "k8s.io/api/core/v1"
+	apiErrors "k8s.io/apimachinery/pkg/api/errors"
 
 	log "github.com/altinity/clickhouse-operator/pkg/announcer"
 	api "github.com/altinity/clickhouse-operator/pkg/apis/clickhouse.altinity.com/v1"
@@ -79,7 +80,7 @@ func (w *worker) isPodSustainedNotReady(ctx context.Context, host *api.Host, thr
 // has a PodReady condition that is currently not True and whose LastTransitionTime
 // is at least `threshold` in the past relative to `now`.
 func podIsSustainedNotReady(pod *core.Pod, threshold time.Duration, now time.Time) bool {
-	if pod == nil || threshold <= 0 || podIsStarting(pod) {
+	if pod == nil || threshold <= 0 {
 		return false
 	}
 	for _, cond := range pod.Status.Conditions {
@@ -143,15 +144,17 @@ func podIsInKubeletFailureMode(pod *core.Pod) bool {
 	return false
 }
 
-// podIsStarting reports whether ClickHouse is still protected by its startup probe.
-// A missing status is not evidence of a completed startup. Use the actual Pod spec
-// (including custom ClickHouse container names), not the desired StatefulSet.
-// Preserve recovery for known kubelet failure states and terminating/terminal pods.
-func podIsStarting(pod *core.Pod) bool {
-	if pod == nil || podIsTerminating(pod) {
-		return false
+// podStartupBlocksForceRestart protects the ClickHouse container while its
+// startup probe is pending. A sidecar, a known kubelet failure or a terminated
+// pod must not block the existing ClickHouse recovery path.
+func podStartupBlocksForceRestart(pod *core.Pod, err error) bool {
+	if err != nil {
+		return !apiErrors.IsNotFound(err)
 	}
-	if pod.Status.Phase == core.PodFailed || pod.Status.Phase == core.PodSucceeded {
+	if pod == nil {
+		return true // unknown state, not evidence that it is safe to restart
+	}
+	if podIsTerminating(pod) || pod.Status.Phase == core.PodFailed || pod.Status.Phase == core.PodSucceeded {
 		return false
 	}
 	container, ok := chiCreator.PodSpecContainerGetClickHouse(&pod.Spec)
@@ -172,7 +175,12 @@ func podIsStarting(pod *core.Pod) bool {
 		}
 		return status.Started == nil || !*status.Started
 	}
-	return true
+	return true // the kubelet has not published the container status yet
+}
+
+func (w *worker) hostStartupBlocksForceRestart(ctx context.Context, host *api.Host) bool {
+	pod, err := w.c.kube.Pod().Get(ctx, host)
+	return podStartupBlocksForceRestart(pod, err)
 }
 
 func (w *worker) isPodStarted(ctx context.Context, host *api.Host) bool {

@@ -155,7 +155,7 @@ func (w *worker) recoverCompletedReconcileOnPodNotReady(ctx context.Context, old
 		return
 	}
 
-	if !isPodReadyToNotReadyTransition(oldPod, newPod) && !isPodStartupFinishedNotReady(oldPod, newPod) {
+	if !isPodReadyToNotReadyTransition(oldPod, newPod) {
 		return
 	}
 
@@ -196,12 +196,6 @@ func (w *worker) recoverCompletedReconcileOnPodNotReady(ctx context.Context, old
 	time.AfterFunc(delay, func() {
 		w.c.enqueueObject(cmd_queue.NewReconcileCHI(cmd_queue.ReconcileAdd, nil, scheduled))
 	})
-}
-
-// A pod can finish startup without becoming Ready; re-evaluate stuck-host recovery.
-func isPodStartupFinishedNotReady(oldPod, newPod *core.Pod) bool {
-	return podIsStarting(oldPod) && newPod != nil && !podIsStarting(newPod) &&
-		k8s.PodHasNotReadyContainers(newPod)
 }
 
 // shouldTriggerStuckHostRecovery reports whether the given CHI is a valid stuck-host

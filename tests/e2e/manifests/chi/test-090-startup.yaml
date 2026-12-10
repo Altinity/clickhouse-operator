@@ -1,7 +1,7 @@
 apiVersion: clickhouse.altinity.com/v1
 kind: ClickHouseInstallation
 metadata:
-  name: test-090-startup-budget
+  name: test-090-startup
 spec:
   configuration:
     clusters:
@@ -27,4 +27,4 @@ spec:
                   path: /ping
                   port: 8123
                 periodSeconds: 5
-                failureThreshold: 60
+                failureThreshold: 48

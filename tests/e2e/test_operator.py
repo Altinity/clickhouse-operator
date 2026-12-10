@@ -12739,29 +12739,28 @@ def test_030019(self):
 
 @TestScenario
 @Tags("HEAVY")
-@Name("test_010090. Startup probe budget protects configuration restart")
+@Name("test_010090. Do not force restart ClickHouse during startup")
 def test_010090(self):
-    """A 90s startup exceeds the operator's 60s wait but not its 300s probe.
-    Preserve the same Pod across an external restart and a config-only restart.
-    """
+    """Reproduce #2053 with the normal 300s reconciliation timeout."""
     create_shell_namespace_clickhouse_template()
-    chi = "test-090-startup-budget"
+    chi = "test-090-startup"
     pod = f"chi-{chi}-default-0-0-0"
     container = "clickhouse-pod"
     try:
-        util.apply_operator_config("manifests/chopconf/test-044-chopconf.yaml")
-
-        with Given("Slow ClickHouse with a longer explicit startup probe"):
+        with Given("ClickHouse has a slow startup protected by a startup probe"):
             kubectl.create_and_check(
-                manifest="manifests/chi/test-090-startup-budget.yaml",
-                check={"pod_count": 1, "chi_status": "Completed", "do_not_delete": 1},
+                manifest="manifests/chi/test-090-startup.yaml",
+                check={"pod_count": 1, "do_not_delete": 1},
             )
             uid = kubectl.get_field("pod", pod, ".metadata.uid")
             restarts = kubectl.get_container_restart_count(pod, container)
-            assert restarts == 0, error("initial startup must not be interrupted")
+            assert uid and restarts is not None, error("missing original pod identity")
 
-        with When("A configuration restart is requested during an external restart"):
+        with When("Request a configuration restart during ClickHouse startup"):
+            # The entrypoint sleeps on every container start. An external
+            # shutdown gives us a deterministic window with Started=false.
             clickhouse.query_with_error(chi, "SYSTEM SHUTDOWN", host=pod)
+            kubectl.wait_field("pod", pod, ".status.containerStatuses[0].restartCount", str(restarts + 1))
             kubectl.wait_field("pod", pod, ".status.containerStatuses[0].started", "false")
             patch = {"spec": {"restart": "RollingUpdate", "configuration": {
                 "settings": {"max_concurrent_queries": "101"},
@@ -12770,10 +12769,10 @@ def test_010090(self):
             kubectl.wait_chi_status(chi, "InProgress")
             kubectl.wait_chi_status(chi, "Completed", retries=25)
 
-        with Then("The original Pod survived and the requested setting is applied"):
-            assert kubectl.get_field("pod", pod, ".metadata.uid") == uid, error("startup was interrupted by Pod recreation")
+        with Then("Startup was not interrupted and the requested restart completed"):
+            assert kubectl.get_field("pod", pod, ".metadata.uid") == uid, error("pod was recreated during startup")
             assert kubectl.get_container_restart_count(pod, container) == restarts + 2, error(
-                "expected one external restart and one configuration restart"
+                "expected exactly one external restart and one requested restart"
             )
             value = clickhouse.query(chi, "SELECT value FROM system.server_settings WHERE name='max_concurrent_queries'", host=pod)
             assert str(value).strip() == "101", error(value)
