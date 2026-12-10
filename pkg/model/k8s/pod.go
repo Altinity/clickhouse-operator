@@ -15,6 +15,8 @@
 package k8s
 
 import (
+	"time"
+
 	core "k8s.io/api/core/v1"
 )
 
@@ -69,25 +71,76 @@ func PodHasNotReadyContainers(pod *core.Pod) bool {
 	return false
 }
 
+// PodHasAllContainersStarted requires a positive status for every regular
+// container in the pod spec. Missing status is not successful startup.
 func PodHasAllContainersStarted(pod *core.Pod) bool {
-	allContainersStarted := true
-	for _, containerStatus := range pod.Status.ContainerStatuses {
-		// Started indicates whether the container has finished its postStart lifecycle hook
-		// and passed its startup probe.
-		// Initialized as false, becomes true after startupProbe is considered
-		// successful. Resets to false when the container is restarted, or if kubelet
-		// loses state temporarily. In both cases, startup probes will run again.
-		// Is always true when no startupProbe is defined and container is running and
-		// has passed the postStart lifecycle hook. The null value must be treated the
-		// same as false.
-		if (containerStatus.Started != nil) && (*containerStatus.Started) {
-			// Current container is started. no changes in all status
-		} else {
-			// Current container is NOT started
-			allContainersStarted = false
+	if pod == nil || len(pod.Spec.Containers) == 0 {
+		return false
+	}
+	for _, container := range pod.Spec.Containers {
+		started := false
+		for _, status := range pod.Status.ContainerStatuses {
+			if status.Name == container.Name {
+				started = status.Started != nil && *status.Started
+				break
+			}
+		}
+		if !started {
+			return false
 		}
 	}
-	return allContainersStarted
+	return true
+}
+
+// runningStartupProbes visits only containers that are running under a startup
+// probe. Pending pods, image pulls and failed containers do not earn extra time.
+func runningStartupProbes(pod *core.Pod, visit func(*core.Probe, *core.ContainerStateRunning)) {
+	if pod == nil || !pod.GetDeletionTimestamp().IsZero() {
+		return
+	}
+	for _, container := range pod.Spec.Containers {
+		if container.StartupProbe == nil {
+			continue
+		}
+		for _, status := range pod.Status.ContainerStatuses {
+			if status.Name == container.Name && status.State.Running != nil &&
+				(status.Started == nil || !*status.Started) {
+				visit(container.StartupProbe, status.State.Running)
+			}
+		}
+	}
+}
+
+func PodHasRunningStartupProbe(pod *core.Pod) bool {
+	starting := false
+	runningStartupProbes(pod, func(_ *core.Probe, _ *core.ContainerStateRunning) {
+		starting = true
+	})
+	return starting
+}
+
+// PodStartupProbeRemaining estimates the remaining startup-probe budget from
+// actual container start time. Include one period for status propagation.
+// A caller may extend a wait once, not reset the deadline on every restart.
+func PodStartupProbeRemaining(pod *core.Pod, now time.Time) time.Duration {
+	var remaining time.Duration
+	runningStartupProbes(pod, func(probe *core.Probe, running *core.ContainerStateRunning) {
+		if running.StartedAt.IsZero() {
+			return
+		}
+		period := int64(probe.PeriodSeconds)
+		if period <= 0 {
+			period = 10
+		}
+		failures := int64(probe.FailureThreshold)
+		if failures <= 0 {
+			failures = 3
+		}
+		seconds := min(int64(probe.InitialDelaySeconds)+period*(failures+1), int64((1<<63-1)/time.Second))
+		elapsed := max(now.Sub(running.StartedAt.Time), 0)
+		remaining = max(remaining, time.Duration(seconds)*time.Second-elapsed)
+	})
+	return remaining
 }
 
 func PodHasNotStartedContainers(pod *core.Pod) bool {

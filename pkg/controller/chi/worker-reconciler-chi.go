@@ -23,6 +23,7 @@ import (
 	apps "k8s.io/api/apps/v1"
 	core "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
+	apiErrors "k8s.io/apimachinery/pkg/api/errors"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	log "github.com/altinity/clickhouse-operator/pkg/announcer"
@@ -187,7 +188,6 @@ func (w *worker) reconcileCR(ctx context.Context, old, new *api.ClickHouseInstal
 	w.prepareMonitoring(new)
 	w.setHostStatusesPreliminary(ctx, new)
 
-	w.startupRestartDeferred.Store(false)
 	if err := w.reconcile(ctx, new); err != nil {
 		if errors.Is(err, common.ErrCRUDDeferred) {
 			// A deferral is a postponement, not a failure. The host-level branch already recorded
@@ -203,9 +203,6 @@ func (w *worker) reconcileCR(ctx context.Context, old, new *api.ClickHouseInstal
 		}
 		err = common.ErrCRUDAbort
 		w.markReconcileCompletedUnsuccessfully(ctx, new, err)
-		if w.startupRestartDeferred.Load() && !util.IsContextDone(ctx) {
-			w.scheduleStartupRestartRetry(raw)
-		}
 		if errors.Is(err, common.ErrCRUDAbort) {
 			metrics.CRReconcilesAborted(ctx, new)
 		}
@@ -848,23 +845,33 @@ func sameVolumeMounts(cur, desired []core.VolumeMount) bool {
 	return true
 }
 
-// deferForceRestartWhileStarting is checked before shutdown and again before
-// scale-down, since a new container may have started in the meantime.
-func (w *worker) deferForceRestartWhileStarting(ctx context.Context, host *api.Host) error {
+// Wait for an existing ClickHouse startup in the same reconcile. An expired
+// wait must not authorize shutdown; the existing PodReady recovery can retry.
+func (w *worker) waitBeforeForceRestart(ctx context.Context, host *api.Host) error {
 	if host.IsStopped() {
 		return nil
 	}
 	pod, err := w.c.kube.Pod().Get(ctx, host)
-	if !shouldDeferForceRestart(pod, err) {
-		return nil
+	if err != nil {
+		if apiErrors.IsNotFound(err) {
+			return nil
+		}
+		return common.ErrCRUDDeferred
 	}
-	w.startupRestartDeferred.Store(true)
-	w.a.V(1).M(host).F().Warning("Deferring force restart: ClickHouse is starting or pod startup state is unknown. Host: %s", host.GetName())
-	return common.ErrCRUDDeferred
+	if pod == nil {
+		return common.ErrCRUDDeferred
+	}
+	if podIsStarting(pod) {
+		w.a.V(1).M(host).F().Info("Waiting for ClickHouse startup before force restart")
+		if err := w.waitHostIsStarted(ctx, host); err != nil || ctx.Err() != nil {
+			return common.ErrCRUDDeferred
+		}
+	}
+	return nil
 }
 
 func (w *worker) hostForceRestart(ctx context.Context, host *api.Host, opts *statefulset.ReconcileOptions) error {
-	if err := w.deferForceRestartWhileStarting(ctx, host); err != nil {
+	if err := w.waitBeforeForceRestart(ctx, host); err != nil {
 		return err
 	}
 	w.a.V(1).M(host).F().Info("Reconcile host. Force restart: %s", host.GetName())
@@ -876,9 +883,24 @@ func (w *worker) hostForceRestart(ctx context.Context, host *api.Host, opts *sta
 	stuckNotReady := chop.Config().ShouldRecoverCompletedOnPodNotReady() &&
 		w.isPodSustainedNotReady(ctx, host, chop.Config().CompletedOnPodNotReadyThreshold())
 
-	if host.IsStopped() || stuckNotReady || (w.hostSoftwareRestart(ctx, host) != nil) {
-		if err := w.deferForceRestartWhileStarting(ctx, host); err != nil {
-			return err
+	var restartErr error
+	if !host.IsStopped() && !stuckNotReady {
+		restartErr = w.hostSoftwareRestart(ctx, host)
+	}
+	if errors.Is(restartErr, common.ErrCRUDDeferred) {
+		return restartErr
+	}
+	if host.IsStopped() || stuckNotReady || restartErr != nil {
+		// SQL shutdown may have already started a new container. Do not kill
+		// it merely because a wait or API read failed.
+		if !host.IsStopped() {
+			pod, err := w.c.kube.Pod().Get(ctx, host)
+			if (err != nil && !apiErrors.IsNotFound(err)) || (err == nil && (pod == nil || podIsStarting(pod))) {
+				return common.ErrCRUDDeferred
+			}
+		}
+		if ctx.Err() != nil {
+			return common.ErrCRUDDeferred
 		}
 		_ = w.hostScaleDown(ctx, host, opts)
 	}
@@ -918,6 +940,11 @@ func (w *worker) hostSoftwareRestart(ctx context.Context, host *api.Host) error 
 	err = w.waitHostIsStarted(ctx, host)
 	if err != nil {
 		w.a.V(1).M(host).F().Info("Host software restart abort 4. Host: %s is not started", host.GetName())
+		// Do not escalate a timeout while the new container is still starting.
+		pod, getErr := w.c.kube.Pod().Get(ctx, host)
+		if getErr != nil || podIsStarting(pod) || ctx.Err() != nil {
+			return common.ErrCRUDDeferred
+		}
 		return fmt.Errorf("host is not started")
 	}
 	w.a.V(1).M(host).F().Info("Host software pod is started. Host: %s ", host.GetName())

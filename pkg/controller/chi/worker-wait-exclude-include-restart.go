@@ -572,7 +572,7 @@ func (w *worker) waitHostIsReady(ctx context.Context, host *api.Host) error {
 
 // waitHostIsStarted
 func (w *worker) waitHostIsStarted(ctx context.Context, host *api.Host) error {
-	return domain.PollHost(ctx, host, w.isPodStarted)
+	return domain.WaitPodStarted(ctx, host, domain.NewHostObjectPoller(w.c.kube.Pod()), nil)
 }
 
 // waitHostIsRunning

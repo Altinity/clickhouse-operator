@@ -20,14 +20,10 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
-	apiErrors "k8s.io/apimachinery/pkg/api/errors"
 	core "k8s.io/api/core/v1"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	api "github.com/altinity/clickhouse-operator/pkg/apis/clickhouse.altinity.com/v1"
-	"github.com/altinity/clickhouse-operator/pkg/controller/common"
-	a "github.com/altinity/clickhouse-operator/pkg/controller/common/announcer"
 	"github.com/altinity/clickhouse-operator/pkg/interfaces"
 )
 
@@ -335,9 +331,9 @@ func startupProtectedPod() *core.Pod {
 
 func TestPodIsStarting(t *testing.T) {
 	tests := []struct {
-		name string
+		name   string
 		change func(*core.Pod)
-		want bool
+		want   bool
 	}{
 		{"running, startup pending", func(p *core.Pod) {}, true},
 		{"missing Started", func(p *core.Pod) { p.Status.ContainerStatuses[0].Started = nil }, true},
@@ -365,21 +361,6 @@ func TestPodIsStarting(t *testing.T) {
 			require.Equal(t, tt.want, podIsStarting(pod))
 		})
 	}
-}
-
-func TestForceRestartDefersForStartup(t *testing.T) {
-	w, host := newHealthyPodWorker(startupProtectedPod())
-	w.a = a.NewAnnouncer(nil, nil)
-	// The fake only supports Pod.Get: reaching SQL shutdown or scale-down would
-	// panic. Verify the real force-restart entry point returns the deferral.
-	require.ErrorIs(t, w.hostForceRestart(context.Background(), host, nil), common.ErrCRUDDeferred)
-	require.True(t, w.startupRestartDeferred.Load())
-}
-
-func TestShouldDeferForceRestartUnknownPod(t *testing.T) {
-	require.True(t, shouldDeferForceRestart(nil, nil))
-	require.True(t, shouldDeferForceRestart(nil, apiErrors.NewServiceUnavailable("API unavailable")))
-	require.False(t, shouldDeferForceRestart(nil, apiErrors.NewNotFound(schema.GroupResource{Resource: "pods"}, "pod")))
 }
 
 func TestSustainedNotReadyRespectsStartupProbe(t *testing.T) {

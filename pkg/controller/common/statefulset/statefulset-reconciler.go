@@ -18,8 +18,10 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"time"
 
 	apps "k8s.io/api/apps/v1"
+	core "k8s.io/api/core/v1"
 	apiErrors "k8s.io/apimachinery/pkg/api/errors"
 
 	log "github.com/altinity/clickhouse-operator/pkg/announcer"
@@ -28,6 +30,7 @@ import (
 	"github.com/altinity/clickhouse-operator/pkg/controller/common"
 	a "github.com/altinity/clickhouse-operator/pkg/controller/common/announcer"
 	"github.com/altinity/clickhouse-operator/pkg/controller/common/poller"
+	"github.com/altinity/clickhouse-operator/pkg/controller/common/poller/domain"
 	"github.com/altinity/clickhouse-operator/pkg/controller/common/storage"
 	"github.com/altinity/clickhouse-operator/pkg/interfaces"
 	"github.com/altinity/clickhouse-operator/pkg/model/k8s"
@@ -160,6 +163,11 @@ func (r *Reconciler) ReconcileStatefulSet(
 	defer r.a.V(2).M(host).E().Info("%s", util.NamespaceNameString(newStatefulSet))
 
 	if host.GetReconcileAttributes().GetStatus().Is(types.ObjectStatusSame) {
+		if (opts.WaitUntilStarted() || opts.WaitUntilReady()) && r.startupStillInProgress(ctx, host) {
+			if err := r.waitHostStatefulSetToLaunch(ctx, host, opts); err != nil {
+				return common.ErrCRUDAbort
+			}
+		}
 		r.a.V(2).M(host).F().Info("No need to reconcile THE SAME StatefulSet: %s", util.NamespaceNameString(newStatefulSet))
 		if register {
 			host.GetCR().IEnsureStatus().HostUnchanged()
@@ -322,6 +330,10 @@ func (r *Reconciler) updateStatefulSet(ctx context.Context, host *api.Host, regi
 		return nil
 	}
 
+	if !k8s.IsStatefulSetReady(curStatefulSet) && r.startupStillInProgress(ctx, host) {
+		// Do not recreate a still-starting pod on a subsequent reconcile.
+		return common.ErrCRUDAbort
+	}
 	action := common.ErrCRUDRecreate
 	if k8s.IsStatefulSetReady(curStatefulSet) {
 		if action = r.doUpdateStatefulSet(ctx, curStatefulSet, newStatefulSet, host, opts); action == nil {
@@ -503,13 +515,51 @@ func (r *Reconciler) doCreateStatefulSet(ctx context.Context, host *api.Host, op
 	// StatefulSet created, wait until host is launched
 	if err := r.waitHostStatefulSetToLaunch(ctx, host, opts); err != nil {
 		log.V(1).M(host).F().Error("StatefulSet create wait failed. err: %v", err)
+		if r.startupStillInProgress(ctx, host) {
+			return common.ErrCRUDAbort
+		}
 		return r.fallback.OnStatefulSetCreateFailed(ctx, host)
 	}
 
 	return nil
 }
 
+// Only launch waits can be extended. Scale-to-zero keeps its original budget.
+func (r *Reconciler) startupStillInProgress(ctx context.Context, host *api.Host) bool {
+	sts := host.Runtime.DesiredStatefulSet
+	if r.pod == nil || sts == nil || sts.Spec.Replicas == nil || *sts.Spec.Replicas == 0 {
+		return false
+	}
+	pod, err := r.pod.Get(ctx, host)
+	return err == nil && k8s.PodHasRunningStartupProbe(pod)
+}
+
 func (r *Reconciler) waitHostStatefulSetToLaunch(ctx context.Context, host *api.Host, opts *ReconcileOptions) error {
+	err := r.waitHostStatefulSetToLaunchOnce(ctx, host, opts)
+	if !errors.Is(err, poller.ErrTimeout) || !r.startupStillInProgress(ctx, host) {
+		return err
+	}
+	pod, getErr := r.pod.Get(ctx, host)
+	if getErr != nil {
+		return getErr
+	}
+	remaining := k8s.PodStartupProbeRemaining(pod, time.Now())
+	if remaining <= 0 {
+		return err
+	}
+	// The generation or readiness wait can time out before reaching the
+	// startup wait. Give the live probe its remaining budget, then resume
+	// the original launch wait once.
+	p := domain.NewHostObjectPoller(r.pod)
+	if err := p.Poll(ctx, host, func(_ context.Context, pod *core.Pod) bool {
+		return k8s.PodHasAllContainersStarted(pod)
+	}, &poller.Options{Timeout: remaining}); err != nil {
+		return err
+	}
+	return r.waitHostStatefulSetToLaunchOnce(ctx, host, opts)
+}
+
+func (r *Reconciler) waitHostStatefulSetToLaunchOnce(ctx context.Context, host *api.Host, opts *ReconcileOptions) error {
 	// Whether StatefulSet has launched successfully
 	launched := false
 
@@ -576,6 +626,9 @@ func (r *Reconciler) doUpdateStatefulSet(
 	// StatefulSet updated, wait until host is launched
 	if err := r.waitHostStatefulSetToLaunch(ctx, host, opts); err != nil {
 		log.V(1).M(host).F().Error("StatefulSet update FAILED - wait for ready StatefulSet failed. err: %v", err)
+		if r.startupStillInProgress(ctx, host) {
+			return common.ErrCRUDAbort
+		}
 		return r.fallback.OnStatefulSetUpdateFailed(ctx, oldStatefulSet, host, r.sts)
 	}
 

@@ -16,12 +16,15 @@ package domain
 
 import (
 	"context"
+	"errors"
+	"time"
 
 	apps "k8s.io/api/apps/v1"
 	core "k8s.io/api/core/v1"
 
 	log "github.com/altinity/clickhouse-operator/pkg/announcer"
 	api "github.com/altinity/clickhouse-operator/pkg/apis/clickhouse.altinity.com/v1"
+	"github.com/altinity/clickhouse-operator/pkg/controller/common/poller"
 	"github.com/altinity/clickhouse-operator/pkg/model/k8s"
 )
 
@@ -72,14 +75,9 @@ func (p *HostObjectsPoller) WaitHostPodStarted(ctx context.Context, host *api.Ho
 	}
 
 	log.V(2).F().Info("Wait Pod to reach started status")
-	err = p.podPoller.Poll(
-		ctx,
-		host,
-		func(_ctx context.Context, pod *core.Pod) bool {
-			_ = p.readyMarkDeleter.DeleteReadyMarkOnPodAndService(_ctx, host)
-			return k8s.PodHasAllContainersStarted(pod)
-		},
-	)
+	err = WaitPodStarted(ctx, host, p.podPoller, func(ctx context.Context, _ *core.Pod) {
+		_ = p.readyMarkDeleter.DeleteReadyMarkOnPodAndService(ctx, host)
+	})
 	if err != nil {
 		log.V(1).F().Warning("FAILED wait Pod to reach started status")
 		return err
@@ -124,4 +122,31 @@ func (p *HostObjectsPoller) WaitHostStatefulSetReady(ctx context.Context, host *
 
 	log.V(2).F().Info("Wait StatefulSet to reach ready status completed OK")
 	return nil
+}
+
+// WaitPodStarted uses the existing poller and ordinary timeout. If it expires
+// during an active startup probe, grant the remaining budget once.
+func WaitPodStarted(ctx context.Context, host *api.Host, p *HostObjectPoller[core.Pod], onPoll func(context.Context, *core.Pod)) error {
+	done := func(ctx context.Context, pod *core.Pod) bool {
+		if onPoll != nil {
+			onPoll(ctx, pod)
+		}
+		return k8s.PodHasAllContainersStarted(pod)
+	}
+	err := p.Poll(ctx, host, done)
+	if !errors.Is(err, poller.ErrTimeout) {
+		return err
+	}
+	pod, getErr := p.getter.Get(ctx, host)
+	if getErr != nil {
+		return getErr
+	}
+	if k8s.PodHasAllContainersStarted(pod) {
+		return nil
+	}
+	remaining := k8s.PodStartupProbeRemaining(pod, time.Now())
+	if remaining <= 0 {
+		return err
+	}
+	return p.Poll(ctx, host, done, &poller.Options{Timeout: remaining})
 }

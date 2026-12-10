@@ -19,7 +19,6 @@ import (
 	"time"
 
 	core "k8s.io/api/core/v1"
-	apiErrors "k8s.io/apimachinery/pkg/api/errors"
 
 	log "github.com/altinity/clickhouse-operator/pkg/announcer"
 	api "github.com/altinity/clickhouse-operator/pkg/apis/clickhouse.altinity.com/v1"
@@ -174,15 +173,6 @@ func podIsStarting(pod *core.Pod) bool {
 		return status.Started == nil || !*status.Started
 	}
 	return true
-}
-
-// shouldDeferForceRestart also protects the pod when its current state cannot
-// be determined. A confirmed missing pod is safe to recover through the STS.
-func shouldDeferForceRestart(pod *core.Pod, err error) bool {
-	if err != nil {
-		return !apiErrors.IsNotFound(err)
-	}
-	return pod == nil || podIsStarting(pod)
 }
 
 func (w *worker) isPodStarted(ctx context.Context, host *api.Host) bool {
