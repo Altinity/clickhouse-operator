@@ -12737,6 +12737,50 @@ def test_030019(self):
     """
     acvp_smoke("metrics-exporter", "./cmd/metrics_exporter")
 
+@TestScenario
+@Tags("HEAVY")
+@Name("test_010090. Startup probe budget protects configuration restart")
+def test_010090(self):
+    """A 90s startup exceeds the operator's 60s wait but not its 300s probe.
+    Preserve the same Pod across an external restart and a config-only restart.
+    """
+    create_shell_namespace_clickhouse_template()
+    chi = "test-090-startup-budget"
+    pod = f"chi-{chi}-default-0-0-0"
+    container = "clickhouse-pod"
+    try:
+        util.apply_operator_config("manifests/chopconf/test-044-chopconf.yaml")
+
+        with Given("Slow ClickHouse with a longer explicit startup probe"):
+            kubectl.create_and_check(
+                manifest="manifests/chi/test-090-startup-budget.yaml",
+                check={"pod_count": 1, "chi_status": "Completed", "do_not_delete": 1},
+            )
+            uid = kubectl.get_field("pod", pod, ".metadata.uid")
+            restarts = kubectl.get_container_restart_count(pod, container)
+            assert restarts == 0, error("initial startup must not be interrupted")
+
+        with When("A configuration restart is requested during an external restart"):
+            clickhouse.query_with_error(chi, "SYSTEM SHUTDOWN", host=pod)
+            kubectl.wait_field("pod", pod, ".status.containerStatuses[0].started", "false")
+            patch = {"spec": {"restart": "RollingUpdate", "configuration": {
+                "settings": {"max_concurrent_queries": "101"},
+            }}}
+            kubectl.launch(f"patch chi {chi} --type=merge -p {shlex.quote(json.dumps(patch))}")
+            kubectl.wait_chi_status(chi, "InProgress")
+            kubectl.wait_chi_status(chi, "Completed", retries=25)
+
+        with Then("The original Pod survived and the requested setting is applied"):
+            assert kubectl.get_field("pod", pod, ".metadata.uid") == uid, error("startup was interrupted by Pod recreation")
+            assert kubectl.get_container_restart_count(pod, container) == restarts + 2, error(
+                "expected one external restart and one configuration restart"
+            )
+            value = clickhouse.query(chi, "SELECT value FROM system.server_settings WHERE name='max_concurrent_queries'", host=pod)
+            assert str(value).strip() == "101", error(value)
+    finally:
+        delete_test_namespace()
+
+
 def cleanup_chis(self):
     with Given("Cleanup CHIs"):
         ns = kubectl.get("ns", name="", ns="--all-namespaces", ok_to_fail=True)
