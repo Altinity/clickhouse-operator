@@ -12,8 +12,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 * **Metrics exporter now fails startup when an HTTP endpoint cannot bind.** If the metrics or CHI-list listener cannot open, the exporter reports an error and exits instead of running without metrics, allowing Kubernetes to restart it. by [@loglapa](https://github.com/loglapa) in [#2187](https://github.com/Altinity/clickhouse-operator/pull/2187). Addresses [#2178](https://github.com/Altinity/clickhouse-operator/issues/2178)
 
-* **Generated OperatorHub CRD manifests no longer fail YAML lint due to trailing whitespace.** Cleaned up `ClickHouseOperatorConfiguration` schema descriptions so generated catalog bundles pass validation. by [@Slach](https://github.com/Slach) in [#2193](https://github.com/Altinity/clickhouse-operator/pull/2193)
-
 ## [0.28.0](https://github.com/Altinity/clickhouse-operator/compare/release-0.27.4...0.28.0)
 
 ### Added
