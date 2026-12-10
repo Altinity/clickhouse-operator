@@ -21,7 +21,9 @@ import (
 	"strings"
 
 	"github.com/MakeNowJust/heredoc"
+	"k8s.io/utils/ptr"
 
+	api "github.com/altinity/clickhouse-operator/pkg/apis/clickhouse.altinity.com/v1"
 	"github.com/altinity/clickhouse-operator/pkg/model/clickhouse"
 	"github.com/altinity/clickhouse-operator/pkg/util"
 )
@@ -38,7 +40,7 @@ const (
 
 	// Columns: metric, value, description, type, key. The key is the element of a key-value
 	// asynchronous metric (a CPU core, a block device, a network interface...) and is empty otherwise.
-	queryMetricsSQLTemplate = `
+	queryMetricsTablesSQLTemplate = `
     	SELECT
         	concat('metric.', metric) AS metric,
         	toString(value)           AS value,
@@ -46,9 +48,9 @@ const (
         	'gauge'                   AS type,
         	''                        AS key
     	FROM %s
-	    UNION ALL
-%s
-	    UNION ALL
+`
+
+	queryEventsSQL = `
 	    SELECT
 	        concat('event.', event)   AS metric,
 	        toString(value)           AS value,
@@ -56,7 +58,9 @@ const (
 	        'counter'                 AS type,
 	        ''                        AS key
 	    FROM system.events
-	    UNION ALL
+`
+
+	queryCalculatedMetricsSQL = `
 	    SELECT
 	        'metric.MemoryDictionaryBytesAllocated'  AS metric,
 	        toString(sum(bytes_allocated))           AS value,
@@ -91,19 +95,22 @@ const (
         GROUP BY name
 	`
 	queryAsyncMetricsLegacySQL = `
+
 	    SELECT
 	        concat('metric.', metric) AS metric,
 	        toString(value)           AS value,
 	        ''                        AS description,
 	        'gauge'                   AS type,
 	        ''                        AS key
-	    FROM system.asynchronous_metrics`
+	    FROM system.asynchronous_metrics
+`
 
 	// ClickHouse 26.8+ publishes the per CPU core, block device, network interface and similar metrics
 	// as a single key-value metric: its metric and value columns hold only a NaN placeholder and the
 	// values are in the key_values map. Scalar metrics, and the numbered legacy ones published by
 	// asynchronous_metrics_key_values_mode = legacy_names|both, have an empty map.
 	queryAsyncMetricsKeyValuesSQL = `
+
 	    SELECT
 	        concat('metric.', metric) AS metric,
 	        toString(value)           AS value,
@@ -120,7 +127,8 @@ const (
 	        'gauge'                   AS type,
 	        kv.1                      AS key
 	    FROM system.asynchronous_metrics
-	    ARRAY JOIN key_values AS kv`
+	    ARRAY JOIN key_values AS kv
+`
 
 	queryAsyncMetricsHasKeyValuesSQL = `
 	    SELECT count()
@@ -183,6 +191,7 @@ const (
 type MetricsFetcher struct {
 	connectionParams *clickhouse.EndpointConnectionParams
 	tablesRegexp     string
+	sources          api.OperatorConfigMetricsSources
 	// Used to filter system-metric names while fetching metrics. Nil means keep all.
 	metricsFilter MetricsFilter
 	// Remembers per host whether the key_values column exists. Nil means probe on every fetch.
@@ -201,6 +210,12 @@ func NewMetricsFetcher(
 		tablesRegexp:     tablesRegexp,
 		metricsFilter:    metricsFilter,
 	}
+}
+
+// WithSources configures which system metrics to mirror.
+func (f *MetricsFetcher) WithSources(sources api.OperatorConfigMetricsSources) *MetricsFetcher {
+	f.sources = sources
+	return f
 }
 
 // WithKeyValuesCache makes the fetcher remember, under the given host, whether the server has
@@ -227,15 +242,24 @@ func (f *MetricsFetcher) buildMetricsTableSource() string {
 	return fmt.Sprintf("merge('system','%s')", f.tablesRegexp)
 }
 
-// buildMetricsSQL renders the metrics-fetch SQL by substituting the table-source
-// clause into queryMetricsSQLTemplate. Symmetric with buildMetricsTableSource:
-// one helper picks WHICH tables to read, this one assembles the full query.
+// buildMetricsSQL joins the enabled mirror queries and the calculated metrics query.
 func (f *MetricsFetcher) buildMetricsSQL(hasKeyValues bool) string {
-	asyncMetricsSQL := queryAsyncMetricsLegacySQL
-	if hasKeyValues {
-		asyncMetricsSQL = queryAsyncMetricsKeyValuesSQL
+	queries := make([]string, 0, 4)
+	if ptr.Deref(f.sources.Metrics, true) {
+		queries = append(queries, fmt.Sprintf(queryMetricsTablesSQLTemplate, f.buildMetricsTableSource()))
 	}
-	return fmt.Sprintf(queryMetricsSQLTemplate, f.buildMetricsTableSource(), asyncMetricsSQL)
+	if ptr.Deref(f.sources.AsynchronousMetrics, true) {
+		asyncMetricsSQL := queryAsyncMetricsLegacySQL
+		if hasKeyValues {
+			asyncMetricsSQL = queryAsyncMetricsKeyValuesSQL
+		}
+		queries = append(queries, asyncMetricsSQL)
+	}
+	if ptr.Deref(f.sources.Events, true) {
+		queries = append(queries, queryEventsSQL)
+	}
+	queries = append(queries, queryCalculatedMetricsSQL)
+	return strings.Join(queries, "\t    UNION ALL")
 }
 
 // hasAsyncMetricsKeyValues tells whether system.asynchronous_metrics has the key_values column (ClickHouse 26.8+).
@@ -274,9 +298,10 @@ func (f *MetricsFetcher) hasAsyncMetricsKeyValues(ctx context.Context) bool {
 // as a scalar row, which then wins.
 func (f *MetricsFetcher) getClickHouseQueryMetrics(ctx context.Context) (Table, error) {
 	rows := newMetricsRows(f)
+	hasKeyValues := ptr.Deref(f.sources.AsynchronousMetrics, true) && f.hasAsyncMetricsKeyValues(ctx)
 	_, err := f.clickHouseQueryScanRows(
 		ctx,
-		f.buildMetricsSQL(f.hasAsyncMetricsKeyValues(ctx)),
+		f.buildMetricsSQL(hasKeyValues),
 		func(sqlRows *sql.Rows, _ *Table) error {
 			var metric, value, description, _type, key string
 			if err := sqlRows.Scan(&metric, &value, &description, &_type, &key); err == nil {

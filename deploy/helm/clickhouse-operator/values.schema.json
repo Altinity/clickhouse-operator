@@ -416,6 +416,20 @@
                                                     "type": "array"
                                                 }
                                             }
+                                        },
+                                        "sources": {
+                                            "type": "object",
+                                            "properties": {
+                                                "asynchronousMetrics": {
+                                                    "type": "boolean"
+                                                },
+                                                "events": {
+                                                    "type": "boolean"
+                                                },
+                                                "metrics": {
+                                                    "type": "boolean"
+                                                }
+                                            }
                                         }
                                     }
                                 },

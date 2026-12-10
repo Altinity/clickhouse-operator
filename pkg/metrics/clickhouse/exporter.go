@@ -142,7 +142,7 @@ func (e *Exporter) newHostFetcher(cluster *metrics.WatchedCluster, host *metrics
 		clusterConnectionParams.NewEndpointConnectionParams(host.Hostname),
 		chop.Config().ClickHouse.Metrics.TablesRegexp,
 		e.metricsFilter,
-	).WithKeyValuesCache(e.asyncKeyValues, host.Hostname)
+	).WithSources(chop.Config().Metrics.Sources).WithKeyValuesCache(e.asyncKeyValues, host.Hostname)
 }
 
 // DiscoveryWatchedCHIs discovers all ClickHouseInstallation objects available for monitoring and adds them to watched list

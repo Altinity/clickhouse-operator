@@ -764,9 +764,8 @@ spec:
   ##
   ## Metrics management section
   ##
-  ## Note: this section governs labels the operator ATTACHES to the metrics it
-  ## exports. Settings for reading metrics OUT of ClickHouse live under
-  ## `clickhouse.metrics` above - the two are deliberately distinct.
+  ## This section controls exported metric labels and which sources are mirrored.
+  ## See `clickhouse.metrics` above for table selection, filters, and timeouts.
   ##
   ################################################
   metrics:
@@ -774,6 +773,11 @@ spec:
       # Labels to omit from exported operator metrics. Empty list exports all of them.
       # Use it to drop high-cardinality labels that inflate the metrics store.
       exclude: []
+    sources:
+      # Each source defaults to true when omitted.
+      metrics: true
+      asynchronousMetrics: true
+      events: true
 
   ################################################
   ##

@@ -4657,6 +4657,19 @@ spec:
                             When adding labels to a metric exclude labels with names from the following list
                           items:
                             type: string
+                    sources:
+                      type: object
+                      description: "Controls which ClickHouse system tables the metrics exporter mirrors"
+                      properties:
+                        metrics:
+                          type: boolean
+                          description: "Mirror tables selected by clickhouse.metrics.tablesRegexp. If omitted from the merged operator configuration, defaults to true."
+                        asynchronousMetrics:
+                          type: boolean
+                          description: "Mirror system.asynchronous_metrics. If omitted from the merged operator configuration, defaults to true."
+                        events:
+                          type: boolean
+                          description: "Mirror system.events. If omitted from the merged operator configuration, defaults to true."
                 status:
                   type: object
                   description: "defines status options"
@@ -8830,6 +8843,13 @@ data:
     metrics:
       labels:
         exclude: []
+      sources:
+        # Mirror the system tables selected by clickhouse.metrics.tablesRegexp.
+        metrics: true
+        # Mirror system.asynchronous_metrics.
+        asynchronousMetrics: true
+        # Mirror system.events.
+        events: true
     
     ################################################
     ##

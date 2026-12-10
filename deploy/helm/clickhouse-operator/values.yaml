@@ -976,6 +976,13 @@ configs:
       metrics:
         labels:
           exclude: []
+        sources:
+          # Mirror the system tables selected by clickhouse.metrics.tablesRegexp.
+          metrics: true
+          # Mirror system.asynchronous_metrics.
+          asynchronousMetrics: true
+          # Mirror system.events.
+          events: true
       ################################################
       ##
       ## Status management section
