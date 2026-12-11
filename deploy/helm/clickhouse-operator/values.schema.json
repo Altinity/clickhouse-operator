@@ -554,6 +554,15 @@
                                                     }
                                                 }
                                             }
+                                        },
+                                        "delete": {
+                                            "type": "object",
+                                            "properties": {
+                                                "onCRDCheckFailure": {
+                                                    "type": "string",
+                                                    "enum": ["", "purge", "Purge", "retain", "Retain"]
+                                                }
+                                            }
                                         }
                                     }
                                 },

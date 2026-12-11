@@ -3702,6 +3702,80 @@ def test_010029(self):
 
 
 @TestScenario
+@Name("test_010090. CHI deletion without RBAC to get CRDs follows reconcile.delete.onCRDCheckFailure")
+@Tags("NO_PARALLEL")
+def test_010090(self):
+    """Verify CHI deletion when the operator can not read the CHI CRD.
+
+    The operator reads the CRD on CHI deletion to tell a regular CHI delete from a CRD delete
+    cascading to all CHIs. Without RBAC to get CRDs it falls back to reconcile.delete.onCRDCheckFailure:
+      retain           — child resources are kept
+      purge (default)  — child resources are deleted
+    NO_PARALLEL: the operator ClusterRole is shared by all tests.
+    """
+    create_shell_namespace_clickhouse_template()
+
+    operator_namespace = current().context.operator_namespace
+    cluster_role = f"clickhouse-operator-{operator_namespace}"
+    crd_rule = None
+
+    chopconf_file = "manifests/chopconf/test-010090-crd-check-retain.yaml"
+    manifest = "manifests/chi/test-010090.yaml"
+    chi = yaml_manifest.get_name(util.get_full_path(manifest))
+    chi_label = f"-l clickhouse.altinity.com/chi={chi}"
+    no_objects = {"statefulset": 0, "pod": 0, "service": 0}
+
+    try:
+        with Given("Operator ClusterRole without the rule to get CRDs"):
+            rules = json.loads(kubectl.launch(f"get clusterrole {cluster_role} -o json"))["rules"]
+            idx = next(i for i, r in enumerate(rules) if "customresourcedefinitions" in r.get("resources", []))
+            crd_rule = rules[idx]
+            patch = json.dumps([{"op": "remove", "path": f"/rules/{idx}"}])
+            kubectl.launch(f"patch clusterrole {cluster_role} --type=json -p {shlex.quote(patch)}")
+
+        with And("reconcile.delete.onCRDCheckFailure is retain"):
+            util.apply_operator_config(chopconf_file)
+
+        with When("I create and delete CHI"):
+            kubectl.create_and_check(manifest, check={"pod_count": 1, "do_not_delete": 1})
+            objects = kubectl.count_objects(label=chi_label)
+            operator_pod = kubectl.get_operator_pod(ns=operator_namespace)
+            kubectl.launch(f"delete chi {chi}", ns=self.context.test_namespace)
+            kubectl.wait_object("chi", chi, count=0)
+
+            with Then("CHI child resources SHOULD NOT be deleted"):
+                assert kubectl.count_objects(label=chi_label) == objects, error()
+
+            with And("Operator should log that the CRD can not be read"):
+                logs = kubectl.launch(f"logs {operator_pod} -c clickhouse-operator", ns=operator_namespace)
+                assert "reconcile.delete.onCRDCheckFailure is retain" in logs, error()
+
+        with Then("I clean up retained child resources"):
+            kubectl.launch(f"delete sts,svc,cm,pvc {chi_label}", ns=self.context.test_namespace)
+            kubectl.wait_objects(chi, no_objects)
+
+        with When("reconcile.delete.onCRDCheckFailure is default purge"):
+            kubectl.delete(util.get_full_path(chopconf_file, lookup_in_host=False), operator_namespace)
+            util.restart_operator()
+
+            with And("I create and delete CHI"):
+                kubectl.create_and_check(manifest, check={"pod_count": 1, "do_not_delete": 1})
+                kubectl.launch(f"delete chi {chi}", ns=self.context.test_namespace)
+                kubectl.wait_object("chi", chi, count=0)
+
+            with Then("CHI child resources SHOULD be deleted"):
+                kubectl.wait_objects(chi, no_objects)
+    finally:
+        with Finally("I restore the operator ClusterRole and configuration"):
+            if crd_rule is not None:
+                patch = json.dumps([{"op": "add", "path": "/rules/-", "value": crd_rule}])
+                kubectl.launch(f"patch clusterrole {cluster_role} --type=json -p {shlex.quote(patch)}")
+            kubectl.delete(util.get_full_path(chopconf_file, lookup_in_host=False), operator_namespace, ok_to_fail=True)
+            util.restart_operator()
+            delete_test_namespace()
+
+
+@TestScenario
 @Name("test_090099. Test CRD deletion. Should be executed at the end")
 @Tags("NO_PARALLEL")
 def test_090099(self):
