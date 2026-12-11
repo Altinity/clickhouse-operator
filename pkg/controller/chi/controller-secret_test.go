@@ -218,7 +218,7 @@ func TestBackupSecretDeletionReconcilesOwner(t *testing.T) {
 			}
 			c.initQueues()
 			client := kubeFake.NewSimpleClientset(secret, sentinelSecret)
-			factory := NewInformerFactoryForCHOPGeneratedObjects(client, 0)
+			factory := NewInformerFactoryForCHOPGeneratedObjects(client, 0, meta.NamespaceAll)
 			chopFactory := func() chopInformers.SharedInformerFactory {
 				return chopInformers.NewSharedInformerFactory(chopFake.NewSimpleClientset(), 0)
 			}
@@ -329,7 +329,7 @@ func TestBackupSecretRotationReconcilesOwner(t *testing.T) {
 			}
 			c.initQueues()
 			client := kubeFake.NewSimpleClientset(secret.DeepCopy(), sentinelSecret.DeepCopy())
-			factory := NewInformerFactoryForCHOPGeneratedObjects(client, 0)
+			factory := NewInformerFactoryForCHOPGeneratedObjects(client, 0, meta.NamespaceAll)
 			chopFactory := func() chopInformers.SharedInformerFactory {
 				return chopInformers.NewSharedInformerFactory(chopFake.NewSimpleClientset(), 0)
 			}

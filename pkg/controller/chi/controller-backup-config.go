@@ -382,18 +382,18 @@ func (c *Controller) StartBackupConfigSync(ctx context.Context) {
 // installations may then take longer than the sync period, which only makes the next pass start later.
 func (c *Controller) syncBackupConfigs(ctx context.Context, announcer a.Announcer) {
 	listCtx, cancel := context.WithTimeout(ctx, backupConfigSyncListTimeout)
-	list, err := c.chopClient.ClickhouseV1().ClickHouseInstallations(chop.Config().GetInformerNamespace()).List(listCtx, meta.ListOptions{})
+	items, err := c.listWatchedCHIs(listCtx)
 	cancel()
 	if err != nil {
 		log.V(1).Warning("Unable to list installations to sync backup configuration Secrets err: %v", err)
 		return
 	}
-	c.backupConfigProblems.retain(list.Items)
-	for i := range list.Items {
+	c.backupConfigProblems.retain(items)
+	for i := range items {
 		if ctx.Err() != nil {
 			return
 		}
-		item := &list.Items[i]
+		item := &items[i]
 		if !chop.Config().IsNamespaceWatched(item.GetNamespace()) || !item.GetDeletionTimestamp().IsZero() || item.Spec.Suspend.Value() {
 			continue
 		}
