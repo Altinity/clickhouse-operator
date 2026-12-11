@@ -19,6 +19,7 @@ import (
 	"time"
 
 	core "k8s.io/api/core/v1"
+	apiErrors "k8s.io/apimachinery/pkg/api/errors"
 
 	log "github.com/altinity/clickhouse-operator/pkg/announcer"
 	api "github.com/altinity/clickhouse-operator/pkg/apis/clickhouse.altinity.com/v1"
@@ -27,6 +28,7 @@ import (
 	"github.com/altinity/clickhouse-operator/pkg/chop"
 	"github.com/altinity/clickhouse-operator/pkg/interfaces"
 	"github.com/altinity/clickhouse-operator/pkg/model/chi/config"
+	chiCreator "github.com/altinity/clickhouse-operator/pkg/model/chi/creator"
 	commonConfig "github.com/altinity/clickhouse-operator/pkg/model/common/config"
 	"github.com/altinity/clickhouse-operator/pkg/model/k8s"
 	"github.com/altinity/clickhouse-operator/pkg/util"
@@ -140,6 +142,45 @@ func podIsInKubeletFailureMode(pod *core.Pod) bool {
 		}
 	}
 	return false
+}
+
+// podStartupBlocksForceRestart protects the ClickHouse container while its
+// startup probe is pending. A sidecar, a known kubelet failure or a terminated
+// pod must not block the existing ClickHouse recovery path.
+func podStartupBlocksForceRestart(pod *core.Pod, err error) bool {
+	if err != nil {
+		return !apiErrors.IsNotFound(err)
+	}
+	if pod == nil {
+		return true // unknown state, not evidence that it is safe to restart
+	}
+	if podIsTerminating(pod) || pod.Status.Phase == core.PodFailed || pod.Status.Phase == core.PodSucceeded {
+		return false
+	}
+	container, ok := chiCreator.PodSpecContainerGetClickHouse(&pod.Spec)
+	if !ok || container == nil || container.StartupProbe == nil {
+		return false
+	}
+	for _, status := range pod.Status.ContainerStatuses {
+		if status.Name != container.Name {
+			continue
+		}
+		if status.State.Terminated != nil {
+			return false
+		}
+		if status.State.Waiting != nil {
+			if _, failed := kubeletDrivenWaitingReasons[status.State.Waiting.Reason]; failed {
+				return false
+			}
+		}
+		return status.Started == nil || !*status.Started
+	}
+	return true // the kubelet has not published the container status yet
+}
+
+func (w *worker) hostStartupBlocksForceRestart(ctx context.Context, host *api.Host) bool {
+	pod, err := w.c.kube.Pod().Get(ctx, host)
+	return podStartupBlocksForceRestart(pod, err)
 }
 
 func (w *worker) isPodStarted(ctx context.Context, host *api.Host) bool {

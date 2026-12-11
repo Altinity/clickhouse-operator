@@ -34,6 +34,7 @@ import (
 	"github.com/altinity/clickhouse-operator/pkg/controller/chi/metrics"
 	"github.com/altinity/clickhouse-operator/pkg/controller/common"
 	a "github.com/altinity/clickhouse-operator/pkg/controller/common/announcer"
+	"github.com/altinity/clickhouse-operator/pkg/controller/common/poller/domain"
 	"github.com/altinity/clickhouse-operator/pkg/controller/common/statefulset"
 	"github.com/altinity/clickhouse-operator/pkg/controller/common/storage"
 	"github.com/altinity/clickhouse-operator/pkg/interfaces"
@@ -722,7 +723,9 @@ func (w *worker) reconcileHostStatefulSet(ctx context.Context, host *api.Host, o
 			w.a.V(1).M(host).F().Info("Pod template changed - skipping software restart; StatefulSet rollout will restart the pod. Host: %s", host.GetName())
 		} else {
 			w.a.V(1).M(host).F().Info("Reconcile host STS force restart: %s", host.GetName())
-			_ = w.hostForceRestart(ctx, host, opts)
+			if err := w.hostForceRestart(ctx, host, opts); err != nil {
+				return err
+			}
 			// hostForceRestart's fallback path (hostScaleDown) overwrites DesiredStatefulSet
 			// with a shutdown spec via PrepareHostStatefulSetWithStatus(host, true). If we
 			// don't reset it back to the normal desired spec, the main ReconcileStatefulSet
@@ -843,6 +846,28 @@ func sameVolumeMounts(cur, desired []core.VolumeMount) bool {
 }
 
 func (w *worker) hostForceRestart(ctx context.Context, host *api.Host, opts *statefulset.ReconcileOptions) error {
+	// #2053: SYSTEM SHUTDOWN cannot succeed while ClickHouse is still loading
+	// metadata. Wait with the ordinary reconciliation timeout before attempting
+	// it. Do not turn an expired wait into permission to destroy the pod.
+	if !host.IsStopped() && w.hostStartupBlocksForceRestart(ctx, host) {
+		w.a.V(1).M(host).F().Info("Waiting for ClickHouse startup before force restart")
+		err := domain.PollHost(ctx, host, func(ctx context.Context, host *api.Host) bool {
+			return !w.hostStartupBlocksForceRestart(ctx, host)
+		})
+		if err != nil || ctx.Err() != nil || w.hostStartupBlocksForceRestart(ctx, host) {
+			w.a.V(1).M(host).F().Warning("Deferring force restart: ClickHouse startup has not settled")
+			return common.ErrCRUDDeferred
+		}
+		// A restart requested only by sustained-NotReady recovery may no
+		// longer be needed if the host became healthy while we waited.
+		if !w.shouldForceRestartHost(ctx, host) {
+			return nil
+		}
+	}
+	if ctx.Err() != nil {
+		return common.ErrCRUDDeferred
+	}
+
 	w.a.V(1).M(host).F().Info("Reconcile host. Force restart: %s", host.GetName())
 
 	// A sustained-NotReady pod won't be healed by an in-place software restart: the
@@ -853,6 +878,12 @@ func (w *worker) hostForceRestart(ctx context.Context, host *api.Host, opts *sta
 		w.isPodSustainedNotReady(ctx, host, chop.Config().CompletedOnPodNotReadyThreshold())
 
 	if host.IsStopped() || stuckNotReady || (w.hostSoftwareRestart(ctx, host) != nil) {
+		// Shutdown may have succeeded and a new container may already be
+		// starting. A failed wait is not a reason to kill that container.
+		if ctx.Err() != nil || (!host.IsStopped() && w.hostStartupBlocksForceRestart(ctx, host)) {
+			w.a.V(1).M(host).F().Warning("Deferring scale-down: ClickHouse startup has not settled")
+			return common.ErrCRUDDeferred
+		}
 		_ = w.hostScaleDown(ctx, host, opts)
 	}
 
