@@ -58,26 +58,28 @@ func (c *Controller) StartCHKWatcher(ctx context.Context) {
 		return
 	}
 
-	ns := chop.Config().GetInformerNamespace()
-	listWatcher := &cache.ListWatch{
-		ListFunc: func(options meta.ListOptions) (runtime.Object, error) {
-			return c.dynamicClient.Resource(chkGVR).Namespace(ns).List(ctx, options)
-		},
-		WatchFunc: func(options meta.ListOptions) (watch.Interface, error) {
-			return c.dynamicClient.Resource(chkGVR).Namespace(ns).Watch(ctx, options)
-		},
-	}
-
-	_, informer := cache.NewInformer(listWatcher, &unstructured.Unstructured{}, chkWatcherResyncPeriod,
-		cache.ResourceEventHandlerFuncs{
-			UpdateFunc: func(old, new interface{}) {
-				c.onCHKUpdate(old, new)
+	// One informer per watched namespace, or a single cluster-wide one - see GetInformerNamespaces
+	for _, ns := range chop.Config().GetInformerNamespaces() {
+		listWatcher := &cache.ListWatch{
+			ListFunc: func(options meta.ListOptions) (runtime.Object, error) {
+				return c.dynamicClient.Resource(chkGVR).Namespace(ns).List(ctx, options)
 			},
-		},
-	)
+			WatchFunc: func(options meta.ListOptions) (watch.Interface, error) {
+				return c.dynamicClient.Resource(chkGVR).Namespace(ns).Watch(ctx, options)
+			},
+		}
 
-	log.V(1).Info("Starting CHK watcher for keeper resource changes")
-	go informer.Run(ctx.Done())
+		_, informer := cache.NewInformer(listWatcher, &unstructured.Unstructured{}, chkWatcherResyncPeriod,
+			cache.ResourceEventHandlerFuncs{
+				UpdateFunc: func(old, new interface{}) {
+					c.onCHKUpdate(old, new)
+				},
+			},
+		)
+
+		log.V(1).Info("Starting CHK watcher for keeper resource changes, namespace: %q", ns)
+		go informer.Run(ctx.Done())
+	}
 }
 
 // isKeeperWatchEnabled checks if the CHK watch is configured.
@@ -131,8 +133,8 @@ func getUnstructuredStatus(obj *unstructured.Unstructured) string {
 //
 // Cross-namespace note: a CHI can reference a CHK in a different namespace via
 // `spec.configuration.zookeeper.keeper.namespace`. Listing only the CHK's own namespace
-// would miss such CHIs, so we list across the operator's watch scope (same namespace the
-// CHK informer runs in — cluster-wide for NamespaceAll, or a single namespace otherwise).
+// would miss such CHIs, so we list across the operator's watch scope (same namespaces the
+// CHK informers run in — cluster-wide for NamespaceAll, or each watched namespace otherwise).
 func (c *Controller) enqueueDependentCHIs(chkNamespace, chkName string) {
 	// Bound the worst-case under API-server slowness. The watcher is informer-
 	// driven and has no shutdown context plumbed through, so we cap here rather
@@ -140,23 +142,19 @@ func (c *Controller) enqueueDependentCHIs(chkNamespace, chkName string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	// We'll fetch all CHIs in the namespace the operator watches with the informer.
+	// We'll fetch all CHIs in the namespaces the operator watches with the informers.
 	// The informer may watch namespaces that are not watched by the operator - regexp may play this trick.
 	// So we need to fetch all CHIs, even those that may be located in namespaces not watched by the operator.
 	// Filtered below via IsNamespaceWatched before enqueueing.
-	watchNs := chop.Config().GetInformerNamespace()
-	chiList, err := c.chopClient.ClickhouseV1().ClickHouseInstallations(watchNs).List(
-		ctx,
-		meta.ListOptions{},
-	)
+	chis, err := c.listWatchedCHIs(ctx)
 	if err != nil {
-		log.V(1).Info("Failed to list CHIs (watch ns=%q) for CHK %s/%s: %v", watchNs, chkNamespace, chkName, err)
+		log.V(1).Info("Failed to list CHIs for CHK %s/%s: %v", chkNamespace, chkName, err)
 		return
 	}
 
 	// Iterate over all CHIs and filter out those that do not reference the given CHK.
-	for i := range chiList.Items {
-		chi := &chiList.Items[i]
+	for i := range chis {
+		chi := &chis[i]
 
 		// Filter out CHIs in namespaces the operator doesn't actually watch.
 		// The List above may surface namespaces beyond the watch scope when

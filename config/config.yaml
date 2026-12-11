@@ -11,7 +11,7 @@
 #   CH_PASSWORD_PLAIN=
 #   CH_CREDENTIALS_SECRET_NAMESPACE=
 #   CH_CREDENTIALS_SECRET_NAME=clickhouse-operator
-#   VERBOSITY=1
+#   VERBOSITY=2
 
 ################################################
 ##
@@ -22,6 +22,9 @@ watch:
   # Namespaces where clickhouse-operator watches for events.
   # Concurrently running operators should watch on different namespaces.
   # `include` and `exclude` accept literal namespace names or regexp patterns.
+  # When every `include` entry is a literal name, names match exactly and each namespace
+  # is watched on its own, so a Role in each of them is all the access the operator needs.
+  # A regexp in `include` (or an empty one) watches the whole cluster.
   # Empty `include` watches the operator's own namespace (or all namespaces when
   # the operator runs in `kube-system`); use [".*"] to force watch-all elsewhere.
   # Empty `exclude` matches none. `exclude` is applied after `include`.
@@ -718,7 +721,7 @@ backup:
 logger:
   logtostderr: "true"
   alsologtostderr: "false"
-  v: "1"
+  v: "2"
   stderrthreshold: ""
   vmodule: ""
   log_backtrace_at: ""

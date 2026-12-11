@@ -1818,7 +1818,6 @@ func (c *OperatorConfig) CompletedOnPodNotReadyThreshold() time.Duration {
 }
 
 // IsNamespaceWatched returns whether specified namespace is in a list of watched
-// TODO unify with GetInformerNamespace
 func (c *OperatorConfig) IsNamespaceWatched(namespace string) bool {
 	return c.isNamespaceIncluded(namespace) && !c.isNamespaceExcluded(namespace)
 }
@@ -1828,6 +1827,11 @@ func (c *OperatorConfig) isNamespaceIncluded(namespace string) bool {
 	// In case no included namespaces specified - consider all namespaces included
 	case !c.Watch.Namespaces.Include.HasValue():
 		return true
+
+	// In case all included namespaces are names - consider included only an exact match.
+	// These are the namespaces the informers watch, see GetInformerNamespaces.
+	case c.isWatchListedByName():
+		return c.Watch.Namespaces.Include.Has(namespace)
 
 	// In case matches any included namespaces regexp specified - consider it included
 	case c.Watch.Namespaces.Include.Match(namespace):
@@ -1855,32 +1859,41 @@ func (c *OperatorConfig) isNamespaceExcluded(namespace string) bool {
 	}
 }
 
-// GetInformerNamespace is a TODO stub
-// Namespace where informers would watch notifications from
-// The thing is that InformerFactory can accept only one parameter as watched namespace,
-// be it explicitly specified namespace or empty line for "all namespaces".
-// That's what conflicts with CHOp's approach to 'specify list of namespaces to watch in', having
-// slice of namespaces (CHOp's approach) incompatible with "one namespace name" approach
-// TODO unify with IsNamespaceWatched
-// TODO unify approaches to multiple namespaces support
-func (c *OperatorConfig) GetInformerNamespace() string {
-	// Namespace where informers would watch notifications from
-	namespace := meta.NamespaceAll
+// namespaceNameRegexp matches a namespace name (RFC 1123 DNS label) as opposed to a regexp of names
+var namespaceNameRegexp = regexp.MustCompile("^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
 
-	if c.Watch.Namespaces.Include.Len() == 1 {
-		// We have exactly one watch namespace specified
-		// This scenario is implemented in go-client
-		// In any other case, just keep metav1.NamespaceAll
-
-		// This contradicts current implementation of multiple namespaces in config's watchNamespaces field,
-		// but k8s has possibility to specify one/all namespaces only, no 'multiple namespaces' option
-		var labelRegexp = regexp.MustCompile("^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
-		if labelRegexp.MatchString(c.Watch.Namespaces.Include.First()) {
-			namespace = c.Watch.Namespaces.Include.First()
+// isWatchListedByName tells whether the included namespaces are a non-empty list of names, none a regexp,
+// so they can be watched one by one.
+func (c *OperatorConfig) isWatchListedByName() bool {
+	if !c.Watch.Namespaces.Include.HasValue() {
+		return false
+	}
+	for _, namespace := range c.Watch.Namespaces.Include.Value() {
+		if !namespaceNameRegexp.MatchString(namespace) {
+			return false
 		}
 	}
+	return true
+}
 
-	return namespace
+// GetInformerNamespaces returns the namespaces informers and lists are to be scoped to, one by one.
+//
+// When the included namespaces are all names, these are returned less the excluded ones, so that the operator
+// needs access to these namespaces only. The list is empty when all of them are excluded. Otherwise - no included
+// namespaces or a regexp among them - it is []string{NamespaceAll}: the whole cluster is watched and every object
+// is filtered with IsNamespaceWatched.
+func (c *OperatorConfig) GetInformerNamespaces() []string {
+	if !c.isWatchListedByName() {
+		return []string{meta.NamespaceAll}
+	}
+	namespaces := []string{}
+	for _, namespace := range c.Watch.Namespaces.Include.Value() {
+		if c.isNamespaceExcluded(namespace) || slices.Contains(namespaces, namespace) {
+			continue
+		}
+		namespaces = append(namespaces, namespace)
+	}
+	return namespaces
 }
 
 // GetCacheNamespaces returns namespace list suitable for controller-runtime cache.Options.Namespaces.
@@ -1889,20 +1902,10 @@ func (c *OperatorConfig) GetInformerNamespace() string {
 // configured) the function falls back to []string{NamespaceAll} so the cache watches everything,
 // relying on the per-reconcile namespace guard in the controller.
 func (c *OperatorConfig) GetCacheNamespaces() []string {
-	if !c.Watch.Namespaces.Include.HasValue() {
+	if !c.isWatchListedByName() {
 		return []string{meta.NamespaceAll}
 	}
-	var labelRegexp = regexp.MustCompile("^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
-	namespaces := c.Watch.Namespaces.Include.Value()
-	result := make([]string, 0, len(namespaces))
-	for _, ns := range namespaces {
-		if !labelRegexp.MatchString(ns) {
-			// Contains a regexp pattern — can't enumerate exact namespaces, fall back to all
-			return []string{meta.NamespaceAll}
-		}
-		result = append(result, ns)
-	}
-	return result
+	return c.Watch.Namespaces.Include.Value()
 }
 
 // GetLogLevel gets logger level
