@@ -10597,6 +10597,118 @@ def test_010089(self):
             delete_test_namespace()
 
 
+def apply_json_manifest(obj, ns=None):
+    """Apply a manifest given as a dict through a file: the e2e shell is a tty, which cuts long command lines."""
+    import tempfile
+
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+        json.dump(obj, f)
+        path = f.name
+    try:
+        kubectl.apply(path, ns=ns)
+    finally:
+        os.unlink(path)
+
+
+@TestScenario
+@Name("test_010091. Operator watching namespaces listed by name needs Roles in these namespaces only")
+@Tags("NO_PARALLEL")
+def test_010091(self):
+    """Verify that the operator works with namespaced RBAC when watch.namespaces.include lists names.
+
+    The operator ClusterRoleBinding is replaced by Roles in two namespaces - the operator's own and
+    a second one - and WATCH_NAMESPACES lists both. Then:
+      - CHIs in both namespaces are reconciled;
+      - a CHI in a third namespace, not watched, is left alone;
+      - neither the operator nor the metrics exporter is refused anything, so nothing is listed or
+        watched cluster-wide.
+    No CHI is deleted here: the CHI deleter reads the cluster-scoped CRD, see test_010090.
+    NO_PARALLEL: the test changes the operator RBAC and Deployment.
+    """
+    create_shell_namespace_clickhouse_template()
+
+    operator_namespace = current().context.operator_namespace
+    ns_a = self.context.test_namespace
+    ns_b = f"{ns_a}-b"
+    ns_c = f"{ns_a}-c"
+    watched = [ns_a, ns_b]
+    binding_name = f"clickhouse-operator-{operator_namespace}"
+    binding = None
+
+    manifest = "manifests/chi/test-010091.yaml"
+    chi = yaml_manifest.get_name(util.get_full_path(manifest))
+    template = util.get_full_path(current().context.clickhouse_template, lookup_in_host=False)
+
+    try:
+        with Given("Namespaces of a watched and a not watched CHI"):
+            for ns in [ns_b, ns_c]:
+                util.create_namespace(ns)
+                kubectl.apply(template, ns=ns)
+
+        with And("Operator Roles in the watched namespaces instead of the ClusterRoleBinding"):
+            rules = json.loads(kubectl.launch(f"get clusterrole {binding_name} -o json"))["rules"]
+            for ns in watched:
+                role = {
+                    "apiVersion": "rbac.authorization.k8s.io/v1",
+                    "kind": "Role",
+                    "metadata": {"name": "clickhouse-operator-test-010091", "namespace": ns},
+                    "rules": rules,
+                }
+                role_binding = {
+                    "apiVersion": "rbac.authorization.k8s.io/v1",
+                    "kind": "RoleBinding",
+                    "metadata": {"name": "clickhouse-operator-test-010091", "namespace": ns},
+                    "roleRef": {
+                        "apiGroup": "rbac.authorization.k8s.io",
+                        "kind": "Role",
+                        "name": "clickhouse-operator-test-010091",
+                    },
+                    "subjects": [
+                        {"kind": "ServiceAccount", "name": "clickhouse-operator", "namespace": operator_namespace}
+                    ],
+                }
+                apply_json_manifest(role, ns)
+                apply_json_manifest(role_binding, ns)
+            binding = json.loads(kubectl.launch(f"get clusterrolebinding {binding_name} -o json"))
+            kubectl.launch(f"delete clusterrolebinding {binding_name}")
+
+        with And(f"Operator watching {watched}"):
+            kubectl.launch(
+                f"set env deployment/clickhouse-operator WATCH_NAMESPACES={','.join(watched)}",
+                ns=operator_namespace,
+            )
+            kubectl.launch("rollout status deployment.v1.apps/clickhouse-operator", ns=operator_namespace)
+
+        with When("I create the same CHI in every namespace"):
+            kubectl.apply_chi(util.get_full_path(manifest, False), ns=ns_c)
+            for ns in watched:
+                kubectl.create_and_check(manifest, check={"pod_count": 1, "do_not_delete": 1}, ns=ns)
+
+        with Then("CHI in the not watched namespace SHOULD NOT be reconciled"):
+            assert kubectl.get_field("chi", chi, ".status.status", ns=ns_c) in ["", "<none>"], error()
+            assert kubectl.get_count("sts", chi=chi, ns=ns_c) == 0, error()
+
+        with And("Operator and metrics exporter SHOULD NOT be refused access anywhere"):
+            operator_pod = kubectl.get_operator_pod(ns=operator_namespace)
+            for container in ["clickhouse-operator", "metrics-exporter"]:
+                logs = kubectl.launch(f"logs {operator_pod} -c {container}", ns=operator_namespace)
+                assert " is forbidden" not in logs, error(f"{container} was refused access")
+    finally:
+        with Finally("I restore the operator ClusterRoleBinding and Deployment"):
+            if binding is not None:
+                for key in ["resourceVersion", "uid", "creationTimestamp", "managedFields"]:
+                    binding["metadata"].pop(key, None)
+                apply_json_manifest(binding)
+            # Delete the CHI of the second namespace while the operator still watches it, so that its finalizer is
+            # removed and the namespace can go
+            kubectl.delete_chi(chi, ns=ns_b, ok_to_fail=True)
+            kubectl.launch("set env deployment/clickhouse-operator WATCH_NAMESPACES-", ns=operator_namespace)
+            kubectl.launch("rollout status deployment.v1.apps/clickhouse-operator", ns=operator_namespace)
+            for ns in [ns_b, ns_c]:
+                util.delete_namespace(ns, delete_chi=True)
+            delete_test_namespace()
+
+
 @TestScenario
 @Name("test_020000. Test Basic CHK functions")
 def test_020000(self):

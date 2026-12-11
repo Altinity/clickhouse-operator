@@ -88,9 +88,10 @@ type Controller struct {
 	// backupConfigProblems is what is wrong with the backup configuration Secrets as last warned about
 	backupConfigProblems backupConfigProblems
 
-	// chiLister lists ClickHouseInstallations so a source Secret change can
-	// find the CHIs that reference it. Nil in tests that do not watch Secrets.
-	chiLister chiListerV1.ClickHouseInstallationLister
+	// chiListers list ClickHouseInstallations so a source Secret change can
+	// find the CHIs that reference it, by informer namespace - NamespaceAll for
+	// a cluster-wide informer. Nil in tests that do not watch Secrets.
+	chiListers map[string]chiListerV1.ClickHouseInstallationLister
 }
 
 // NewController creates instance of Controller
@@ -100,8 +101,7 @@ func NewController(
 	kubeClient kube.Interface,
 	dynamicClient dynamic.Interface,
 	chopConfigInformerFactory chopInformers.SharedInformerFactory,
-	chopInformerFactory chopInformers.SharedInformerFactory,
-	kubeInformerFactory kubeInformers.SharedInformerFactory,
+	scopes []InformerScope,
 ) *Controller {
 
 	// Initializations
@@ -138,7 +138,10 @@ func NewController(
 		pvcDeleter:    volume.NewPVCDeleter(managers.NewNameManager(managers.NameManagerTypeClickHouse)),
 	}
 	controller.initQueues()
-	controller.addEventHandlers(chopConfigInformerFactory, chopInformerFactory, kubeInformerFactory)
+	controller.addEventHandlersChopConfig(chopConfigInformerFactory)
+	for _, scope := range scopes {
+		controller.addEventHandlersWatched(scope.CHOP, scope.Kube)
+	}
 
 	return controller
 }
@@ -580,8 +583,8 @@ func (c *Controller) addEventHandlersSecret(
 // API server to objects the operator generated.
 //
 // Without the selector these caches, and the DeltaFIFO feeding them, scale with the size of the
-// whole cluster rather than with the number of managed installations: GetInformerNamespace falls
-// back to NamespaceAll for every watch-namespace form except a single literal name, which covers
+// whole cluster rather than with the number of managed installations: GetInformerNamespaces falls
+// back to NamespaceAll for every watch-namespace form except a list of literal names, which covers
 // the shipped kube-system bundle (where an empty include means watch-all) and OLM AllNamespaces
 // (which arrives as ".*" and fails the DNS-label check).
 //
@@ -601,6 +604,7 @@ func (c *Controller) addEventHandlersSecret(
 func NewInformerFactoryForCHOPGeneratedObjects(
 	kubeClient kube.Interface,
 	resyncPeriod time.Duration,
+	namespace string,
 ) kubeInformers.SharedInformerFactory {
 	selector := k8sLabels.SelectorFromSet(chiLabeler.New(nil).CHOPGeneratedSelector()).String()
 
@@ -613,7 +617,7 @@ func NewInformerFactoryForCHOPGeneratedObjects(
 	return kubeInformers.NewSharedInformerFactoryWithOptions(
 		kubeClient,
 		resyncPeriod,
-		kubeInformers.WithNamespace(chop.Config().GetInformerNamespace()),
+		kubeInformers.WithNamespace(namespace),
 		kubeInformers.WithTweakListOptions(func(options *meta.ListOptions) {
 			options.LabelSelector = selector
 		}),
@@ -634,6 +638,23 @@ func (c *Controller) addEventHandlers(
 	kubeInformerFactory kubeInformers.SharedInformerFactory,
 ) {
 	c.addEventHandlersChopConfig(chopConfigInformerFactory)
+	c.addEventHandlersWatched(chopInformerFactory, kubeInformerFactory)
+}
+
+// InformerScope is the informer factories of one namespace the operator watches, or of the whole cluster when
+// Namespace is NamespaceAll - see OperatorConfig.GetInformerNamespaces.
+type InformerScope struct {
+	Namespace string
+	CHOP      chopInformers.SharedInformerFactory
+	Kube      kubeInformers.SharedInformerFactory
+}
+
+// addEventHandlersWatched registers the handlers for the informers of the watched namespaces - one call per
+// InformerScope. All of them feed the same queues.
+func (c *Controller) addEventHandlersWatched(
+	chopInformerFactory chopInformers.SharedInformerFactory,
+	kubeInformerFactory kubeInformers.SharedInformerFactory,
+) {
 	c.addEventHandlersCHI(chopInformerFactory)
 	c.addEventHandlersCHIT(chopInformerFactory)
 	c.addEventHandlersService(kubeInformerFactory)
@@ -1020,4 +1041,10 @@ func ShouldEnqueue(cr *api.ClickHouseInstallation) bool {
 	}
 
 	return true
+}
+
+// listWatchedCHIs lists the ClickHouseInstallations of the namespaces the informers watch. It may return
+// installations of namespaces not watched - a regexp may play this trick - so callers filter with IsNamespaceWatched.
+func (c *Controller) listWatchedCHIs(ctx context.Context) ([]api.ClickHouseInstallation, error) {
+	return controller.ListCHIs(ctx, c.chopClient, chop.Config().GetInformerNamespaces(), meta.ListOptions{})
 }
