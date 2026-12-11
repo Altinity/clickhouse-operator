@@ -66,6 +66,11 @@ const (
 	// RecoveryActionRetry means re-enqueue CHI for reconcile (default).
 	RecoveryActionRetry = "Retry"
 
+	// OnCRDCheckFailurePurge means delete CR child resources when the CRD state can not be read (default).
+	OnCRDCheckFailurePurge = "Purge"
+	// OnCRDCheckFailureRetain means keep CR child resources when the CRD state can not be read.
+	OnCRDCheckFailureRetain = "Retain"
+
 	// defaultCompletedOnPodNotReadyThreshold is the minimum time a pod must remain in
 	// Ready=False before the operator considers the host stuck and re-enqueues a reconcile
 	defaultCompletedOnPodNotReadyThreshold = 5 * time.Minute
@@ -627,6 +632,20 @@ type OperatorConfigReconcile struct {
 	// Recovery specifies how the operator auto-recovers from aborted reconcile when recovery
 	// signals arrive (e.g. a pod becomes Ready). Each onXxx key maps a signal to an action.
 	Recovery OperatorConfigReconcileRecovery `json:"recovery,omitempty" yaml:"recovery,omitempty"`
+
+	// Delete specifies how the operator handles deletion of a CR.
+	Delete OperatorConfigReconcileDelete `json:"delete,omitempty" yaml:"delete,omitempty"`
+}
+
+// OperatorConfigReconcileDelete specifies CR deletion behavior.
+type OperatorConfigReconcileDelete struct {
+	// OnCRDCheckFailure controls what happens to child resources of a deleted CR when the
+	// operator can not read the CRD, e.g. it has no cluster-scoped RBAC to get CRDs.
+	// The CRD is read to tell a regular CR delete from a CRD delete cascading to all CRs;
+	// in the latter case child resources are kept. Without the CRD, the two can not be told apart:
+	//   nil / "purge" (default) — delete child resources, PVCs follow their reclaimPolicy
+	//   "retain"                — keep child resources
+	OnCRDCheckFailure *types.String `json:"onCRDCheckFailure,omitempty" yaml:"onCRDCheckFailure,omitempty"`
 }
 
 // OperatorConfigReconcileRecovery specifies auto-recovery behavior for reconcile.
@@ -1776,6 +1795,13 @@ func (c *OperatorConfig) copyWithHiddenCredentials() *OperatorConfig {
 // ClickHouseOperatorConfiguration changes (so the pod restarts).
 func (c *OperatorConfig) RestartOnOperatorConfigurationChange() bool {
 	return c.Watch.Configuration.OnChange.EqualFoldString(OnConfigurationChangeRestart)
+}
+
+// PurgeOnCRDCheckFailure reports whether child resources of a deleted CR should be deleted
+// when the CRD can not be read. Default is to purge.
+// Backed by reconcile.delete.onCRDCheckFailure config key.
+func (c *OperatorConfig) PurgeOnCRDCheckFailure() bool {
+	return !c.Reconcile.Delete.OnCRDCheckFailure.EqualFoldString(OnCRDCheckFailureRetain)
 }
 
 // ShouldRecoverAbortedOnPodReady reports whether the operator should re-enqueue a CHI
