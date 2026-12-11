@@ -27,8 +27,10 @@ import (
 	log "github.com/altinity/clickhouse-operator/pkg/announcer"
 	api "github.com/altinity/clickhouse-operator/pkg/apis/clickhouse.altinity.com/v1"
 	"github.com/altinity/clickhouse-operator/pkg/apis/common/types"
+	"github.com/altinity/clickhouse-operator/pkg/chop"
 	"github.com/altinity/clickhouse-operator/pkg/controller"
 	"github.com/altinity/clickhouse-operator/pkg/controller/chi/metrics"
+	"github.com/altinity/clickhouse-operator/pkg/controller/common"
 	a "github.com/altinity/clickhouse-operator/pkg/controller/common/announcer"
 	"github.com/altinity/clickhouse-operator/pkg/controller/common/storage"
 	"github.com/altinity/clickhouse-operator/pkg/interfaces"
@@ -746,27 +748,12 @@ func (w *worker) deleteCHI(ctx context.Context, old, new *api.ClickHouseInstalla
 	// described by CRD being deleted. This is may be unexpected and very painful situation,
 	// so in this case we should agree to delete CHI itself, but has to keep all CHI's child resources.
 
-	var purge bool
 	crd, err := w.c.extClient.ApiextensionsV1().CustomResourceDefinitions().Get(ctx, "clickhouseinstallations.clickhouse.altinity.com", controller.NewGetOptions())
-	if err == nil {
-		// CRD is in place
-		if crd.GetObjectMeta().GetDeletionTimestamp().IsZero() {
-			// CRD is not being deleted. It is standard request to delete a CR only.
-			// Operator can delete all child resources.
-			w.a.V(1).M(new).F().Info("CRD: %s/%s is not being deleted, operator will delete child resources", crd.Namespace, crd.Name)
-			purge = true
-		} else {
-			// CRD is being deleted.
-			// In most cases, users do not expect to delete all CRs with all their resources as along with CRD.
-			// Operator should not delete child resources - especially storage, such as PVCs and PVs
-			w.a.V(1).M(new).F().Info("CRD: %s/%s BEING DELETED, operator will NOT delete child resources", crd.Namespace, crd.Name)
-			purge = false
-		}
+	purge, reason := common.ShouldPurgeOnCRDelete(crd, err, chop.Config().PurgeOnCRDCheckFailure())
+	if err != nil && !apiErrors.IsNotFound(err) {
+		w.a.V(1).M(new).F().Warning("CR: %s/%s %s", new.Namespace, new.Name, reason)
 	} else {
-		// CRD not found — proceed with cleanup
-		w.a.V(1).M(new).F().Error("unable to get CRD, got error: %v ", err)
-		w.a.V(1).M(new).F().Info("will delete CR with all resources: %s/%s", new.Namespace, new.Name)
-		purge = true
+		w.a.V(1).M(new).F().Info("CR: %s/%s %s", new.Namespace, new.Name, reason)
 	}
 
 	if purge {

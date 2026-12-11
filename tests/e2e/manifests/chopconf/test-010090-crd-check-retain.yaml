@@ -1,0 +1,9 @@
+apiVersion: "clickhouse.altinity.com/v1"
+kind: "ClickHouseOperatorConfiguration"
+metadata:
+  name: "test-010090-crd-check-retain"
+spec:
+  reconcile:
+    delete:
+      # Keep child resources of a deleted CHI when the CRD can not be read
+      onCRDCheckFailure: retain

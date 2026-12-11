@@ -4567,6 +4567,24 @@ spec:
                             onPodNotReadyThreshold:
                               type: string
                               description: "Minimum duration a pod must stay Ready=False before recovery fires (Go duration string, e.g. '5m'; default 5m)"
+                delete:
+                  type: object
+                  description: "Behavior on deletion of a CR"
+                  properties:
+                    onCRDCheckFailure:
+                      type: string
+                      description: |
+                        What to do with child resources of a deleted CR when the operator can not read the CRD,
+                        e.g. it has no cluster-scoped RBAC to get CRDs. The CRD tells a regular CR delete
+                        from a CRD delete cascading to all CRs, where child resources are kept.
+                          purge (default) — delete child resources, PVCs follow their reclaimPolicy
+                          retain — keep child resources
+                      enum:
+                        - ""
+                        - "Purge"
+                        - "purge"
+                        - "Retain"
+                        - "retain"
             annotation:
               type: object
               description: "defines which metadata.annotations items will include or exclude during render StatefulSet, Pod, PVC resources"
@@ -8703,6 +8721,20 @@ data:
         #   duration: 5s
         #   factor: 2
         #   maxDuration: 2m
+
+      ################################################
+      ##
+      ## CR deletion
+      ##
+      ################################################
+      delete:
+        # When a CR is deleted, the operator reads its CRD to tell a regular CR delete
+        # from a CRD delete cascading to all CRs. In the latter case child resources are kept.
+        # What to do with child resources when the CRD can not be read,
+        # e.g. the operator has no cluster-scoped RBAC to get CRDs:
+        #   purge (default) — delete child resources, PVCs follow their reclaimPolicy
+        #   retain          — keep child resources
+        onCRDCheckFailure: purge
 
     ################################################
     ##
