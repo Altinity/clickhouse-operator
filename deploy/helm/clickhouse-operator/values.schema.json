@@ -929,8 +929,16 @@
                     "type": "boolean"
                 },
                 "namespaceScoped": {
-                    "description": "specifies whether to create roles and rolebindings at the cluster level or namespace level",
+                    "description": "grant the operator by a RoleBinding in its own namespace and in every `watchNamespaces` entry, instead of a ClusterRoleBinding. Every entry must be a namespace name, not a regexp, and every namespace must already exist: see Namespace-scoped RBAC",
                     "type": "boolean"
+                },
+                "namespaceScopedRoleKind": {
+                    "description": "with `rbac.namespaceScoped`, what each RoleBinding refers to: `Role`, a Role per namespace, or `ClusterRole`, one ClusterRole shared by all, where creating ClusterRoles is allowed",
+                    "type": "string",
+                    "enum": [
+                        "Role",
+                        "ClusterRole"
+                    ]
                 }
             }
         },

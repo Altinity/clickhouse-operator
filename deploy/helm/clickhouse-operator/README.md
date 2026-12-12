@@ -75,6 +75,30 @@ crdHook:
   enabled: false
 ```
 
+## Namespace-scoped RBAC
+
+By default the chart grants the operator by a ClusterRole and a ClusterRoleBinding. Where those are forbidden, set
+`rbac.namespaceScoped: true`: the chart then grants it by a RoleBinding in the namespace of the operator and in every
+`watchNamespaces` entry, with no ClusterRoleBinding.
+
+```yaml
+watchNamespaces: ["team-a", "team-b"]
+rbac:
+  namespaceScoped: true
+  # Role (default): a Role per namespace. ClusterRole: one ClusterRole all RoleBindings refer to.
+  namespaceScopedRoleKind: Role
+```
+
+- Every `watchNamespaces` entry must be a namespace name (an RFC 1123 DNS label). A regexp makes the operator watch all
+  namespaces, which no RoleBinding grants, so rendering fails on one.
+- Without `watchNamespaces` the operator watches its own namespace only, and is granted there. In `kube-system` it
+  watches all namespaces instead, so rendering fails there without `watchNamespaces`.
+- Every namespace must exist before `helm install` or `helm upgrade`: the chart does not create them.
+- Add or remove a namespace with `helm upgrade --atomic --wait`, so that a failed RBAC change is rolled back. The
+  operator reads its watched namespaces at startup, and the upgrade restarts it when `watchNamespaces` changes.
+- The crd-install hook still needs its own cluster-scoped RBAC for CRDs; set `crdHook.enabled: false` and install the
+  CRDs separately where that is forbidden too.
+
 ## Values
 
 | Key | Type | Default | Description |
@@ -133,7 +157,8 @@ crdHook:
 | podLabels | object | `{}` | labels to add to the clickhouse-operator pod |
 | podSecurityContext | object | `{"runAsGroup":65534,"runAsNonRoot":true,"runAsUser":65534,"seccompProfile":{"type":"RuntimeDefault"}}` | operator deployment SecurityContext, check `kubectl explain pod.spec.securityContext` for details. The default meets the restricted Pod Security Standard. Both images run as `nobody` (uid and gid 65534); the user is set by number because the kubelet can only verify `runAsNonRoot` against a numeric user. Set a key to `null` to drop that default. On OpenShift, the restricted-v2 SCC rejects a uid outside the namespace range, so set `runAsUser` and `runAsGroup` to `null` here and in `crdHook.podSecurityContext` to let it assign one. |
 | rbac.create | bool | `true` | specifies whether rbac resources should be created |
-| rbac.namespaceScoped | bool | `false` | specifies whether to create roles and rolebindings at the cluster level or namespace level |
+| rbac.namespaceScoped | bool | `false` | grant the operator by a RoleBinding in its own namespace and in every `watchNamespaces` entry, instead of a ClusterRoleBinding. Every entry must be a namespace name, not a regexp, and every namespace must already exist: see Namespace-scoped RBAC |
+| rbac.namespaceScopedRoleKind | string | `"Role"` | with `rbac.namespaceScoped`, what each RoleBinding refers to: `Role`, a Role per namespace, or `ClusterRole`, one ClusterRole shared by all, where creating ClusterRoles is allowed |
 | secret.create | bool | `true` | create a secret with operator credentials |
 | secret.password | string | `"clickhouse_operator_password"` | operator credentials password |
 | secret.username | string | `"clickhouse_operator"` | operator credentials username |

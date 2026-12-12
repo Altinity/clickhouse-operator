@@ -194,6 +194,31 @@ Arguments (list): root context, configs.files, watchNamespaces list
 {{- end -}}
 
 {{/*
+altinity-clickhouse-operator.rbacNamespaces lists, as a JSON array, the namespaces rbac.namespaceScoped grants the
+operator in: the namespace of the operator, then every watchNamespaces entry, without duplicates.
+
+The operator watches a namespace listed by name by itself, which a Role of that namespace grants. A regexp entry makes
+it watch all namespaces, which no Role grants: such an entry fails rendering, and so does no entry in kube-system.
+Without entries elsewhere it watches its own namespace. Entries are templated as in config.yaml.
+
+Arguments: root context
+*/}}
+{{- define "altinity-clickhouse-operator.rbacNamespaces" -}}
+{{- $namespaces := list (include "altinity-clickhouse-operator.namespace" .) -}}
+{{- if and (not .Values.watchNamespaces) (eq (first $namespaces) "kube-system") -}}
+  {{- fail "rbac.namespaceScoped needs watchNamespaces in kube-system, where the operator watches all namespaces without it" -}}
+{{- end -}}
+{{- range .Values.watchNamespaces -}}
+  {{- $namespace := tpl (toString .) $ -}}
+  {{- if not (and (le (len $namespace) 63) (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $namespace)) -}}
+    {{- fail (printf "rbac.namespaceScoped needs every watchNamespaces entry to be a namespace name (an RFC 1123 DNS label), not a regexp: %q" $namespace) -}}
+  {{- end -}}
+  {{- $namespaces = append $namespaces $namespace -}}
+{{- end -}}
+{{- uniq $namespaces | toJson -}}
+{{- end -}}
+
+{{/*
 Compute a ConfigMap checksum from its data only, for the checksum/* pod annotations.
 Hashing the whole manifest includes the helm.sh/chart label, which changes on every chart version
 bump and would restart the operator when no configuration changed.

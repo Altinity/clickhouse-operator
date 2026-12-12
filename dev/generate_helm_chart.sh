@@ -350,10 +350,25 @@ function update_clusterrole_resource() {
   yq e -i '.metadata.annotations |= "{{ include \"altinity-clickhouse-operator.annotations\" . | nindent 4 }}"' "${file}"
   yq e -i '(.rules[] | select(.resourceNames | contains(["clickhouse-operator"])) | .resourceNames) = ["{{ include \"altinity-clickhouse-operator.fullname\" . }}"]' "${file}"
 
-  printf '%s\n%s\n' '{{- if (and .Values.rbac.create (not .Values.rbac.namespaceScoped)) -}}' "$(cat "${file}")" >"${file}"
+  # Bound cluster-wide, or by a RoleBinding per namespace with rbac.namespaceScopedRoleKind ClusterRole
+  printf '%s\n%s\n' '{{- if (and .Values.rbac.create (or (not .Values.rbac.namespaceScoped) (eq .Values.rbac.namespaceScopedRoleKind "ClusterRole"))) -}}' "$(cat "${file}")" >"${file}"
   printf '%s\n%s\n' "$(cat "${file}")" '{{- end }}' >"${file}"
 
   perl -pi -e "s/'//g" "${file}"
+}
+
+# wrap_in_rbac_namespaces renders a namespaced RBAC file once per namespace rbac.namespaceScoped grants the operator in.
+# Inside the range the file refers to the root context as $ and to the namespace as $namespace.
+function wrap_in_rbac_namespaces() {
+  local file="${1}"
+  local condition="${2}"
+  # shellcheck disable=SC2016
+  printf '%s\n%s\n%s\n%s\n' \
+    "{{- if ${condition} }}" \
+    '{{- range $namespace := include "altinity-clickhouse-operator.rbacNamespaces" . | fromJsonArray }}' \
+    '---' \
+    "$(cat "${file}")" >"${file}"
+  printf '%s\n%s\n%s\n' "$(cat "${file}")" '{{- end }}' '{{- end }}' >"${file}"
 }
 
 function update_rolebinding_resource() {
@@ -365,15 +380,17 @@ function update_rolebinding_resource() {
     exit 1
   fi
 
-  yq e -i '.metadata.name |= "{{ include \"altinity-clickhouse-operator.fullname\" . }}"' "${file}"
-  yq e -i '.metadata.namespace |= "{{ include \"altinity-clickhouse-operator.namespace\" . }}"' "${file}"
-  yq e -i '.metadata.labels |= "{{ include \"altinity-clickhouse-operator.labels\" . | nindent 4 }}"' "${file}"
-  yq e -i '.metadata.annotations |= "{{ include \"altinity-clickhouse-operator.annotations\" . | nindent 4 }}"' "${file}"
-  yq e -i '.roleRef.name |= "{{ include \"altinity-clickhouse-operator.fullname\" . }}"' "${file}"
-  yq e -i '(.subjects[] | select(.kind == "ServiceAccount")) |= with(. ; .name = "{{ include \"altinity-clickhouse-operator.serviceAccountName\" . }}" | .namespace = "{{ include \"altinity-clickhouse-operator.namespace\" . }}")' "${file}"
+  # shellcheck disable=SC2016
+  yq e -i '.metadata.name |= "{{ include \"altinity-clickhouse-operator.fullname\" $ }}"' "${file}"
+  # shellcheck disable=SC2016
+  yq e -i '.metadata.namespace |= "{{ $namespace }}"' "${file}"
+  yq e -i '.metadata.labels |= "{{ include \"altinity-clickhouse-operator.labels\" $ | nindent 4 }}"' "${file}"
+  yq e -i '.metadata.annotations |= "{{ include \"altinity-clickhouse-operator.annotations\" $ | nindent 4 }}"' "${file}"
+  yq e -i '.roleRef.kind |= "{{ $.Values.rbac.namespaceScopedRoleKind }}"' "${file}"
+  yq e -i '.roleRef.name |= "{{ include \"altinity-clickhouse-operator.fullname\" $ }}"' "${file}"
+  yq e -i '(.subjects[] | select(.kind == "ServiceAccount")) |= with(. ; .name = "{{ include \"altinity-clickhouse-operator.serviceAccountName\" $ }}" | .namespace = "{{ include \"altinity-clickhouse-operator.namespace\" $ }}")' "${file}"
 
-  printf '%s\n%s\n' '{{- if (and .Values.rbac.create .Values.rbac.namespaceScoped) -}}' "$(cat "${file}")" >"${file}"
-  printf '%s\n%s\n' "$(cat "${file}")" '{{- end }}' >"${file}"
+  wrap_in_rbac_namespaces "${file}" '(and .Values.rbac.create .Values.rbac.namespaceScoped)'
 
   perl -pi -e "s/'//g" "${file}"
 }
@@ -387,14 +404,17 @@ function update_role_resource() {
     exit 1
   fi
 
-  yq e -i '.metadata.name |= "{{ include \"altinity-clickhouse-operator.fullname\" . }}"' "${file}"
-  yq e -i '.metadata.namespace |= "{{ include \"altinity-clickhouse-operator.namespace\" . }}"' "${file}"
-  yq e -i '.metadata.labels |= "{{ include \"altinity-clickhouse-operator.labels\" . | nindent 4 }}"' "${file}"
-  yq e -i '.metadata.annotations |= "{{ include \"altinity-clickhouse-operator.annotations\" . | nindent 4 }}"' "${file}"
-  yq e -i '(.rules[] | select(.resourceNames | contains(["clickhouse-operator"])) | .resourceNames) = ["{{ include \"altinity-clickhouse-operator.fullname\" . }}"]' "${file}"
+  # shellcheck disable=SC2016
+  yq e -i '.metadata.name |= "{{ include \"altinity-clickhouse-operator.fullname\" $ }}"' "${file}"
+  # shellcheck disable=SC2016
+  yq e -i '.metadata.namespace |= "{{ $namespace }}"' "${file}"
+  yq e -i '.metadata.labels |= "{{ include \"altinity-clickhouse-operator.labels\" $ | nindent 4 }}"' "${file}"
+  yq e -i '.metadata.annotations |= "{{ include \"altinity-clickhouse-operator.annotations\" $ | nindent 4 }}"' "${file}"
+  yq e -i '(.rules[] | select(.resourceNames | contains(["clickhouse-operator"])) | .resourceNames) = ["{{ include \"altinity-clickhouse-operator.fullname\" $ }}"]' "${file}"
+  # The Lease is in the namespace of the operator only, where leader-election-rbac.yaml grants it
+  yq e -i 'del(.rules[] | select(.resources[0] == "leases"))' "${file}"
 
-  printf '%s\n%s\n' '{{- if (and .Values.rbac.create .Values.rbac.namespaceScoped) -}}' "$(cat "${file}")" >"${file}"
-  printf '%s\n%s\n' "$(cat "${file}")" '{{- end }}' >"${file}"
+  wrap_in_rbac_namespaces "${file}" '(and .Values.rbac.create .Values.rbac.namespaceScoped (eq .Values.rbac.namespaceScopedRoleKind "Role"))'
 
   perl -pi -e "s/'//g" "${file}"
 }

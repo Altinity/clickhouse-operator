@@ -202,8 +202,10 @@ serviceAccount:
 rbac:
   # rbac.create -- specifies whether rbac resources should be created
   create: true
-  # rbac.namespaceScoped -- specifies whether to create roles and rolebindings at the cluster level or namespace level
+  # rbac.namespaceScoped -- grant the operator by a RoleBinding in its own namespace and in every `watchNamespaces` entry, instead of a ClusterRoleBinding. Every entry must be a namespace name, not a regexp, and every namespace must already exist: see Namespace-scoped RBAC
   namespaceScoped: false
+  # rbac.namespaceScopedRoleKind -- with `rbac.namespaceScoped`, what each RoleBinding refers to: `Role`, a Role per namespace, or `ClusterRole`, one ClusterRole shared by all, where creating ClusterRoles is allowed
+  namespaceScopedRoleKind: Role
 secret:
   # secret.create -- create a secret with operator credentials
   create: true
