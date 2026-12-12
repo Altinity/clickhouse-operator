@@ -55,5 +55,29 @@ crdHook:
   enabled: false
 ```
 
+## Namespace-scoped RBAC
+
+By default the chart grants the operator by a ClusterRole and a ClusterRoleBinding. Where those are forbidden, set
+`rbac.namespaceScoped: true`: the chart then grants it by a RoleBinding in the namespace of the operator and in every
+`watchNamespaces` entry, with no ClusterRoleBinding.
+
+```yaml
+watchNamespaces: ["team-a", "team-b"]
+rbac:
+  namespaceScoped: true
+  # Role (default): a Role per namespace. ClusterRole: one ClusterRole all RoleBindings refer to.
+  namespaceScopedRoleKind: Role
+```
+
+- Every `watchNamespaces` entry must be a namespace name (an RFC 1123 DNS label). A regexp makes the operator watch all
+  namespaces, which no RoleBinding grants, so rendering fails on one.
+- Without `watchNamespaces` the operator watches its own namespace only, and is granted there. In `kube-system` it
+  watches all namespaces instead, so rendering fails there without `watchNamespaces`.
+- Every namespace must exist before `helm install` or `helm upgrade`: the chart does not create them.
+- Add or remove a namespace with `helm upgrade --atomic --wait`, so that a failed RBAC change is rolled back. The
+  operator reads its watched namespaces at startup, and the upgrade restarts it when `watchNamespaces` changes.
+- The crd-install hook still needs its own cluster-scoped RBAC for CRDs; set `crdHook.enabled: false` and install the
+  CRDs separately where that is forbidden too.
+
 {{ template "chart.valuesSection" . }}
 

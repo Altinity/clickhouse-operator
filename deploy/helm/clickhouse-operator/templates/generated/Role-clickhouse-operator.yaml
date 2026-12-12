@@ -1,4 +1,6 @@
-{{- if (and .Values.rbac.create .Values.rbac.namespaceScoped) -}}
+{{- if (and .Values.rbac.create .Values.rbac.namespaceScoped (eq .Values.rbac.namespaceScopedRoleKind "Role")) }}
+{{- range $namespace := include "altinity-clickhouse-operator.rbacNamespaces" . | fromJsonArray }}
+---
 # Specifies either
 #   ClusterRole
 # or
@@ -9,10 +11,10 @@
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
-  name: {{ include "altinity-clickhouse-operator.fullname" . }}
-  namespace: {{ include "altinity-clickhouse-operator.namespace" . }}
-  labels: {{ include "altinity-clickhouse-operator.labels" . | nindent 4 }}
-  annotations: {{ include "altinity-clickhouse-operator.annotations" . | nindent 4 }}
+  name: {{ include "altinity-clickhouse-operator.fullname" $ }}
+  namespace: {{ $namespace }}
+  labels: {{ include "altinity-clickhouse-operator.labels" $ | nindent 4 }}
+  annotations: {{ include "altinity-clickhouse-operator.annotations" $ | nindent 4 }}
 rules:
   #
   # Core API group
@@ -67,16 +69,6 @@ rules:
       - update
       - watch
       - delete
-  # The backup controllers are leader-elected by a Lease in the namespace of the operator, which a Role of that
-  # namespace grants: a ClusterRole would grant it in every namespace
-  - apiGroups:
-      - coordination.k8s.io
-    resources:
-      - leases
-    verbs:
-      - create
-      - get
-      - update
   - apiGroups:
       - ""
     resources:
@@ -114,7 +106,7 @@ rules:
     resources:
       - deployments
     resourceNames:
-      - {{ include "altinity-clickhouse-operator.fullname" . }}
+      - {{ include "altinity-clickhouse-operator.fullname" $ }}
     verbs:
       - get
       - patch
@@ -262,4 +254,5 @@ rules:
       - clickhouserestores/status
     verbs:
       - update
+{{- end }}
 {{- end }}

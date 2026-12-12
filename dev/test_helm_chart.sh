@@ -229,6 +229,77 @@ else
 fi
 
 echo
+echo "namespace-scoped rbac"
+# rbac.namespaceScoped grants the operator in the namespace of the operator and in every
+# watchNamespaces entry, so that no ClusterRoleBinding is needed. The crd-install hook keeps its
+# own cluster-scoped RBAC, as CRDs are cluster-scoped, and is left out here.
+# rbac_objects <helm args...> prints "<kind> <namespace> <roleRef kind>" per operator RBAC object, sorted;
+# expect_rbac compares it with an unordered want.
+sorted_csv() {
+    grep . | sort | tr '\n' ',' | sed 's/,$//'
+}
+rbac_objects() {
+    render "$@" | yq e -N 'select((.kind == "*Role*") and (.metadata.name != "*-crd-install")) | [.kind, .metadata.namespace // "-", .roleRef.kind // "-"] | join(" ")' - | sorted_csv
+}
+expect_rbac() {
+    local name="$1" want="$2"; shift 2
+    local got
+    got="$(rbac_objects "$@")"
+    want="$(tr ',' '\n' <<<"${want}" | sorted_csv)"
+    if [[ "${got}" == "${want}" ]]; then report "${name}" yes; else report "${name}" no "expected ${want}; got ${got}"; fi
+}
+# expect_fails <name> <message> <helm args...>
+expect_fails() {
+    local name="$1" message="$2"; shift 2
+    local out
+    out="$(render "$@")"
+    if grep -qF -- "${message}" <<<"${out}"; then
+        report "${name}" yes
+    else
+        report "${name}" no "rendered, or failed otherwise: $(grep -m1 -E '^Error:' <<<"${out}")"
+    fi
+}
+SCOPED=(--set rbac.namespaceScoped=true --set 'watchNamespaces={team-a,team-b}')
+# The leader-election Role and RoleBinding are always in the namespace of the operator.
+LEADER_ELECTION_RBAC="Role op -,RoleBinding op Role"
+
+expect_rbac "cluster-wide by default" "ClusterRole - -,ClusterRoleBinding - ClusterRole,${LEADER_ELECTION_RBAC}"
+expect_rbac "namespaceScoped without watchNamespaces: the operator namespace" \
+    "${LEADER_ELECTION_RBAC},Role op -,RoleBinding op Role" --set rbac.namespaceScoped=true
+expect_rbac "namespaceScoped: a Role and RoleBinding per namespace" \
+    "${LEADER_ELECTION_RBAC},Role op -,Role team-a -,Role team-b -,RoleBinding op Role,RoleBinding team-a Role,RoleBinding team-b Role" "${SCOPED[@]}"
+expect_rbac "namespaceScoped: a namespace listed twice gets one Role" \
+    "${LEADER_ELECTION_RBAC},Role op -,Role team-a -,RoleBinding op Role,RoleBinding team-a Role" \
+    --set rbac.namespaceScoped=true --set "watchNamespaces={team-a,${NS},team-a}"
+expect_rbac "namespaceScoped ClusterRole: a RoleBinding per namespace to one ClusterRole" \
+    "ClusterRole - -,${LEADER_ELECTION_RBAC},RoleBinding op ClusterRole,RoleBinding team-a ClusterRole,RoleBinding team-b ClusterRole" \
+    "${SCOPED[@]}" --set rbac.namespaceScopedRoleKind=ClusterRole
+expect_rbac "rbac.create=false: none" "" "${SCOPED[@]}" --set rbac.create=false
+# The Lease the backup controllers are leader-elected by is in the namespace of the operator only.
+leases_in="$(render "${SCOPED[@]}" | yq e -N 'select(.kind == "Role" and (.rules[].resources[] == "leases")) | .metadata.namespace' - | sort -u | tr '\n' ' ')"
+if [[ "${leases_in}" == "${NS} " ]]; then
+    report "namespaceScoped: leases only in the operator namespace" yes
+else
+    report "namespaceScoped: leases only in the operator namespace" no "leases granted in: ${leases_in}"
+fi
+expect_contains "namespaceScoped: watchNamespaces entries are templated" "namespace: ${NS}-extra" \
+    --set rbac.namespaceScoped=true --set-json 'watchNamespaces=["{{ .Release.Namespace }}-extra"]'
+for bad in 'team-.*' 'Team-A' '.*'; do
+    expect_fails "namespaceScoped: rejects ${bad}" \
+        'rbac.namespaceScoped needs every watchNamespaces entry to be a namespace name' \
+        --set rbac.namespaceScoped=true --set "watchNamespaces={${bad}}"
+done
+expect_fails "namespaceScoped: rejects no watchNamespaces in kube-system" \
+    'rbac.namespaceScoped needs watchNamespaces in kube-system' \
+    --set rbac.namespaceScoped=true --set namespaceOverride=kube-system
+expect_renders "cluster-wide rbac still accepts a regexp" --set 'watchNamespaces={team-.*}'
+if helm template "${RELEASE}" "${CHART}" -n "${NS}" --set rbac.namespaceScopedRoleKind=Foo >/dev/null 2>&1; then
+    report "values.schema.json rejects an unknown namespaceScopedRoleKind" no "Foo was accepted"
+else
+    report "values.schema.json rejects an unknown namespaceScopedRoleKind" yes
+fi
+
+echo
 echo "schema"
 if helm template "${RELEASE}" "${CHART}" -n "${NS}" --set serviceMonitor.keeperMetrics.enabled=notabool >/dev/null 2>&1; then
     report "values.schema.json rejects a wrong type" no "notabool was accepted for a boolean"
