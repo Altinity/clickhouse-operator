@@ -142,6 +142,29 @@ func TestKeeperPredicateActionPlan(t *testing.T) {
 	}
 }
 
+// A successful reconcile must not enqueue itself through its own status writes (#2107).
+func TestKeeperPredicateCompletedStatusUpdates(t *testing.T) {
+	running := &api.ClickHouseKeeperInstallation{
+		ObjectMeta: meta.ObjectMeta{Generation: 1, ResourceVersion: "10"},
+		Status:     &api.Status{Status: api.StatusInProgress},
+	}
+	completed := running.DeepCopy()
+	completed.ResourceVersion = "11"
+	completed.EnsureStatus().ReconcileComplete()
+
+	updated := completed.DeepCopy()
+	updated.ResourceVersion = "12"
+	updated.EnsureStatus().PushAction("Reconcile completed")
+
+	p := keeperPredicate()
+	if p.Update(event.UpdateEvent{ObjectOld: running, ObjectNew: completed}) {
+		t.Error("transition to Completed at the same generation should not enqueue")
+	}
+	if p.Update(event.UpdateEvent{ObjectOld: completed, ObjectNew: updated}) {
+		t.Error("status detail update while Completed should not enqueue")
+	}
+}
+
 func Test_keeperPredicateDelete(t *testing.T) {
 	tests := []struct {
 		name string
