@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"fmt"
+	"reflect"
 
 	"github.com/go-logr/logr"
 
@@ -233,7 +234,19 @@ func keeperPredicate() predicate.Funcs {
 				return false
 			}
 
-			return true
+			old, ok := e.ObjectOld.(*api.ClickHouseKeeperInstallation)
+			if !ok || old == nil {
+				return true
+			}
+
+			// CHK has a status subresource, so spec changes advance generation.
+			// Compare metadata on copies: a status write can also change resourceVersion
+			// and managedFields. Keep resyncs and any other metadata changes.
+			before, after := old.ObjectMeta, new.ObjectMeta
+			before.ResourceVersion, after.ResourceVersion = "", ""
+			before.ManagedFields, after.ManagedFields = nil, nil
+			statusOnly := reflect.DeepEqual(before, after) && !reflect.DeepEqual(old.Status, new.Status)
+			return !statusOnly
 		},
 		GenericFunc: func(e event.GenericEvent) bool {
 			return true
