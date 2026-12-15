@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+* **Keeper discovery now works when watching all namespaces.** The operator creates a cluster-wide cache when `watch.namespaces` is unset, avoiding `unknown namespace for the cache` errors when Keeper and backup controllers list namespaced resources. by [@Kitio-Tek](https://github.com/Kitio-Tek) in [#2124](https://github.com/Altinity/clickhouse-operator/pull/2124). Fixes [#2117](https://github.com/Altinity/clickhouse-operator/issues/2117)
+
+* **Pending Keeper Pods are no longer treated as started when container statuses are missing.** Keeper reconciliation now waits instead of reporting completion before an unscheduled Pod has started, such as when its PVC is not yet bound. by [@levin-kitty](https://github.com/levin-kitty) in [#2162](https://github.com/Altinity/clickhouse-operator/pull/2162)
+
 * **CHI Service reconciliation now preserves existing Services when updates fail.** API and admission errors no longer trigger deletion of working Services, protecting LoadBalancer addresses and avoiding unnecessary disruption. Conflicting updates are retried once; recreation is limited to missing Services and Service type or headless/ClusterIP transitions. by [@devmalcevv](https://github.com/devmalcevv) and [@alex-zaitsev](https://github.com/alex-zaitsev) in [#2185](https://github.com/Altinity/clickhouse-operator/pull/2185). Fixes [#1650](https://github.com/Altinity/clickhouse-operator/issues/1650)
 
 * **Metrics exporter now fails startup when an HTTP endpoint cannot bind.** If the metrics or CHI-list listener cannot open, the exporter reports an error and exits instead of running without metrics, allowing Kubernetes to restart it. by [@loglapa](https://github.com/loglapa) in [#2187](https://github.com/Altinity/clickhouse-operator/pull/2187). Addresses [#2178](https://github.com/Altinity/clickhouse-operator/issues/2178)
