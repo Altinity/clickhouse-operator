@@ -98,6 +98,8 @@ operator:
   # Rendered as `CHOP_LOGGER_V` env var, which overrides `logger.v` of the operator configuration for the clickhouse-operator only.
   # Empty value keeps `logger.v` from the operator configuration.
   logVerbosity: ""
+  # operator.metricsPortName -- name of the operator metrics port (9999). Use a unique IANA service name and update references in custom probes and monitors when renaming it.
+  metricsPortName: op-metrics
   # operator.livenessProbe -- optional liveness probe for the clickhouse-operator container
   # check `kubectl explain pod.spec.containers.livenessProbe` for details
   # example:
@@ -118,6 +120,8 @@ operator:
   readinessProbe: null
 metrics:
   enabled: true
+  # metrics.portName -- name of the metrics-exporter port (8888). Use a unique IANA service name and update references in custom probes and monitors when renaming it.
+  portName: ch-metrics
   image:
     # metrics.image.registry -- optional image registry prefix (e.g. 1234567890.dkr.ecr.us-east-1.amazonaws.com)
     registry: ""
@@ -232,7 +236,7 @@ podSecurityContext:
 topologySpreadConstraints: []
 serviceMonitor:
   # serviceMonitor.enabled -- ServiceMonitor Custom resource is created for a [prometheus-operator](https://github.com/prometheus-operator/prometheus-operator)
-  # In serviceMonitor will be created two endpoints ch-metrics on port 8888 and op-metrics # 9999, plus a separate keeper-metrics ServiceMonitor when `serviceMonitor.keeperMetrics.enabled` is also set. You can specify interval, scrapeTimeout, relabelings, metricRelabelings for each endpoint below
+  # Endpoints use `operator.metricsPortName` (9999) and, when the exporter is enabled, `metrics.portName` (8888). A separate Keeper ServiceMonitor is created when `serviceMonitor.keeperMetrics.enabled` is also set. You can specify interval, scrapeTimeout, relabelings, and metricRelabelings for each endpoint below.
   enabled: false
   # serviceMonitor.additionalLabels -- additional labels for service monitor
   additionalLabels: {}
