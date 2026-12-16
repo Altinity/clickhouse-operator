@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 * **Metrics exporter now fails startup when an HTTP endpoint cannot bind.** If the metrics or CHI-list listener cannot open, the exporter reports an error and exits instead of running without metrics, allowing Kubernetes to restart it. by [@loglapa](https://github.com/loglapa) in [#2187](https://github.com/Altinity/clickhouse-operator/pull/2187). Addresses [#2178](https://github.com/Altinity/clickhouse-operator/issues/2178)
 
+* **Keeper status updates no longer trigger repeated reconciliation.** The operator now filters Keeper watch events using the action plan, avoiding a tight reconcile loop after a CHK reaches `Completed` and preventing repeated CHI reconcile interruptions when `onKeeperResourceUpdate: reconcile` is enabled. Spec, label, finalizer, and deletion changes still trigger reconciliation. by [@alex-zaitsev](https://github.com/alex-zaitsev) in [#2204](https://github.com/Altinity/clickhouse-operator/pull/2204). Fixes [#2107](https://github.com/Altinity/clickhouse-operator/issues/2107)
+
 ### Security
 
 * **Updated Go from `1.27.4` to `1.27.5`** to address `CVE-2026-97044`, `CVE-2026-97047`, `CVE-2026-97048`, `CVE-2026-97049`, `CVE-2026-97050`, and `CVE-2026-97053`.
