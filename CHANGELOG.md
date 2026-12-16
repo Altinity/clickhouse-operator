@@ -6,6 +6,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.28.1](https://github.com/Altinity/clickhouse-operator/compare/release-0.28.0...0.28.1)
 
+### Added
+
+* **Helm chart now supports custom names for metrics ports.** Set `operator.metricsPortName` (port 9999) and `metrics.portName` (port 8888) to rename the ports consistently in the Deployment, Service, and ServiceMonitor. Defaults remain `op-metrics` and `ch-metrics`; update custom probes or external monitors if you rename them. by [@loglapa](https://github.com/loglapa) in [#2205](https://github.com/Altinity/clickhouse-operator/pull/2205). Fixes [#2202](https://github.com/Altinity/clickhouse-operator/issues/2202)
+
 ### Fixed
 
 * **Keeper discovery now works when watching all namespaces.** The operator creates a cluster-wide cache when `watch.namespaces` is unset, avoiding `unknown namespace for the cache` errors when Keeper and backup controllers list namespaced resources. by [@Kitio-Tek](https://github.com/Kitio-Tek) in [#2124](https://github.com/Altinity/clickhouse-operator/pull/2124). Fixes [#2117](https://github.com/Altinity/clickhouse-operator/issues/2117)
