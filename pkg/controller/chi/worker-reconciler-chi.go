@@ -501,7 +501,7 @@ func (w *worker) reconcileCRAuxObjectsFinal(ctx context.Context, cr *api.ClickHo
 	// Host rollout has finished, so a Secret that hotReload no longer uses can
 	// be removed once the new Pods have dropped the projected volume. The
 	// preliminary pass keeps it while the previous Pods still mount it.
-	if !cr.GetRuntime().GetAttributes().GetHotReloadUsers() {
+	if !deferred && !cr.GetRuntime().GetAttributes().GetHotReloadUsers() {
 		if delErr := w.deleteObsoleteHotReloadUsersSecret(ctx, cr); delErr != nil {
 			w.a.F().Error("failed to delete obsolete hot-reload users Secret. err: %v", delErr)
 			if err == nil {

@@ -113,7 +113,7 @@ func (c *Controller) reconcileBackupConfigSecrets(
 	// The credentials of a backup user ClickHouse has already are taken at once, see reconcileBackupConfigSecret for
 	// the others
 	managed := (credentials.ClickHouseUsername != "") && (credentials.ClickHousePassword != "")
-	if keepClickHouseCredentials && managed && c.clickHouseHasBackupCredentials(ctx, cr, credentials) {
+	if keepClickHouseCredentials && managed && c.clickHouseHasBackupCredentials(ctx, normalized, credentials) {
 		keepClickHouseCredentials = false
 	}
 	creator := buildCreator(cr)
@@ -255,7 +255,12 @@ func (c *Controller) clickHouseHasBackupCredentials(
 	cr *api.ClickHouseInstallation,
 	credentials backupconfig.Credentials,
 ) bool {
-	users, err := c.kube.ConfigMap().Get(ctx, cr.GetNamespace(), c.namer.Name(interfaces.NameConfigMapCommonUsers, cr))
+	// The last normalized spec survives a status round trip, runtime attributes do not.
+	kind := interfaces.NameConfigMapCommonUsers
+	if len(cr.GetSpecT().GetConfiguration().GetUsers().HotReloadUsernames()) > 0 {
+		kind = interfaces.NameConfigMapHotUsers
+	}
+	users, err := c.kube.ConfigMap().Get(ctx, cr.GetNamespace(), c.namer.Name(kind, cr))
 	if err != nil {
 		return false
 	}

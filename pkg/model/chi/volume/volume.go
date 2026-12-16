@@ -58,7 +58,7 @@ func (m *Manager) SetCR(cr api.ICustomResource) {
 // stsSetupVolumesForConfigMaps adds to each container in the Pod VolumeMount objects
 func (m *Manager) stsSetupVolumesForConfigMaps(statefulSet *apps.StatefulSet, host *api.Host) {
 	configMapCommonName := m.namer.Name(interfaces.NameConfigMapCommon, m.cr)
-	configMapCommonUsersName := m.namer.Name(interfaces.NameConfigMapCommonUsers, m.cr)
+	configMapCommonUsersName := m.namer.Name(namer.UsersConfigMapType(m.cr), m.cr)
 	configMapHostName := m.namer.Name(interfaces.NameConfigMapHost, host)
 
 	// Add all ConfigMap objects as Volume objects of type ConfigMap

@@ -36,6 +36,15 @@ func New() *Namer {
 	}
 }
 
+// UsersConfigMapType keeps a rollout from removing users from the ConfigMap
+// mounted by Pods that have not yet acquired the Secret projection.
+func UsersConfigMapType(cr api.ICustomResource) interfaces.NameType {
+	if cr.GetRuntime().GetAttributes().GetHotReloadUsers() {
+		return interfaces.NameConfigMapHotUsers
+	}
+	return interfaces.NameConfigMapCommonUsers
+}
+
 func (n *Namer) Name(what interfaces.NameType, params ...any) string {
 	switch what {
 	case interfaces.NameConfigMapHost:
@@ -47,6 +56,9 @@ func (n *Namer) Name(what interfaces.NameType, params ...any) string {
 	case interfaces.NameConfigMapCommonUsers:
 		cr := params[0].(api.ICustomResource)
 		return n.createConfigMapNameCommonUsers(cr)
+	case interfaces.NameConfigMapHotUsers:
+		cr := params[0].(api.ICustomResource)
+		return n.macro.Scope(cr).Line(patterns.Get(patternConfigMapHotUsersName))
 	case interfaces.NameSecretCommonUsers:
 		cr := params[0].(api.ICustomResource)
 		return n.createSecretNameCommonUsers(cr)

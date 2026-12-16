@@ -21,8 +21,38 @@ import (
 	apps "k8s.io/api/apps/v1"
 	core "k8s.io/api/core/v1"
 
+	api "github.com/altinity/clickhouse-operator/pkg/apis/clickhouse.altinity.com/v1"
+	"github.com/altinity/clickhouse-operator/pkg/interfaces"
 	"github.com/altinity/clickhouse-operator/pkg/model/chi/config"
+	"github.com/altinity/clickhouse-operator/pkg/model/chi/namer"
 )
+
+func TestUsersConfigMapDuringHotReloadRollout(t *testing.T) {
+	chi := &api.ClickHouseInstallation{}
+	chi.Name = "demo"
+	names := namer.New()
+	usersName := func() string { return names.Name(namer.UsersConfigMapType(chi), chi) }
+
+	legacy := usersName()
+	require.Equal(t, "chi-demo-common-usersd", legacy)
+
+	chi.GetRuntime().GetAttributes().SetHotReloadUsers(true)
+	projected := usersName()
+	require.NotEqual(t, legacy, projected, "the preliminary write must leave the old Pods' users intact")
+	sts := statefulSet("sidecar", "clickhouse")
+	secret := names.Name(interfaces.NameSecretCommonUsers, chi)
+	require.NoError(t, appendHotReloadUsersVolume(sts, projected, secret))
+	pod := sts.Spec.Template.Spec
+	require.Equal(t, projected, pod.Containers[0].VolumeMounts[0].Name)
+	require.Equal(t, secret, pod.Containers[1].VolumeMounts[0].Name)
+	require.Len(t, pod.Volumes, 1)
+	sources := pod.Volumes[0].Projected.Sources
+	require.Equal(t, projected, sources[0].ConfigMap.Name)
+	require.Equal(t, secret, sources[1].Secret.Name)
+
+	chi.GetRuntime().GetAttributes().SetHotReloadUsers(false)
+	require.Equal(t, legacy, usersName())
+}
 
 func TestAppendHotReloadUsersVolumeUsesCanonicalName(t *testing.T) {
 	sts := statefulSet("sidecar", "clickhouse")
