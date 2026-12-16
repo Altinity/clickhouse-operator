@@ -36,10 +36,10 @@ func New() *Namer {
 	}
 }
 
-// UsersConfigMapType keeps a rollout from removing users from the ConfigMap
-// mounted by Pods that have not yet acquired the Secret projection.
+// UsersConfigMapType selects the users ConfigMap from the normalized spec.
+// Backup sync reads the last completed spec from status without runtime attributes.
 func UsersConfigMapType(cr api.ICustomResource) interfaces.NameType {
-	if cr.GetRuntime().GetAttributes().GetHotReloadUsers() {
+	if len(cr.GetSpec().GetConfiguration().GetUsers().HotReloadUsernames()) > 0 {
 		return interfaces.NameConfigMapHotUsers
 	}
 	return interfaces.NameConfigMapCommonUsers

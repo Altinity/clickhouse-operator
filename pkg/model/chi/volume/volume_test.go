@@ -22,6 +22,7 @@ import (
 	core "k8s.io/api/core/v1"
 
 	api "github.com/altinity/clickhouse-operator/pkg/apis/clickhouse.altinity.com/v1"
+	"github.com/altinity/clickhouse-operator/pkg/apis/common/types"
 	"github.com/altinity/clickhouse-operator/pkg/interfaces"
 	"github.com/altinity/clickhouse-operator/pkg/model/chi/config"
 	"github.com/altinity/clickhouse-operator/pkg/model/chi/namer"
@@ -36,7 +37,16 @@ func TestUsersConfigMapDuringHotReloadRollout(t *testing.T) {
 	legacy := usersName()
 	require.Equal(t, "chi-demo-common-usersd", legacy)
 
-	chi.GetRuntime().GetAttributes().SetHotReloadUsers(true)
+	users := api.NewSettings()
+	chi.Spec.Configuration = &api.Configuration{Users: users}
+	source := &types.DataSource{
+		SecretKeyRef: &core.SecretKeySelector{
+			LocalObjectReference: core.LocalObjectReference{Name: "passwords"},
+			Key:                  "alice",
+		},
+		HotReload: true,
+	}
+	users.Set("alice/password", api.NewSettingSource(&api.SettingSource{ValueFrom: source}))
 	projected := usersName()
 	require.NotEqual(t, legacy, projected, "the preliminary write must leave the old Pods' users intact")
 	sts := statefulSet("sidecar", "clickhouse")
@@ -50,7 +60,8 @@ func TestUsersConfigMapDuringHotReloadRollout(t *testing.T) {
 	require.Equal(t, projected, sources[0].ConfigMap.Name)
 	require.Equal(t, secret, sources[1].Secret.Name)
 
-	chi.GetRuntime().GetAttributes().SetHotReloadUsers(false)
+	source.HotReload = false
+	users.Set("alice/password", api.NewSettingSource(&api.SettingSource{ValueFrom: source}))
 	require.Equal(t, legacy, usersName())
 }
 

@@ -38,6 +38,7 @@ import (
 	"github.com/altinity/clickhouse-operator/pkg/interfaces"
 	"github.com/altinity/clickhouse-operator/pkg/model/chi/backupconfig"
 	"github.com/altinity/clickhouse-operator/pkg/model/chi/config"
+	"github.com/altinity/clickhouse-operator/pkg/model/chi/namer"
 	commonCreator "github.com/altinity/clickhouse-operator/pkg/model/common/creator"
 	"github.com/altinity/clickhouse-operator/pkg/util"
 )
@@ -255,11 +256,7 @@ func (c *Controller) clickHouseHasBackupCredentials(
 	cr *api.ClickHouseInstallation,
 	credentials backupconfig.Credentials,
 ) bool {
-	// The last normalized spec survives a status round trip, runtime attributes do not.
-	kind := interfaces.NameConfigMapCommonUsers
-	if len(cr.GetSpecT().GetConfiguration().GetUsers().HotReloadUsernames()) > 0 {
-		kind = interfaces.NameConfigMapHotUsers
-	}
+	kind := namer.UsersConfigMapType(cr)
 	users, err := c.kube.ConfigMap().Get(ctx, cr.GetNamespace(), c.namer.Name(kind, cr))
 	if err != nil {
 		return false
