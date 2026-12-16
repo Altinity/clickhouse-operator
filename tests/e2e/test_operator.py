@@ -874,26 +874,79 @@ def test_010011_6(self):
             retry_sleep(attempt, 3, f"{user} previous password is still accepted on a replica")
         assert False, error(f"{user} previous password was not rejected on every replica: {last}")
 
-    with Given("test-011-hot-reload.yaml"):
+    def ready_pods():
+        pods = kubectl.get("pods", "", label=f"-l clickhouse.altinity.com/chi={chi}")["items"]
+        return {
+            pod["metadata"]["name"]: pod["metadata"]["uid"]
+            for pod in pods
+            if not pod["metadata"].get("deletionTimestamp")
+            and any(c["type"] == "Ready" and c["status"] == "True" for c in pod["status"].get("conditions", []))
+        }
+
+    with Given("Two replicas with regular Secret-backed users"):
         kubectl.apply(util.get_full_path("manifests/secret/test-011-hot-reload-secret.yaml"))
         kubectl.create_and_check(
-            manifest="manifests/chi/test-011-hot-reload.yaml",
-            check={
-                "pod_count": 2,
-                "do_not_delete": 1,
-            },
+            manifest="manifests/chi/test-011-hot-reload-before.yaml",
+            check={"pod_count": 2, "do_not_delete": 1},
         )
         wait_login("alice", "secret-value-1")
         wait_login("bob", "bob-secret")
+        original = ready_pods()
+        assert len(original) == 2, error("Expected two ready replicas before migration")
+
+    with When("Alice and Bob opt into hot reload without changing passwords"):
+        kubectl.apply_chi(util.get_full_path("manifests/chi/test-011-hot-reload.yaml"))
+
+        # StatefulSet Pod names are reused. Probe the original UIDs while the
+        # other replica rolls, before waiting for Completed can hide an outage.
+        checked_waiting_replica = False
+        deadline = time.monotonic() + 600
+        while time.monotonic() < deadline:
+            ready = ready_pods()
+            waiting = [pod for pod, uid in original.items() if ready.get(pod) == uid]
+            if not waiting and ready.keys() == original.keys():
+                break
+            for pod in waiting:
+                for user, pwd in (("bob", "bob-secret"), ("alice", "secret-value-1")):
+                    out = clickhouse.query_with_error(chi, "select 'OK'", user=user, pwd=pwd, pod=pod)
+                    if out != "OK":
+                        # A Pod can start terminating between the list and exec.
+                        assert "AUTHENTICATION_FAILED" not in out and "Code: 516" not in out, error(
+                            f"{pod} rejected {user} during migration: {out}"
+                        )
+                        assert ready_pods().get(pod) != original[pod], error(f"{pod} failed for {user}: {out}")
+                        break
+                else:
+                    if len(waiting) == 1 and not checked_waiting_replica:
+                        # Catch a premature write even if kubelet has not synced it yet.
+                        cm = kubectl.get("configmap", f"chi-{chi}-common-usersd", ok_to_fail=True)
+                        if ready_pods().get(pod) == original[pod]:
+                            xml = (cm or {}).get("data", {}).get("chop-generated-users.xml", "")
+                            assert "<alice>" in xml and "<bob>" in xml, error(
+                                f"Users disappeared from the ConfigMap still mounted by {pod}"
+                            )
+                            checked_waiting_replica = True
+            time.sleep(2)
+        else:
+            assert False, error("Timed out waiting for both original replicas to roll")
+        assert checked_waiting_replica, error("Did not verify logins on a waiting replica during rollout")
+
+        kubectl.wait_chi_status(chi, "Completed")
+        current_pods = ready_pods()
+        assert original.keys() == current_pods.keys() and all(
+            current_pods[pod] != uid for pod, uid in original.items()
+        ), error("Expected both replicas to be replaced and ready")
+        wait_login("alice", "secret-value-1")
+        wait_login("bob", "bob-secret")
         wait_login("carol", "carol-secret-1")
-        cm = kubectl.get("configmap", f"chi-{chi}-common-usersd")
+        cm = kubectl.get("configmap", f"chi-{chi}-hot-usersd")
         users_xml = (cm.get("data") or {}).get("chop-generated-users.xml", "")
         with Then("Only normal users must stay in chop-generated-users.xml"):
             assert "<carol>" in users_xml, error("normal users must stay in chop-generated-users.xml")
             assert "<alice>" not in users_xml and "<bob>" not in users_xml, error(
                 "hot-reload users must be published separately from chop-generated-users.xml"
             )
-        with And("Hot-reload users must be in hop-generated-hot-reload-users.xml"):
+        with And("Hot-reload users must be in chop-generated-hot-reload-users.xml"):
             secret = kubectl.get("secret", f"chi-{chi}-users")
             assert "chop-generated-hot-reload-users.xml" in (secret.get("data") or {}), error(
                 "hot-reload users file is missing from the CHI Secret"
