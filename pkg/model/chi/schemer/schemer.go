@@ -28,6 +28,11 @@ import (
 	"github.com/altinity/clickhouse-operator/pkg/util"
 )
 
+// ISchemer defines cluster schema manager interface for controller workers
+type ISchemer interface {
+	HostDropReplica(ctx context.Context, hostToRunOn, hostToDrop *api.Host) error
+}
+
 // ClusterSchemer specifies cluster schema manager
 type ClusterSchemer struct {
 	*Cluster

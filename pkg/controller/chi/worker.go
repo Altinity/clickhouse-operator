@@ -42,6 +42,7 @@ import (
 	"github.com/altinity/clickhouse-operator/pkg/model/chi/macro"
 	"github.com/altinity/clickhouse-operator/pkg/model/chi/namer"
 	"github.com/altinity/clickhouse-operator/pkg/model/chi/normalizer"
+	"github.com/altinity/clickhouse-operator/pkg/model/chi/schemer"
 	"github.com/altinity/clickhouse-operator/pkg/model/chi/tags/labeler"
 	commonCreator "github.com/altinity/clickhouse-operator/pkg/model/common/creator"
 	commonNormalizer "github.com/altinity/clickhouse-operator/pkg/model/common/normalizer"
@@ -59,6 +60,16 @@ type worker struct {
 
 	//queue workqueue.RateLimitingInterface
 	queue queue.PriorityQueue
+
+	// schemer is a test seam: when set, clusterSchemer() returns it instead of building a
+	// per-host schemer. It is never assigned in production, so it holds no shared mutable
+	// state - shard reconcile must keep getting its own schemer per call (see ensureClusterSchemer).
+	schemer schemer.ISchemer
+
+	// dropReplicaDelay and dropReplicaTimeout are test seams: when set (> 0), they override
+	// defaultRetryDelay and defaultReplicaWaitTimeout in retryDropReplica. Unset (0) in production.
+	dropReplicaDelay   time.Duration
+	dropReplicaTimeout time.Duration
 
 	normalizer    *normalizer.Normalizer
 	task          *common.Task
@@ -484,6 +495,10 @@ func (w *worker) updateCHI(ctx context.Context, old, new *api.ClickHouseInstalla
 	if util.IsContextDone(ctx) {
 		log.V(1).Info("Update CHI is aborted. CR: %s ", new.GetName())
 		return nil
+	}
+
+	if new != nil && w != nil && w.c != nil && w.c.retryScheduler != nil {
+		w.c.retryScheduler.Cancel(new.Namespace + "/" + new.Name)
 	}
 
 	w.a.V(3).M(new).S().P()
