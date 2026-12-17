@@ -63,6 +63,7 @@ func (c *Controller) deleteConfigMapsCHI(ctx context.Context, chi *api.ClickHous
 				continue
 			}
 			if chi.UID == "" || !meta.IsControlledBy(cm, chi) {
+				log.V(1).M(chi).Info("Leave ConfigMap %s/%s in place: this CHI does not own it", chi.Namespace, name)
 				continue
 			}
 		}

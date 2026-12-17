@@ -36,10 +36,17 @@ func New() *Namer {
 	}
 }
 
+// UsesHotReloadUsers reports whether the normalized spec publishes users through
+// the hot-reload Secret. The users ConfigMap name, the projected Secret mount and
+// the Secret lifecycle all follow this one predicate. Backup sync reads the last
+// completed spec from status without runtime attributes, so it is spec-based.
+func UsesHotReloadUsers(cr api.ICustomResource) bool {
+	return len(cr.GetSpec().GetConfiguration().GetUsers().HotReloadUsernames()) > 0
+}
+
 // UsersConfigMapType selects the users ConfigMap from the normalized spec.
-// Backup sync reads the last completed spec from status without runtime attributes.
 func UsersConfigMapType(cr api.ICustomResource) interfaces.NameType {
-	if len(cr.GetSpec().GetConfiguration().GetUsers().HotReloadUsernames()) > 0 {
+	if UsesHotReloadUsers(cr) {
 		return interfaces.NameConfigMapHotUsers
 	}
 	return interfaces.NameConfigMapCommonUsers

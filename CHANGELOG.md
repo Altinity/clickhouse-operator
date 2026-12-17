@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 * **Keeper status updates no longer trigger repeated reconciliation.** The operator now filters Keeper watch events using the action plan, avoiding a tight reconcile loop after a CHK reaches `Completed` and preventing repeated CHI reconcile interruptions when `onKeeperResourceUpdate: reconcile` is enabled. Spec, label, finalizer, and deletion changes still trigger reconciliation. by [@alex-zaitsev](https://github.com/alex-zaitsev) in [#2204](https://github.com/Altinity/clickhouse-operator/pull/2204). Fixes [#2107](https://github.com/Altinity/clickhouse-operator/issues/2107)
 
+* **Users stay available while Pods roll onto hot-reloaded passwords.** Enabling `hotReload` on the first user no longer removes that user from the users configuration of replicas that have not been replaced yet. Pods that project the hot-reload Secret now mount a separate `chi-<chi>-hot-usersd` ConfigMap, and the inactive users ConfigMap is removed once no Pod mounts it. **Upgrade note:** CHIs that already use `hotReload` get a one-time rolling restart after upgrading the operator, because their Pod template switches to the new ConfigMap. by [@alex-zaitsev](https://github.com/alex-zaitsev) in [#2207](https://github.com/Altinity/clickhouse-operator/pull/2207). Fixes [#2194](https://github.com/Altinity/clickhouse-operator/issues/2194)
+
 ### Security
 
 * **Updated Go from `1.27.4` to `1.27.5`** to address `CVE-2026-97044`, `CVE-2026-97047`, `CVE-2026-97048`, `CVE-2026-97049`, `CVE-2026-97050`, and `CVE-2026-97053`.
