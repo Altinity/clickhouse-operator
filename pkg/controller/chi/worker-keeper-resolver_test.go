@@ -26,6 +26,7 @@ import (
 
 	chkApi "github.com/altinity/clickhouse-operator/pkg/apis/clickhouse-keeper.altinity.com/v1"
 	api "github.com/altinity/clickhouse-operator/pkg/apis/clickhouse.altinity.com/v1"
+	"github.com/altinity/clickhouse-operator/pkg/chop"
 	a "github.com/altinity/clickhouse-operator/pkg/controller/common/announcer"
 	"github.com/altinity/clickhouse-operator/pkg/interfaces"
 	chkNamer "github.com/altinity/clickhouse-operator/pkg/model/chk/namer"
@@ -96,4 +97,30 @@ func TestResolveAllKeeperReferencesKeepsInput(t *testing.T) {
 		require.Equal(t, wantFQDN, nodes[0].Host, "build %d", build)
 		require.Equal(t, pristine, raw, "build %d changed the CR it was given", build)
 	}
+}
+
+// A keeper that is not ready leaves its reference unresolved. buildCR must say so, since reconcileCR aborts on
+// it - building from the empty ZooKeeper config would publish it to every host and leave replicated tables readonly.
+// https://github.com/Altinity/clickhouse-operator/issues/2164
+func TestBuildCRReportsUnresolvedKeeper(t *testing.T) {
+	cfg := chop.Config()
+	prev := cfg.Reconcile.Coordination.Keeper.ReadyTimeout
+	t.Cleanup(func() { cfg.Reconcile.Coordination.Keeper.ReadyTimeout = prev })
+	cfg.Reconcile.Coordination.Keeper.ReadyTimeout = 1
+
+	w, _, chi := newReadsWorker()
+	cr := chi()
+	// No CHK pod exists, so the keeper never becomes ready
+	cr.Spec.Configuration.Zookeeper = &api.ZookeeperConfig{Keeper: &api.KeeperRef{Name: "keeper"}}
+
+	built, err := w.buildCR(context.Background(), cr)
+	require.ErrorIs(t, err, ErrKeeperNotReady)
+	require.NotNil(t, built)
+}
+
+// The abort of an unresolved keeper must not wait for a spec edit: auto-recovery retries it once a pod turns Ready.
+func TestKeeperUnresolvedAbortIsRecoverable(t *testing.T) {
+	cr := &api.ClickHouseInstallation{}
+	cr.EnsureStatus().ReconcileAbortWithReason(api.StatusReasonKeeperUnresolved, "keeper not ready")
+	require.True(t, shouldTriggerAutoRecovery(cr))
 }

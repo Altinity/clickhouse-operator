@@ -24,6 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 * **Users stay available while Pods roll onto hot-reloaded passwords.** Enabling `hotReload` on the first user no longer removes that user from the users configuration of replicas that have not been replaced yet. Pods that project the hot-reload Secret now mount a separate `chi-<chi>-hot-usersd` ConfigMap, and the inactive users ConfigMap is removed once no Pod mounts it. **Upgrade note:** CHIs that already use `hotReload` get a one-time rolling restart after upgrading the operator, because their Pod template switches to the new ConfigMap. by [@alex-zaitsev](https://github.com/alex-zaitsev) in [#2207](https://github.com/Altinity/clickhouse-operator/pull/2207). Fixes [#2194](https://github.com/Altinity/clickhouse-operator/issues/2194)
 
+* **CHI reconcile no longer publishes an empty ZooKeeper config when a referenced Keeper cannot be resolved.** If the CHK is not ready within `reconcile.coordination.keeper.readyTimeout` (for example while its node reboots), the reconcile now aborts with `[KeeperUnresolved]` and the hosts keep their last good ZooKeeper configuration, instead of continuing, reaching `Completed` and leaving replicated tables readonly with `No hosts passed to ZooKeeper constructor`. Auto-recovery retries the reconcile when a pod of the CHI becomes Ready; a CHI with no pods yet is retried by a spec edit or by `onKeeperResourceUpdate: reconcile`. Fixes [#2164](https://github.com/Altinity/clickhouse-operator/issues/2164)
+
 ### Security
 
 * **Updated Go from `1.27.4` to `1.27.5`** to address `CVE-2026-97044`, `CVE-2026-97047`, `CVE-2026-97048`, `CVE-2026-97049`, `CVE-2026-97050`, and `CVE-2026-97053`.

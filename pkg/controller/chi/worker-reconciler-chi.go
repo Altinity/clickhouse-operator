@@ -78,10 +78,18 @@ func (w *worker) reconcileCR(ctx context.Context, old, new *api.ClickHouseInstal
 	// the CR permanently.
 
 	raw := new
-	new = w.buildCR(ctx, raw)
+	new, keeperErr := w.buildCR(ctx, raw)
 	new, backupSecretChanged := w.prepareBackupSecret(ctx, new, func() *api.ClickHouseInstallation {
-		return w.buildCR(ctx, raw)
+		cr, _ := w.buildCR(ctx, raw)
+		return cr
 	})
+
+	// A keeper reference that could not be resolved leaves the ZooKeeper config incomplete, possibly empty.
+	// Reconciling would publish it to every host and leave replicated tables readonly, so abort instead.
+	// The abort is recoverable (not a normalize-time reason): auto-recovery retries when a pod turns Ready.
+	if keeperErr != nil {
+		new.EnsureStatus().ReconcileAbortWithReason(api.StatusReasonKeeperUnresolved, keeperErr.Error())
+	}
 
 	// If buildCR's normalize already aborted the CR (e.g. FIPS strict rejected
 	// plain-text ZooKeeper), persist the abort and skip reconcile — otherwise
@@ -101,7 +109,7 @@ func (w *worker) reconcileCR(ctx context.Context, old, new *api.ClickHouseInstal
 			WithEvent(new, a.EventActionReconcile, a.EventReasonReconcileFailed).
 			WithAction(new).
 			M(new).F().
-			Warning("Normalize marked CR Aborted — skipping reconcile (recovery via spec edit): %s", abortErr)
+			Warning("Normalize marked CR Aborted — skipping reconcile (recovery via spec edit or auto-recovery): %s", abortErr)
 		_ = w.c.updateCRObjectStatus(ctx, new, types.UpdateStatusOptions{
 			CopyStatusOptions: types.CopyStatusOptions{
 				CopyStatusFieldGroup: types.CopyStatusFieldGroup{
@@ -233,13 +241,15 @@ func (w *worker) reconcileCR(ctx context.Context, old, new *api.ClickHouseInstal
 	return nil
 }
 
-func (w *worker) buildCR(ctx context.Context, _cr *api.ClickHouseInstallation) *api.ClickHouseInstallation {
+// buildCR returns the normalized CR. The error reports a keeper reference that could not be resolved: the CR is
+// still built, with whatever resolved, and it is up to the caller whether it may be reconciled.
+func (w *worker) buildCR(ctx context.Context, _cr *api.ClickHouseInstallation) (*api.ClickHouseInstallation, error) {
 	// Resolve all keeper references before normalization — populates ZookeeperConfig.Nodes from KeeperRef
-	_cr, err := w.resolveAllKeeperReferences(ctx, _cr)
-	if err != nil {
+	_cr, keeperErr := w.resolveAllKeeperReferences(ctx, _cr)
+	if keeperErr != nil {
 		w.a.V(1).M(_cr).F().
 			WithEvent(_cr, a.EventActionReconcile, a.EventReasonReconcileFailed).
-			Warning("Failed to resolve keeper references: %v", err)
+			Warning("Failed to resolve keeper references: %v", keeperErr)
 	}
 
 	cr := w.createTemplatedCR(_cr)
@@ -278,7 +288,7 @@ func (w *worker) buildCR(ctx context.Context, _cr *api.ClickHouseInstallation) *
 	cr.EnsureStatus().SetActionPlan(actionPlan)
 	w.a.V(1).M(cr).Info("%s", actionPlan.Log("buildCR"))
 
-	return cr
+	return cr, keeperErr
 }
 
 func (w *worker) buildCRFromObj(ctx context.Context, obj meta.Object) (*api.ClickHouseInstallation, error) {
@@ -287,7 +297,9 @@ func (w *worker) buildCRFromObj(ctx context.Context, obj meta.Object) (*api.Clic
 		w.a.M(obj).F().Error("UNABLE-1 to find obj by labels: %v err: %v", obj.GetLabels(), err)
 		return nil, err
 	}
-	return w.buildCR(ctx, _cr), nil
+	// Finalize and endpoint updates do not publish ZooKeeper config: a keeper that cannot be resolved is not an error here.
+	cr, _ := w.buildCR(ctx, _cr)
+	return cr, nil
 }
 
 func (w *worker) buildTemplates(chi *api.ClickHouseInstallation) (templates []*api.ClickHouseInstallation) {

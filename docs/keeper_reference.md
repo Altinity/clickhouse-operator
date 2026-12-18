@@ -109,8 +109,10 @@ spec:
         readyTimeout: 120  # seconds (default: 120)
 ```
 
-If the keeper pods don't become ready within the timeout, the CHI reconcile fails with
-an `ErrKeeperNotReady` error and a Kubernetes Event is emitted on the CHI resource.
+If the keeper pods don't become ready within the timeout, or the reference cannot be resolved,
+the CHI reconcile is aborted with status `Aborted` and a `[KeeperUnresolved]` error, and a Kubernetes
+Event is emitted on the CHI resource. Nothing is applied, so the hosts keep their last good ZooKeeper
+configuration. The reconcile is retried by auto-recovery when a pod of the CHI becomes Ready, or by any spec edit.
 
 ## Auto-Reconcile on Keeper Changes
 
