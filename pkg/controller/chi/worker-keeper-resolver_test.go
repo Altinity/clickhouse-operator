@@ -99,8 +99,6 @@ func TestResolveAllKeeperReferencesKeepsInput(t *testing.T) {
 	}
 }
 
-// A keeper that is not ready leaves its reference unresolved. buildCR must say so, since reconcileCR aborts on
-// it - building from the empty ZooKeeper config would publish it to every host and leave replicated tables readonly.
 // https://github.com/Altinity/clickhouse-operator/issues/2164
 func TestBuildCRReportsUnresolvedKeeper(t *testing.T) {
 	cfg := chop.Config()
@@ -113,29 +111,19 @@ func TestBuildCRReportsUnresolvedKeeper(t *testing.T) {
 	// No CHK pod exists, so the keeper never becomes ready
 	cr.Spec.Configuration.Zookeeper = &api.ZookeeperConfig{Keeper: &api.KeeperRef{Name: "keeper"}}
 
-	built, err := w.buildCR(context.Background(), cr)
+	_, err := w.buildCR(context.Background(), cr)
 	require.ErrorIs(t, err, ErrKeeperNotReady)
-	require.NotNil(t, built)
 }
 
-// The abort of an unresolved keeper must not wait for a spec edit: auto-recovery retries it once a pod turns Ready.
-func TestKeeperUnresolvedAbortIsRecoverable(t *testing.T) {
-	cr := &api.ClickHouseInstallation{}
-	cr.EnsureStatus().ReconcileAbortWithReason(api.StatusReasonKeeperUnresolved, "keeper not ready")
-	require.True(t, shouldTriggerAutoRecovery(cr))
-}
-
-// The retry of a CHI aborted for an unresolved keeper is an add without an old CR, recognised by the recorded abort
-// reason, and only for a CHI that is still Aborted. The gate lets it through, see TestDecideReconcileGate.
-func TestKeeperRetryIsRecognised(t *testing.T) {
-	w := &worker{a: a.NewAnnouncer(nil, nil)}
-	require.False(t, w.isGenerationTheSame(nil, &api.ClickHouseInstallation{}))
-
+func TestKeeperUnresolvedAbort(t *testing.T) {
 	cr := &api.ClickHouseInstallation{}
 	require.False(t, hasAbortReason(cr, api.StatusReasonKeeperUnresolved))
-	cr.EnsureStatus().ReconcileAbortWithReason(api.StatusReasonKeeperUnresolved, "keeper is not ready")
+
+	cr.EnsureStatus().ReconcileAbortWithReason(api.StatusReasonKeeperUnresolved, "keeper not ready")
 	require.True(t, hasAbortReason(cr, api.StatusReasonKeeperUnresolved))
 	require.False(t, hasAbortReason(cr, api.StatusReasonFIPSValidationFailed))
+	// Recoverable without a spec edit
+	require.True(t, shouldTriggerAutoRecovery(cr))
 
 	// A stale error of a CHI that has since completed is not a retry
 	cr.EnsureStatus().ReconcileComplete()

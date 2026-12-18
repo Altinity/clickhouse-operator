@@ -130,8 +130,7 @@ func TestDecideReconcileGate(t *testing.T) {
 			want: gateBackupSecretChanged,
 		},
 		{
-			// The retry of a CR aborted for an unresolved keeper: nothing changed and all hosts are healthy,
-			// and the action plan may even be empty. It must still reconcile, or the CR stays Aborted.
+			// Nothing changed, all hosts healthy, no action plan: the retry must still reconcile
 			name: "keeper retry with nothing else to do",
 			in: reconcileGateInputs{
 				hasReconcileWork:            false,

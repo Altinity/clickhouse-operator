@@ -34,9 +34,8 @@ const (
 	// gateBackupSecretChanged: this pass created the backup Secret or filled in its missing REST API keys, with new
 	// random values. The sidecar configuration files must get them, or the sidecars refuse the integration tables.
 	gateBackupSecretChanged reconcileGateDecision = "BackupSecretChanged"
-	// gateKeeperRetry: the CR was aborted for an unresolved keeper and this is the re-enqueue of it (no old CR).
-	// The CR is neither changed nor unhealthy, so nothing else would let it through, and it would stay Aborted
-	// after the keeper is back.
+	// gateKeeperRetry: re-enqueue of a CR aborted for an unresolved keeper. Nothing else lets it through,
+	// as the CR is neither changed nor unhealthy.
 	gateKeeperRetry reconcileGateDecision = "KeeperRetry"
 	// gateStuckHostRecovery: a host has been sustained-NotReady past its threshold.
 	gateStuckHostRecovery reconcileGateDecision = "StuckHostRecovery"
@@ -75,9 +74,8 @@ type reconcileGateInputs struct {
 	passwordSecretChanged bool
 	// backupSecretChanged is set when the backup Secret was created or completed ahead of the gate.
 	backupSecretChanged bool
-	// keeperRetry is set for the re-enqueue (an add without an old CR) of a CR whose last reconcile was aborted
-	// with KeeperUnresolved. A plain status-update event always carries the old CR, so it never sets this and
-	// the abort cannot loop on its own status write.
+	// keeperRetry: an add without an old CR of a CR Aborted with KeeperUnresolved. Status-update events carry
+	// the old CR, so the abort cannot loop on its own status write.
 	keeperRetry bool
 	// hasHostNeedingStuckRecovery is lazy: it costs live pod reads, so it is only consulted once
 	// the cheaper reasons have been ruled out.

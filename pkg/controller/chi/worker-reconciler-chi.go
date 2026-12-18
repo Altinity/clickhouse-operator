@@ -78,20 +78,18 @@ func (w *worker) reconcileCR(ctx context.Context, old, new *api.ClickHouseInstal
 	// the CR permanently.
 
 	raw := new
-	// Captured before buildCR too: the normalized CR does not carry the previous abort. An add without an old CR
-	// is how the retry of such a CR arrives, see scheduleKeeperUnresolvedRetry.
+	// Captured before buildCR: the normalized CR does not carry the previous abort.
 	keeperRetry := old == nil && hasAbortReason(raw, api.StatusReasonKeeperUnresolved)
 	new, keeperErr := w.buildCR(ctx, raw)
 	new, backupSecretChanged := w.prepareBackupSecret(ctx, new, func() *api.ClickHouseInstallation {
-		// The CR is built anew and is the one reconciled, so its keeper resolution is the one that counts
+		// The rebuilt CR is the one reconciled, so its keeper resolution is the one that counts
 		var cr *api.ClickHouseInstallation
 		cr, keeperErr = w.buildCR(ctx, raw)
 		return cr
 	})
 
-	// A keeper reference that could not be resolved leaves the ZooKeeper config incomplete, possibly empty.
-	// Reconciling would publish it to every host and leave replicated tables readonly, so abort instead.
-	// The abort is recoverable (not a normalize-time reason) and retried by itself, see scheduleKeeperUnresolvedRetry.
+	// An unresolved keeper leaves the ZooKeeper config empty or partial. Publishing it would leave replicated
+	// tables readonly, so abort. Recovery: scheduleKeeperUnresolvedRetry.
 	if keeperErr != nil {
 		new.EnsureStatus().ReconcileAbortWithReason(api.StatusReasonKeeperUnresolved, keeperErr.Error())
 		w.scheduleKeeperUnresolvedRetry(new)
@@ -250,15 +248,14 @@ func (w *worker) reconcileCR(ctx context.Context, old, new *api.ClickHouseInstal
 	return nil
 }
 
-// buildCR returns the normalized CR. The error reports a keeper reference that could not be resolved: the CR is
-// still built, with whatever resolved, and it is up to the caller whether it may be reconciled.
+// buildCR returns the normalized CR, and the error of a keeper reference that could not be resolved (the CR is built anyway).
 func (w *worker) buildCR(ctx context.Context, _cr *api.ClickHouseInstallation) (*api.ClickHouseInstallation, error) {
 	// Resolve all keeper references before normalization — populates ZookeeperConfig.Nodes from KeeperRef
-	_cr, keeperErr := w.resolveAllKeeperReferences(ctx, _cr)
-	if keeperErr != nil {
+	_cr, err := w.resolveAllKeeperReferences(ctx, _cr)
+	if err != nil {
 		w.a.V(1).M(_cr).F().
 			WithEvent(_cr, a.EventActionReconcile, a.EventReasonReconcileFailed).
-			Warning("Failed to resolve keeper references: %v", keeperErr)
+			Warning("Failed to resolve keeper references: %v", err)
 	}
 
 	cr := w.createTemplatedCR(_cr)
@@ -297,7 +294,7 @@ func (w *worker) buildCR(ctx context.Context, _cr *api.ClickHouseInstallation) (
 	cr.EnsureStatus().SetActionPlan(actionPlan)
 	w.a.V(1).M(cr).Info("%s", actionPlan.Log("buildCR"))
 
-	return cr, keeperErr
+	return cr, err
 }
 
 func (w *worker) buildCRFromObj(ctx context.Context, obj meta.Object) (*api.ClickHouseInstallation, error) {
@@ -306,7 +303,7 @@ func (w *worker) buildCRFromObj(ctx context.Context, obj meta.Object) (*api.Clic
 		w.a.M(obj).F().Error("UNABLE-1 to find obj by labels: %v err: %v", obj.GetLabels(), err)
 		return nil, err
 	}
-	// Finalize and endpoint updates do not publish ZooKeeper config: a keeper that cannot be resolved is not an error here.
+	// Finalize and endpoint updates do not publish ZooKeeper config
 	cr, _ := w.buildCR(ctx, _cr)
 	return cr, nil
 }
