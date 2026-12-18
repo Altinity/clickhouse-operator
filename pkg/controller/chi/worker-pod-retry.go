@@ -88,6 +88,19 @@ func (w *worker) recoverAbortedReconcileOnPodReady(ctx context.Context, oldPod, 
 	w.c.enqueueObject(cmd_queue.NewReconcileCHI(cmd_queue.ReconcileAdd, nil, cr))
 }
 
+// hasAbortReason reports whether the CR is Aborted with an error tagged with the reason.
+func hasAbortReason(cr *api.ClickHouseInstallation, reason string) bool {
+	if cr.EnsureStatus().GetStatus() != api.StatusAborted {
+		return false
+	}
+	for _, err := range cr.EnsureStatus().GetErrors() {
+		if strings.HasPrefix(err, "["+reason+"]") {
+			return true
+		}
+	}
+	return false
+}
+
 // shouldTriggerAutoRecovery reports whether the given CHI is a valid auto-recovery target:
 // status is Aborted and the CHI is not being deleted. Package-private and pure so it can
 // be unit-tested without constructing a worker or controller.

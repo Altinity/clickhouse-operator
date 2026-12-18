@@ -125,21 +125,19 @@ func TestKeeperUnresolvedAbortIsRecoverable(t *testing.T) {
 	require.True(t, shouldTriggerAutoRecovery(cr))
 }
 
-// The retry of a CHI aborted for an unresolved keeper is an add without an old CR. It must get past the gate: the
-// CHI is neither changed nor unhealthy, so a generation-same event would be dropped as having nothing to do.
-func TestKeeperRetryPassesTheGate(t *testing.T) {
+// The retry of a CHI aborted for an unresolved keeper is an add without an old CR, recognised by the recorded abort
+// reason, and only for a CHI that is still Aborted. The gate lets it through, see TestDecideReconcileGate.
+func TestKeeperRetryIsRecognised(t *testing.T) {
 	w := &worker{a: a.NewAnnouncer(nil, nil)}
 	require.False(t, w.isGenerationTheSame(nil, &api.ClickHouseInstallation{}))
 
-	require.True(t, decideReconcileGate(reconcileGateInputs{
-		hasReconcileWork:  true,
-		generationTheSame: false,
-		operatorIPTheSame: true,
-	}).proceeds())
-	// Not so for the same CHI delivered as a plain event of the same generation
-	require.False(t, decideReconcileGate(reconcileGateInputs{
-		hasReconcileWork:  true,
-		generationTheSame: true,
-		operatorIPTheSame: true,
-	}).proceeds())
+	cr := &api.ClickHouseInstallation{}
+	require.False(t, hasAbortReason(cr, api.StatusReasonKeeperUnresolved))
+	cr.EnsureStatus().ReconcileAbortWithReason(api.StatusReasonKeeperUnresolved, "keeper is not ready")
+	require.True(t, hasAbortReason(cr, api.StatusReasonKeeperUnresolved))
+	require.False(t, hasAbortReason(cr, api.StatusReasonFIPSValidationFailed))
+
+	// A stale error of a CHI that has since completed is not a retry
+	cr.EnsureStatus().ReconcileComplete()
+	require.False(t, hasAbortReason(cr, api.StatusReasonKeeperUnresolved))
 }

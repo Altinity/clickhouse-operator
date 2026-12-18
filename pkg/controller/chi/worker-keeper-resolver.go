@@ -116,13 +116,13 @@ func (w *worker) resolveKeeperReference(ctx context.Context, chiNamespace string
 // The delay is the keeper ready timeout, so a retry that fails again waits for the keeper for that long and is
 // then retried after the same delay - no new setting and no tight loop. The CHI is read again when the delay is
 // over: a spec edit, a reconcile that succeeded or a deletion ends the retries. It is enqueued as an add without
-// an old CR, which is how auto-recovery does it, so the gate does not take it for a reconcile with nothing to do.
+// an old CR, as auto-recovery does, which is how the gate recognises it (gateKeeperRetry).
 func (w *worker) scheduleKeeperUnresolvedRetry(cr *api.ClickHouseInstallation) {
 	delay := time.Duration(chop.Config().Reconcile.Coordination.Keeper.ReadyTimeout) * time.Second
 	namespace, name := cr.GetNamespace(), cr.GetName()
 	time.AfterFunc(delay, func() {
 		fresh, err := w.c.GetCR(&api.ClickHouseInstallation{ObjectMeta: meta.ObjectMeta{Namespace: namespace, Name: name}})
-		if err != nil || !shouldTriggerAutoRecovery(fresh) {
+		if err != nil || !shouldTriggerAutoRecovery(fresh) || !hasAbortReason(fresh, api.StatusReasonKeeperUnresolved) {
 			return
 		}
 		w.a.V(1).M(fresh).F().

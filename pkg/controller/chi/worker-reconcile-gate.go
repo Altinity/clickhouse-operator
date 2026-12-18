@@ -34,6 +34,10 @@ const (
 	// gateBackupSecretChanged: this pass created the backup Secret or filled in its missing REST API keys, with new
 	// random values. The sidecar configuration files must get them, or the sidecars refuse the integration tables.
 	gateBackupSecretChanged reconcileGateDecision = "BackupSecretChanged"
+	// gateKeeperRetry: the CR was aborted for an unresolved keeper and this is the re-enqueue of it (no old CR).
+	// The CR is neither changed nor unhealthy, so nothing else would let it through, and it would stay Aborted
+	// after the keeper is back.
+	gateKeeperRetry reconcileGateDecision = "KeeperRetry"
 	// gateStuckHostRecovery: a host has been sustained-NotReady past its threshold.
 	gateStuckHostRecovery reconcileGateDecision = "StuckHostRecovery"
 	// gateUnhealthyHosts: a host is unhealthy, so the shard may need recovery (#1704).
@@ -71,6 +75,10 @@ type reconcileGateInputs struct {
 	passwordSecretChanged bool
 	// backupSecretChanged is set when the backup Secret was created or completed ahead of the gate.
 	backupSecretChanged bool
+	// keeperRetry is set for the re-enqueue (an add without an old CR) of a CR whose last reconcile was aborted
+	// with KeeperUnresolved. A plain status-update event always carries the old CR, so it never sets this and
+	// the abort cannot loop on its own status write.
+	keeperRetry bool
 	// hasHostNeedingStuckRecovery is lazy: it costs live pod reads, so it is only consulted once
 	// the cheaper reasons have been ruled out.
 	hasHostNeedingStuckRecovery func() bool
@@ -108,6 +116,8 @@ func decideReconcileGate(in reconcileGateInputs) reconcileGateDecision {
 		return gatePasswordSecretChanged
 	case in.backupSecretChanged:
 		return gateBackupSecretChanged
+	case in.keeperRetry:
+		return gateKeeperRetry
 	case in.generationTheSame && !in.hasUnhealthyHosts:
 		return gateNothingToDo
 	case in.hasReconcileWork:

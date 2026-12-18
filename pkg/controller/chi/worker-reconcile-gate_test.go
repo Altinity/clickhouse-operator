@@ -130,6 +130,19 @@ func TestDecideReconcileGate(t *testing.T) {
 			want: gateBackupSecretChanged,
 		},
 		{
+			// The retry of a CR aborted for an unresolved keeper: nothing changed and all hosts are healthy,
+			// and the action plan may even be empty. It must still reconcile, or the CR stays Aborted.
+			name: "keeper retry with nothing else to do",
+			in: reconcileGateInputs{
+				hasReconcileWork:            false,
+				generationTheSame:           false,
+				operatorIPTheSame:           true,
+				keeperRetry:                 true,
+				hasHostNeedingStuckRecovery: alwaysFalse,
+			},
+			want: gateKeeperRetry,
+		},
+		{
 			// #1704 - an unhealthy host must not be skipped just because the spec is unchanged.
 			name: "unhealthy host with unchanged spec",
 			in: reconcileGateInputs{
@@ -187,6 +200,7 @@ func TestReconcileGateDecisionProceeds(t *testing.T) {
 		gateFinalizerInstalled:    true,
 		gateOperatorIPChanged:     true,
 		gateBackupSecretChanged:   true,
+		gateKeeperRetry:           true,
 		gateStuckHostRecovery:     true,
 		gatePasswordSecretChanged: true,
 		gateUnhealthyHosts:        true,

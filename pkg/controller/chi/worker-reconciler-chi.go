@@ -78,6 +78,9 @@ func (w *worker) reconcileCR(ctx context.Context, old, new *api.ClickHouseInstal
 	// the CR permanently.
 
 	raw := new
+	// Captured before buildCR too: the normalized CR does not carry the previous abort. An add without an old CR
+	// is how the retry of such a CR arrives, see scheduleKeeperUnresolvedRetry.
+	keeperRetry := old == nil && hasAbortReason(raw, api.StatusReasonKeeperUnresolved)
 	new, keeperErr := w.buildCR(ctx, raw)
 	new, backupSecretChanged := w.prepareBackupSecret(ctx, new, func() *api.ClickHouseInstallation {
 		// The CR is built anew and is the one reconciled, so its keeper resolution is the one that counts
@@ -164,6 +167,7 @@ func (w *worker) reconcileCR(ctx context.Context, old, new *api.ClickHouseInstal
 		hasUnhealthyHosts:               hasUnhealthyHosts,
 		operatorIPTheSame:               operatorIPTheSame,
 		backupSecretChanged:             backupSecretChanged,
+		keeperRetry:                     keeperRetry,
 		hasHostNeedingStuckRecovery:     func() bool { return w.crHasHostNeedingStuckRecovery(ctx, new) },
 		passwordSecretChanged:           passwordSecretReconcile(ctx),
 	}); decision {
@@ -177,6 +181,8 @@ func (w *worker) reconcileCR(ctx context.Context, old, new *api.ClickHouseInstal
 		w.a.M(new).F().Info("Referenced password Secret changed - continue reconcile to refresh users configuration")
 	case gateBackupSecretChanged:
 		w.a.M(new).F().Info("Backup Secret created or completed - continue reconcile to give the sidecars its new REST API credentials")
+	case gateKeeperRetry:
+		w.a.M(new).F().Info("CR was aborted for an unresolved keeper - continue reconcile to retry it")
 	case gateStuckHostRecovery:
 		w.a.M(new).F().Info("CR has a sustained-NotReady host - continue reconcile for stuck-host recovery")
 	case gateUnhealthyHosts:
