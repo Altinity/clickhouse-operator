@@ -124,3 +124,22 @@ func TestKeeperUnresolvedAbortIsRecoverable(t *testing.T) {
 	cr.EnsureStatus().ReconcileAbortWithReason(api.StatusReasonKeeperUnresolved, "keeper not ready")
 	require.True(t, shouldTriggerAutoRecovery(cr))
 }
+
+// The retry of a CHI aborted for an unresolved keeper is an add without an old CR. It must get past the gate: the
+// CHI is neither changed nor unhealthy, so a generation-same event would be dropped as having nothing to do.
+func TestKeeperRetryPassesTheGate(t *testing.T) {
+	w := &worker{a: a.NewAnnouncer(nil, nil)}
+	require.False(t, w.isGenerationTheSame(nil, &api.ClickHouseInstallation{}))
+
+	require.True(t, decideReconcileGate(reconcileGateInputs{
+		hasReconcileWork:  true,
+		generationTheSame: false,
+		operatorIPTheSame: true,
+	}).proceeds())
+	// Not so for the same CHI delivered as a plain event of the same generation
+	require.False(t, decideReconcileGate(reconcileGateInputs{
+		hasReconcileWork:  true,
+		generationTheSame: true,
+		operatorIPTheSame: true,
+	}).proceeds())
+}

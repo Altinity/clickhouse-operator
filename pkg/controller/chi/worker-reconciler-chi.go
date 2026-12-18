@@ -80,15 +80,18 @@ func (w *worker) reconcileCR(ctx context.Context, old, new *api.ClickHouseInstal
 	raw := new
 	new, keeperErr := w.buildCR(ctx, raw)
 	new, backupSecretChanged := w.prepareBackupSecret(ctx, new, func() *api.ClickHouseInstallation {
-		cr, _ := w.buildCR(ctx, raw)
+		// The CR is built anew and is the one reconciled, so its keeper resolution is the one that counts
+		var cr *api.ClickHouseInstallation
+		cr, keeperErr = w.buildCR(ctx, raw)
 		return cr
 	})
 
 	// A keeper reference that could not be resolved leaves the ZooKeeper config incomplete, possibly empty.
 	// Reconciling would publish it to every host and leave replicated tables readonly, so abort instead.
-	// The abort is recoverable (not a normalize-time reason): auto-recovery retries when a pod turns Ready.
+	// The abort is recoverable (not a normalize-time reason) and retried by itself, see scheduleKeeperUnresolvedRetry.
 	if keeperErr != nil {
 		new.EnsureStatus().ReconcileAbortWithReason(api.StatusReasonKeeperUnresolved, keeperErr.Error())
+		w.scheduleKeeperUnresolvedRetry(new)
 	}
 
 	// If buildCR's normalize already aborted the CR (e.g. FIPS strict rejected

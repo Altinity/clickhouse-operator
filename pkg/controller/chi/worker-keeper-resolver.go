@@ -28,11 +28,14 @@ import (
 	"time"
 
 	core "k8s.io/api/core/v1"
+	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	log "github.com/altinity/clickhouse-operator/pkg/announcer"
 	api "github.com/altinity/clickhouse-operator/pkg/apis/clickhouse.altinity.com/v1"
 	"github.com/altinity/clickhouse-operator/pkg/apis/common/types"
 	"github.com/altinity/clickhouse-operator/pkg/chop"
+	"github.com/altinity/clickhouse-operator/pkg/controller/chi/cmd_queue"
+	a "github.com/altinity/clickhouse-operator/pkg/controller/common/announcer"
 	"github.com/altinity/clickhouse-operator/pkg/controller/common/poller"
 )
 
@@ -104,6 +107,29 @@ func (w *worker) resolveKeeperReference(ctx context.Context, chiNamespace string
 
 	zkc.Nodes = zkc.Nodes.Append(nodes...)
 	return nil
+}
+
+// scheduleKeeperUnresolvedRetry re-enqueues a CHI that was aborted for a keeper it could not resolve, once the
+// keeper has had time to come back. Nothing else is bound to: the CHI pods may have stayed Ready throughout, so no
+// pod turns Ready, and the CHK watcher skips a keeper whose endpoints did not change.
+//
+// The delay is the keeper ready timeout, so a retry that fails again waits for the keeper for that long and is
+// then retried after the same delay - no new setting and no tight loop. The CHI is read again when the delay is
+// over: a spec edit, a reconcile that succeeded or a deletion ends the retries. It is enqueued as an add without
+// an old CR, which is how auto-recovery does it, so the gate does not take it for a reconcile with nothing to do.
+func (w *worker) scheduleKeeperUnresolvedRetry(cr *api.ClickHouseInstallation) {
+	delay := time.Duration(chop.Config().Reconcile.Coordination.Keeper.ReadyTimeout) * time.Second
+	namespace, name := cr.GetNamespace(), cr.GetName()
+	time.AfterFunc(delay, func() {
+		fresh, err := w.c.GetCR(&api.ClickHouseInstallation{ObjectMeta: meta.ObjectMeta{Namespace: namespace, Name: name}})
+		if err != nil || !shouldTriggerAutoRecovery(fresh) {
+			return
+		}
+		w.a.V(1).M(fresh).F().
+			WithEvent(fresh, a.EventActionReconcile, a.EventReasonAutoRecoveryTriggered).
+			Info("Keeper retry: CHI %s/%s is Aborted for an unresolved keeper - re-enqueuing reconcile", namespace, name)
+		w.c.enqueueObject(cmd_queue.NewReconcileCHI(cmd_queue.ReconcileAdd, nil, fresh))
+	})
 }
 
 const (
