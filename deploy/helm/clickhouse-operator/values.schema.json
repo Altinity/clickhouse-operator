@@ -943,6 +943,10 @@
                 "namespaceScoped": {
                     "description": "specifies whether to create roles and rolebindings at the cluster level or namespace level",
                     "type": "boolean"
+                },
+                "namespaceScopedCRDRead": {
+                    "description": "with `rbac.namespaceScoped`, grant `get` on the operator's own CRDs by a ClusterRole and a ClusterRoleBinding. Without it, deleting a CRD also deletes the PVCs of its CRs",
+                    "type": "boolean"
                 }
             }
         },
