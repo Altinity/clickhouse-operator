@@ -585,6 +585,8 @@ func (w *worker) finalizeReconcileAndMarkCompleted(ctx context.Context, _cr *api
 			c.SetAncestor(c.GetTarget())
 			c.SetTarget(nil)
 			c.EnsureStatus().ReconcileComplete()
+			// c is re-read from the cluster and may carry a newer generation than the one rolled out.
+			c.EnsureStatus().SetObservedGeneration(_cr.GetGeneration())
 		},
 	)
 
@@ -620,6 +622,7 @@ func (w *worker) markReconcileCompletedUnsuccessfully(ctx context.Context, cr *a
 	case errors.Is(err, common.ErrCRUDAbort):
 		cr.EnsureStatus().ReconcileAbort()
 	}
+	cr.EnsureStatus().SetObservedGeneration(cr.GetGeneration())
 	w.c.updateCRObjectStatus(ctx, cr, types.UpdateStatusOptions{
 		CopyStatusOptions: types.CopyStatusOptions{
 			CopyStatusFieldGroup: types.CopyStatusFieldGroup{
