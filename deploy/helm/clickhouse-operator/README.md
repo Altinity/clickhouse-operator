@@ -137,6 +137,7 @@ crdHook:
 | rbac.aggregate.enabled | bool | `false` | opt-in: create ClusterRoles aggregated into the builtin `view`, `edit` and `admin` roles for the operator CRDs (requires rbac.create, skipped when rbac.namespaceScoped). `view` gets read on ClickHouseKeeperInstallation only; `edit`/`admin` read ClickHouseInstallation, ClickHouseInstallationTemplate and ClickHouseOperatorConfiguration and write all but ClickHouseOperatorConfiguration |
 | rbac.create | bool | `true` | specifies whether rbac resources should be created |
 | rbac.namespaceScoped | bool | `false` | specifies whether to create roles and rolebindings at the cluster level or namespace level |
+| rbac.namespaceScopedCRDRead | bool | `false` | with `rbac.namespaceScoped`, grant `get` on the operator's own CRDs by a ClusterRole and a ClusterRoleBinding. Without it, deleting a CRD also deletes the PVCs of its CRs |
 | secret.create | bool | `true` | create a secret with operator credentials |
 | secret.password | string | `"clickhouse_operator_password"` | operator credentials password |
 | secret.username | string | `"clickhouse_operator"` | operator credentials username |

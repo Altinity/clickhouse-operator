@@ -283,6 +283,34 @@ else
 fi
 
 echo
+echo "namespace-scoped CRD read"
+# On CHI/CHK deletion the operator gets its own CRD to tell a deleted CR from a deleted CRD. CRDs are
+# cluster-scoped, so with rbac.namespaceScoped only a ClusterRoleBinding can grant the read. The crd-install
+# hook has its own ClusterRole and ClusterRoleBinding, so it is off in the counts.
+NS_SCOPED=(--set rbac.namespaceScoped=true --set crdHook.enabled=false)
+CRD_READ=("${NS_SCOPED[@]}" --set rbac.namespaceScopedCRDRead=true)
+CRD_READ_ONLY=(--show-only templates/crd-read-rbac.yaml "${CRD_READ[@]}")
+expect_count "namespaceScoped alone has no ClusterRole" ClusterRole 0 "${NS_SCOPED[@]}"
+expect_count "namespaceScoped alone has no ClusterRoleBinding" ClusterRoleBinding 0 "${NS_SCOPED[@]}"
+expect_count "namespaceScopedCRDRead adds one ClusterRole" ClusterRole 1 "${CRD_READ[@]}"
+expect_count "namespaceScopedCRDRead adds one ClusterRoleBinding" ClusterRoleBinding 1 "${CRD_READ[@]}"
+expect_absent "namespaceScopedCRDRead has no effect in cluster-wide mode" "-crd-read" \
+    --set rbac.namespaceScopedCRDRead=true
+expect_absent "namespaceScopedCRDRead has no effect without rbac.create" "-crd-read" \
+    "${CRD_READ[@]}" --set rbac.create=false
+expect_contains "grants get" "- get" "${CRD_READ_ONLY[@]}"
+expect_absent "grants no list" "- list" "${CRD_READ_ONLY[@]}"
+expect_absent "grants no write" "- update" "${CRD_READ_ONLY[@]}"
+expect_contains "limited to the CHI CRD" "- clickhouseinstallations.clickhouse.altinity.com" "${CRD_READ_ONLY[@]}"
+expect_contains "limited to the CHK CRD" "- clickhousekeeperinstallations.clickhouse-keeper.altinity.com" \
+    "${CRD_READ_ONLY[@]}"
+expect_contains "binds the operator ServiceAccount" "name: ${RELEASE}-altinity-clickhouse-operator" \
+    "${CRD_READ_ONLY[@]}"
+expect_contains "binds in the release namespace" "namespace: ${NS}" "${CRD_READ_ONLY[@]}"
+expect_contains "binds a named ServiceAccount" "name: custom-sa" \
+    "${CRD_READ_ONLY[@]}" --set serviceAccount.name=custom-sa
+
+echo
 echo "schema"
 if helm template "${RELEASE}" "${CHART}" -n "${NS}" --set serviceMonitor.keeperMetrics.enabled=notabool >/dev/null 2>&1; then
     report "values.schema.json rejects a wrong type" no "notabool was accepted for a boolean"

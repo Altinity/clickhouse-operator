@@ -1,0 +1,37 @@
+{{- if (and .Values.rbac.create .Values.rbac.namespaceScoped .Values.rbac.namespaceScopedCRDRead) -}}
+# On CHI/CHK deletion the operator gets its own CRD to tell a deleted CR (delete the child resources) from a deleted CRD
+# (keep them, PVCs included). CRDs are cluster-scoped: the rule in the namespaced Role has no effect, and the Get fails.
+# This grants `get` on the two CRDs the operator reads, and nothing else.
+# Not generated: the generator knows no other Role than the operator's.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "altinity-clickhouse-operator.fullname" . }}-crd-read
+  labels: {{ include "altinity-clickhouse-operator.labels" . | nindent 4 }}
+  annotations: {{ include "altinity-clickhouse-operator.annotations" . | nindent 4 }}
+rules:
+  - apiGroups:
+      - apiextensions.k8s.io
+    resources:
+      - customresourcedefinitions
+    resourceNames:
+      - clickhouseinstallations.clickhouse.altinity.com
+      - clickhousekeeperinstallations.clickhouse-keeper.altinity.com
+    verbs:
+      - get
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "altinity-clickhouse-operator.fullname" . }}-crd-read
+  labels: {{ include "altinity-clickhouse-operator.labels" . | nindent 4 }}
+  annotations: {{ include "altinity-clickhouse-operator.annotations" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "altinity-clickhouse-operator.fullname" . }}-crd-read
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "altinity-clickhouse-operator.serviceAccountName" . }}
+    namespace: {{ include "altinity-clickhouse-operator.namespace" . }}
+{{- end }}
