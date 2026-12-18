@@ -88,7 +88,8 @@ func (w *worker) recoverAbortedReconcileOnPodReady(ctx context.Context, oldPod, 
 	w.c.enqueueObject(cmd_queue.NewReconcileCHI(cmd_queue.ReconcileAdd, nil, cr))
 }
 
-// hasAbortReason reports whether the CR is Aborted with an error tagged with the reason.
+// hasAbortReason reports whether the CR is Aborted with an error tagged with the reason. The whole list is
+// scanned: untagged errors can be prepended after the tagged abort. A stale tag only costs a redundant retry.
 func hasAbortReason(cr *api.ClickHouseInstallation, reason string) bool {
 	if cr.EnsureStatus().GetStatus() != api.StatusAborted {
 		return false

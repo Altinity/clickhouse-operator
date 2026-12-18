@@ -125,6 +125,10 @@ func TestKeeperUnresolvedAbort(t *testing.T) {
 	// Recoverable without a spec edit
 	require.True(t, shouldTriggerAutoRecovery(cr))
 
+	// An untagged error prepended after the abort does not hide it
+	cr.EnsureStatus().PushError("some later error")
+	require.True(t, hasAbortReason(cr, api.StatusReasonKeeperUnresolved))
+
 	// A stale error of a CHI that has since completed is not a retry
 	cr.EnsureStatus().ReconcileComplete()
 	require.False(t, hasAbortReason(cr, api.StatusReasonKeeperUnresolved))

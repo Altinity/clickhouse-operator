@@ -111,14 +111,14 @@ func (w *worker) resolveKeeperReference(ctx context.Context, chiNamespace string
 
 // scheduleKeeperUnresolvedRetry re-enqueues a CHI aborted for an unresolved keeper after readyTimeout. Nothing else
 // would: the CHI pods may stay Ready, and the CHK watcher skips a keeper whose endpoints did not change.
-// The CHI is read again first, so a spec edit, a completed reconcile or a deletion ends the retries.
+// The CHI is read again first, so a spec edit (generation), a completed reconcile or a deletion ends the retries.
 // It is enqueued as an add without an old CR, which is how the gate recognises it (gateKeeperRetry).
 func (w *worker) scheduleKeeperUnresolvedRetry(cr *api.ClickHouseInstallation) {
 	delay := time.Duration(chop.Config().Reconcile.Coordination.Keeper.ReadyTimeout) * time.Second
-	namespace, name := cr.GetNamespace(), cr.GetName()
+	namespace, name, generation := cr.GetNamespace(), cr.GetName(), cr.GetGeneration()
 	time.AfterFunc(delay, func() {
 		fresh, err := w.c.GetCR(&api.ClickHouseInstallation{ObjectMeta: meta.ObjectMeta{Namespace: namespace, Name: name}})
-		if err != nil || !shouldTriggerAutoRecovery(fresh) || !hasAbortReason(fresh, api.StatusReasonKeeperUnresolved) {
+		if err != nil || fresh.GetGeneration() != generation || !shouldTriggerAutoRecovery(fresh) || !hasAbortReason(fresh, api.StatusReasonKeeperUnresolved) {
 			return
 		}
 		w.a.V(1).M(fresh).F().
