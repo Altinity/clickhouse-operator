@@ -100,14 +100,26 @@ func initClickHouse(ctx context.Context) {
 		log.V(1).Info("No namespace deny list configured - all watched namespaces will be reconciled")
 	}
 
-	// Create Informers
-	kubeInformerFactory := chi.NewInformerFactoryForCHOPGeneratedObjects(
-		kubeClient, kubeInformerFactoryResyncPeriod)
-	chopInformerFactory := chopinformers.NewSharedInformerFactoryWithOptions(
-		chopClient,
-		chopInformerFactoryResyncPeriod,
-		chopinformers.WithNamespace(chop.Config().GetInformerNamespace()),
-	)
+	// Create Informers.
+	// The watched namespaces get informers of their own - one set per namespace when they are listed by name, so that
+	// access to these namespaces is enough, or one cluster-wide set otherwise. See GetInformerNamespaces.
+	informerNamespaces := chop.Config().GetInformerNamespaces()
+	log.Info("Informer namespaces: %q", informerNamespaces)
+	if len(informerNamespaces) == 0 {
+		log.Warning("All watched namespaces are excluded - no ClickHouseInstallation will be reconciled")
+	}
+	var scopes []chi.InformerScope
+	for _, namespace := range informerNamespaces {
+		scopes = append(scopes, chi.InformerScope{
+			Namespace: namespace,
+			CHOP: chopinformers.NewSharedInformerFactoryWithOptions(
+				chopClient,
+				chopInformerFactoryResyncPeriod,
+				chopinformers.WithNamespace(namespace),
+			),
+			Kube: chi.NewInformerFactoryForCHOPGeneratedObjects(kubeClient, kubeInformerFactoryResyncPeriod, namespace),
+		})
+	}
 	chopConfigInformerFactory := chopinformers.NewSharedInformerFactoryWithOptions(
 		chopClient,
 		chopInformerFactoryResyncPeriod,
@@ -121,16 +133,17 @@ func initClickHouse(ctx context.Context) {
 		kubeClient,
 		dynamicClient,
 		chopConfigInformerFactory,
-		chopInformerFactory,
-		kubeInformerFactory,
+		scopes,
 	)
 
 	// Source password Secrets do not carry the operator app label. Watch their
 	// metadata without caching Secret data; values are fetched only when rendering.
-	secretMetadataFactory, secretMetadataInformer := newPasswordSecretMetadataInformerFactory(
-		metadataClient, chop.Config().GetInformerNamespace(),
-	)
-	chiController.WatchPasswordSecrets(chopInformerFactory, secretMetadataInformer)
+	var secretMetadataFactories []metadatainformer.SharedInformerFactory
+	for _, scope := range scopes {
+		secretMetadataFactory, secretMetadataInformer := newPasswordSecretMetadataInformerFactory(metadataClient, scope.Namespace)
+		chiController.WatchPasswordSecrets(scope.Namespace, scope.CHOP, secretMetadataInformer)
+		secretMetadataFactories = append(secretMetadataFactories, secretMetadataFactory)
+	}
 
 	// Start CHK watcher (if enabled by config)
 	chiController.StartCHKWatcher(ctx)
@@ -139,10 +152,14 @@ func initClickHouse(ctx context.Context) {
 	chiController.StartBackupConfigSync(ctx)
 
 	// Start Informers
-	kubeInformerFactory.Start(ctx.Done())
-	chopInformerFactory.Start(ctx.Done())
+	for _, scope := range scopes {
+		scope.Kube.Start(ctx.Done())
+		scope.CHOP.Start(ctx.Done())
+	}
 	chopConfigInformerFactory.Start(ctx.Done())
-	secretMetadataFactory.Start(ctx.Done())
+	for _, secretMetadataFactory := range secretMetadataFactories {
+		secretMetadataFactory.Start(ctx.Done())
+	}
 }
 
 // runClickHouse is an entry point of the application
