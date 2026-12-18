@@ -115,6 +115,52 @@ func TestBuildCRReportsUnresolvedKeeper(t *testing.T) {
 	require.ErrorIs(t, err, ErrKeeperNotReady)
 }
 
+// The nodes of a resolved keeper reach the normalized CR, so the check for an unresolved one does not fire on it
+func TestBuildCRKeepsResolvedKeeper(t *testing.T) {
+	const chkName = "keeper"
+	w, client, chi := newReadsWorker()
+	cr := chi()
+	cr.Spec.Configuration.Zookeeper = &api.ZookeeperConfig{Keeper: &api.KeeperRef{Name: chkName, ServiceType: api.KeeperServiceTypeService}}
+
+	podLabels, err := labels.ConvertSelectorToLabelsMap(chkListOptions(chkName, cr.Namespace).LabelSelector)
+	require.NoError(t, err)
+	_, err = client.CoreV1().Pods(cr.Namespace).Create(context.Background(), &core.Pod{
+		ObjectMeta: meta.ObjectMeta{Namespace: cr.Namespace, Name: chkName + "-0", Labels: podLabels},
+		Status:     core.PodStatus{Phase: core.PodRunning},
+	}, meta.CreateOptions{})
+	require.NoError(t, err)
+	svcName := chkNamer.New().Name(interfaces.NameCRService, chkApi.NewClickHouseKeeperInstallation(chkName, cr.Namespace))
+	_, err = client.CoreV1().Services(cr.Namespace).Create(context.Background(), &core.Service{
+		ObjectMeta: meta.ObjectMeta{Namespace: cr.Namespace, Name: svcName},
+		Spec:       core.ServiceSpec{Ports: []core.ServicePort{{Name: api.KpDefaultZKPortName, Port: api.KpDefaultZKPortNumber}}},
+	}, meta.CreateOptions{})
+	require.NoError(t, err)
+
+	built, err := w.buildCR(context.Background(), cr)
+	require.NoError(t, err)
+	require.Len(t, built.Spec.GetConfiguration().GetZookeeper().Nodes, 1)
+	for _, cluster := range built.Spec.GetConfiguration().GetClusters() {
+		require.Len(t, cluster.GetZookeeper().Nodes, 1)
+	}
+}
+
+// A keeper reference from a template is merged into the CR after the references are resolved
+func TestUnresolvedKeeperError(t *testing.T) {
+	keeper := &api.KeeperRef{Name: "keeper"}
+	nodes := api.ZookeeperNodes{{Host: "zk"}}
+	cr := func(top *api.ZookeeperConfig, clusterZk *api.ZookeeperConfig) *api.ClickHouseInstallation {
+		cr := &api.ClickHouseInstallation{}
+		cr.Spec.Configuration = &api.Configuration{Zookeeper: top, Clusters: []*api.Cluster{{Name: "c", Zookeeper: clusterZk}}}
+		return cr
+	}
+
+	require.NoError(t, unresolvedKeeperError(cr(nil, nil)))
+	require.NoError(t, unresolvedKeeperError(cr(&api.ZookeeperConfig{Keeper: keeper, Nodes: nodes}, nil)))
+	require.Error(t, unresolvedKeeperError(cr(&api.ZookeeperConfig{Keeper: keeper}, nil)))
+	// One cluster left behind while the installation-level reference is resolved
+	require.Error(t, unresolvedKeeperError(cr(&api.ZookeeperConfig{Keeper: keeper, Nodes: nodes}, &api.ZookeeperConfig{Keeper: keeper})))
+}
+
 func TestKeeperUnresolvedAbort(t *testing.T) {
 	cr := &api.ClickHouseInstallation{}
 	require.False(t, hasAbortReason(cr, api.StatusReasonKeeperUnresolved))

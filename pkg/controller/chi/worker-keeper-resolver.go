@@ -109,6 +109,20 @@ func (w *worker) resolveKeeperReference(ctx context.Context, chiNamespace string
 	return nil
 }
 
+// unresolvedKeeperError reports a keeper reference that is left without nodes in the normalized CR.
+// References are resolved before the templates are merged, so one that comes from a template is never resolved.
+func unresolvedKeeperError(cr *api.ClickHouseInstallation) error {
+	if zkc := cr.Spec.GetConfiguration().GetZookeeper(); zkc.HasKeeper() && len(zkc.Nodes) == 0 {
+		return fmt.Errorf("keeper %q of the CR is not resolved to nodes", zkc.Keeper.Name)
+	}
+	for _, cluster := range cr.Spec.GetConfiguration().GetClusters() {
+		if zkc := cluster.GetZookeeper(); zkc.HasKeeper() && len(zkc.Nodes) == 0 {
+			return fmt.Errorf("keeper %q of cluster %q is not resolved to nodes", zkc.Keeper.Name, cluster.GetName())
+		}
+	}
+	return nil
+}
+
 // scheduleKeeperUnresolvedRetry re-enqueues a CHI aborted for an unresolved keeper after readyTimeout. Nothing else
 // would: the CHI pods may stay Ready, and the CHK watcher skips a keeper whose endpoints did not change.
 // The CHI is read again first, so a spec edit (generation), a completed reconcile or a deletion ends the retries.

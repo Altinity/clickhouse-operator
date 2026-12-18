@@ -90,7 +90,8 @@ func (w *worker) reconcileCR(ctx context.Context, old, new *api.ClickHouseInstal
 
 	// An unresolved keeper leaves the ZooKeeper config empty or partial. Publishing it would leave replicated
 	// tables readonly, so abort. Recovery: scheduleKeeperUnresolvedRetry.
-	if keeperErr != nil {
+	// Not for a stopped or suspended CR: stopping must not depend on the keeper.
+	if keeperErr != nil && !new.IsStopped() && !new.Spec.Suspend.Value() {
 		new.EnsureStatus().ReconcileAbortWithReason(api.StatusReasonKeeperUnresolved, keeperErr.Error())
 		w.scheduleKeeperUnresolvedRetry(new)
 	}
@@ -294,6 +295,9 @@ func (w *worker) buildCR(ctx context.Context, _cr *api.ClickHouseInstallation) (
 	cr.EnsureStatus().SetActionPlan(actionPlan)
 	w.a.V(1).M(cr).Info("%s", actionPlan.Log("buildCR"))
 
+	if err == nil {
+		err = unresolvedKeeperError(cr)
+	}
 	return cr, err
 }
 
