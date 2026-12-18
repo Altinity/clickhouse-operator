@@ -7,6 +7,7 @@ import hashlib
 import base64
 import json
 import shlex
+import tempfile
 
 from e2e.retry_sleep import retry_for, retry_sleep
 
@@ -10719,6 +10720,99 @@ def test_010089(self):
                 with And("deleting the S3 store and the storage Secret"):
                     kubectl.delete(util.get_full_path(minio_manifest), ok_to_fail=True)
                     kubectl.delete(util.get_full_path(storage_manifest), ok_to_fail=True)
+            delete_test_namespace()
+
+
+@TestScenario
+@Name("test_010092. CHI deletion with the CRD read RBAC of rbac.namespaceScopedCRDRead")
+@Tags("NO_PARALLEL")
+def test_010092(self):
+    """Verify that the ClusterRole and ClusterRoleBinding of the chart value rbac.namespaceScopedCRDRead let the
+    operator get the CHI CRD.
+
+    On CHI deletion the operator gets its CRD to tell a deleted CHI from a deleted CRD. With rbac.namespaceScoped the
+    rule is in a namespaced Role, which can not grant a cluster-scoped resource, so the Get fails.
+    The test install grants the rule by the operator ClusterRole, so the test removes it there first, and then applies
+    the chart RBAC for the operator ServiceAccount.
+    NO_PARALLEL: the operator ClusterRole is shared by all tests.
+    """
+    with Given("helm is available on the test host"):
+        if kubectl.run_host_cmd("command -v helm", ok_to_fail=True).strip() == "":
+            skip("helm is not installed on the test host")
+
+    create_shell_namespace_clickhouse_template()
+
+    operator_namespace = current().context.operator_namespace
+    cluster_role = f"clickhouse-operator-{operator_namespace}"
+    service_account = f"system:serviceaccount:{operator_namespace}:clickhouse-operator"
+    crd = "clickhouseinstallations.clickhouse.altinity.com"
+    chart = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "deploy", "helm", "clickhouse-operator")
+    rbac_file = os.path.join(tempfile.gettempdir(), f"test-010092-crd-read-{operator_namespace}.yaml")
+    crd_rule = None
+    rbac_applied = False
+
+    manifest = "manifests/chi/test-010092.yaml"
+    chi = yaml_manifest.get_name(util.get_full_path(manifest))
+    chi_ref = f"{self.context.test_namespace}/{chi}"
+
+    def can_get_crd():
+        # kubectl prints a warning before the answer: the resource is not namespaced.
+        out = kubectl.launch(
+            f"auth can-i get customresourcedefinitions.apiextensions.k8s.io/{crd} --as={service_account}",
+            ns=operator_namespace,
+            ok_to_fail=True,
+        )
+        return out.strip().splitlines()[-1].strip()
+
+    try:
+        with Given("Operator ClusterRole without the rule to get CRDs"):
+            rules = json.loads(kubectl.launch(f"get clusterrole {cluster_role} -o json"))["rules"]
+            idx = next(i for i, r in enumerate(rules) if "customresourcedefinitions" in r.get("resources", []))
+            crd_rule = rules[idx]
+            patch = json.dumps([{"op": "remove", "path": f"/rules/{idx}"}])
+            kubectl.launch(f"patch clusterrole {cluster_role} --type=json -p {shlex.quote(patch)}")
+
+            with Then("the operator can not get the CHI CRD"):
+                assert can_get_crd() == "no", error()
+
+        with When("I apply the RBAC the chart renders with rbac.namespaceScopedCRDRead"):
+            rendered = kubectl.run_host_cmd(
+                f"helm template e2e {shlex.quote(chart)} --namespace {operator_namespace}"
+                " --show-only templates/crd-read-rbac.yaml"
+                " --set rbac.namespaceScoped=true --set rbac.namespaceScopedCRDRead=true"
+                " --set serviceAccount.name=clickhouse-operator"
+            )
+            with open(rbac_file, "w") as f:
+                f.write(rendered)
+            kubectl.apply(rbac_file, ns=operator_namespace)
+            rbac_applied = True
+
+            with Then("the operator can get the CHI CRD"):
+                assert can_get_crd() == "yes", error()
+
+        with When("I create and delete CHI"):
+            kubectl.create_and_check(manifest, check={"pod_count": 1, "do_not_delete": 1})
+            operator_pod = kubectl.get_operator_pod(ns=operator_namespace)
+            kubectl.launch(f"delete chi {chi}", ns=self.context.test_namespace)
+            kubectl.wait_object("chi", chi, count=0)
+
+            with Then("CHI child resources SHOULD be deleted"):
+                kubectl.wait_objects(chi, {"statefulset": 0, "pod": 0, "service": 0})
+
+            with And("Operator should log that it read the CRD and the CRD is not being deleted"):
+                logs = kubectl.launch(f"logs {operator_pod} -c clickhouse-operator", ns=operator_namespace)
+                lines = [line for line in logs.splitlines() if chi_ref in line]
+                assert any("is not being deleted" in line for line in lines), error()
+                assert not any("unable to get CRD" in line for line in lines), error()
+    finally:
+        with Finally("I restore the operator ClusterRole"):
+            if rbac_applied:
+                kubectl.delete(rbac_file, ns=operator_namespace, ok_to_fail=True)
+            if os.path.exists(rbac_file):
+                os.remove(rbac_file)
+            if crd_rule is not None:
+                patch = json.dumps([{"op": "add", "path": "/rules/-", "value": crd_rule}])
+                kubectl.launch(f"patch clusterrole {cluster_role} --type=json -p {shlex.quote(patch)}")
             delete_test_namespace()
 
 
