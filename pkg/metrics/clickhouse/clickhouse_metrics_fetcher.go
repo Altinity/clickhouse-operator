@@ -226,10 +226,12 @@ func (f *MetricsFetcher) connection() *clickhouse.Connection {
 // the full query). If tablesRegexp is set it uses merge() to query tables
 // matching the regexp; otherwise it falls back to the bundled default.
 func (f *MetricsFetcher) buildMetricsTableSource() string {
-	if f.tablesRegexp == "" {
+	if f.tablesRegexp == "" || f.tablesRegexp == "^(metrics|custom_metrics)$" {
 		return "merge('system','^(metrics|custom_metrics)$')"
 	}
-	return fmt.Sprintf("merge('system','%s')", f.tablesRegexp)
+	// These tables have dedicated readers. A broad regexp must not also
+	// emit their rows as scalars, losing dimensions or duplicating series.
+	return fmt.Sprintf("merge('system','%s') WHERE _table NOT IN ('dimensional_metrics', 'asynchronous_metrics')", f.tablesRegexp)
 }
 
 // buildMetricsSQL renders the metrics-fetch SQL by substituting the table-source
@@ -450,9 +452,11 @@ func (f *MetricsFetcher) clickHouseQueryScanRows(
 		if util.IsContextDone(ctx) {
 			return nil, ctx.Err()
 		}
-		_ = scanner(query.Rows, &data)
+		if err := scanner(query.Rows, &data); err != nil {
+			return nil, err
+		}
 	}
-	return data, nil
+	return data, query.Rows.Err()
 }
 
 // withMetricsQuerySettings appends the server-side execution cap to a scrape query.

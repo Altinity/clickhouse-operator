@@ -76,6 +76,29 @@ The Altinity Kubernetes Operator for ClickHouse is a community effort sponsored 
  * [Documentation index][all_docs_list]
 ---
  
+### Optional dimensional metrics
+
+To collect MergeTree parts by state, include the literal table name in the
+operator configuration and keep the usual scalar sources enabled.
+
+```yaml
+clickhouse:
+  metrics:
+    tablesRegexp: "^(metrics|custom_metrics|dimensional_metrics)$"
+```
+
+The exporter checks for `system.dimensional_metrics.labels` on each enabled
+scrape. Older servers without that column skip collection. The default
+regexp and a wildcard alone leave collection disabled. Keep
+`asynchronous_metrics` out of the regexp because it is already scraped separately.
+
+The gauge `chi_clickhouse_dimensional_merge_tree_parts{part_state="Active"}`
+sums all part types including projections. Each host emits at most six states
+(Temporary, PreActive, Active, Outdated, Deleting, DeleteOnDestroy).
+Other families and arbitrary labels are ignored. Keep the `part_state` label
+enabled. The internal name for `clickhouse.metrics.excludeRegexp` is
+`dimensional.merge_tree_parts`.
+
 ## License
 
 Copyright (c) 2019-2026, Altinity Inc and/or its affiliates.
