@@ -4970,6 +4970,92 @@ def test_010036_1(self):
 
 
 @TestScenario
+@Requirements(RQ_SRS_026_ClickHouseOperator_Managing_ReprovisioningVolume("1.0"))
+@Name("test_010036_2. Schema of a replica with a lost volume is not skipped when its peer rejects the operator")
+def test_010036_2(self):
+    """The schema of a rebuilt replica is read from its peers. When they reject the operator, it must not
+    record the host as migrated with no tables: the next reconcile has to create them.
+    https://github.com/Altinity/clickhouse-operator/issues/2129
+
+    1. 1 shard x 2 replicas with a replicated table and data
+    2. The peer (replica 1) rejects the queries of the operator user
+    3. Lose the volume of replica 0 and reconcile: it comes back empty and cannot read the schema from its peer
+    4. The peer accepts the operator again and reconcile again: replica 0 must get the table and the data
+    """
+    create_shell_namespace_clickhouse_template()
+
+    manifest = "manifests/chi/test-036-volume-re-provisioning-1.yaml"
+    chi = yaml_manifest.get_name(util.get_full_path(manifest))
+    cluster = "simple"
+    sts0 = f"chi-{chi}-{cluster}-0-0"
+    pvc0 = f"default-{sts0}-0"
+    pod0 = f"{sts0}-0"
+    pod1 = f"chi-{chi}-{cluster}-0-1-0"
+
+    util.require_keeper(keeper_type=self.context.keeper_type)
+
+    with Given("CHI with two replicas is created"):
+        kubectl.create_and_check(
+            manifest=manifest,
+            check={
+                "apply_templates": {current().context.clickhouse_template},
+                "pod_count": 2,
+                "do_not_delete": 1,
+            },
+        )
+        wait_for_cluster(chi, cluster, 1, 2)
+
+    with And("I create a replicated table with some data"):
+        clickhouse.query(chi, "CREATE DATABASE IF NOT EXISTS test_036 ON CLUSTER '{cluster}'")
+        create_table = """
+            CREATE TABLE IF NOT EXISTS test_036.test_local_036 ON CLUSTER '{cluster}' (a UInt32)
+            Engine = ReplicatedMergeTree('/clickhouse/{installation}/tables/{shard}/{database}/{table}', '{replica}')
+            PARTITION BY tuple()
+            ORDER BY a
+            """.replace("\r", "").replace("\n", "")
+        clickhouse.query(chi, create_table)
+        clickhouse.query(chi, "INSERT INTO test_036.test_local_036 SELECT * FROM numbers(10000)")
+
+    with When("The peer rejects the queries of the operator"):
+        # Only SELECTs are limited, so the schema cannot be read while DDL on the peer still goes through
+        # The quota lives on the peer's own volume, so replica 0 does not get it back
+        clickhouse.query(
+            chi,
+            "CREATE QUOTA IF NOT EXISTS reject_operator KEYED BY user_name "
+            "FOR INTERVAL 1 YEAR MAX query_selects = 1 TO clickhouse_operator",
+            pod=pod1,
+        )
+
+    with And("The StatefulSet and PVC of replica 0 are deleted"):
+        kubectl.launch(f"delete sts {sts0}")
+        kubectl.launch(f"delete pvc {pvc0}")
+        for i in range(1, 10):
+            if kubectl.get_count("sts", sts0) == 0 and kubectl.get_count("pvc", pvc0) == 0:
+                break
+            retry_sleep(i, 5, "StatefulSet or PVC is not deleted")
+        assert kubectl.get_count("sts", sts0) == 0, error("StatefulSet is not deleted")
+        assert kubectl.get_count("pvc", pvc0) == 0, error("PVC is not deleted")
+
+    with And("Reconcile runs while the peer rejects the operator"):
+        # Completed, or Aborted when the schema could not be read
+        kubectl.force_chi_reconcile(chi, "reconcile-peer-rejects", status=["Completed", "Aborted"])
+
+    with Then("The peer accepts the operator again"):
+        clickhouse.query(chi, "DROP QUOTA IF EXISTS reject_operator", pod=pod1)
+
+    with And("Reconcile runs again"):
+        kubectl.force_chi_reconcile(chi, "reconcile-peer-accepts")
+        wait_for_cluster(chi, cluster, 1, 2, force_wait=True)
+
+    with Then("Replica 0 has the table and the data"):
+        r = clickhouse.query_with_error(chi, pod=pod0, sql="SELECT count(*) FROM test_036.test_local_036")
+        assert r == "10000", error()
+
+    with Finally("I clean up"):
+        delete_test_namespace()
+
+
+@TestScenario
 @Requirements(RQ_SRS_026_ClickHouseOperator_Managing_StorageManagementSwitch("1.0"))
 @Name("test_010037. StorageManagement switch")
 def test_010037(self):
