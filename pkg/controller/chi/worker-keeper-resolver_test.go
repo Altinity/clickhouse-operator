@@ -17,6 +17,7 @@ package chi
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	core "k8s.io/api/core/v1"
@@ -26,9 +27,13 @@ import (
 
 	chkApi "github.com/altinity/clickhouse-operator/pkg/apis/clickhouse-keeper.altinity.com/v1"
 	api "github.com/altinity/clickhouse-operator/pkg/apis/clickhouse.altinity.com/v1"
+	"github.com/altinity/clickhouse-operator/pkg/chop"
+	chopFake "github.com/altinity/clickhouse-operator/pkg/client/clientset/versioned/fake"
+	chiKube "github.com/altinity/clickhouse-operator/pkg/controller/chi/kube"
 	a "github.com/altinity/clickhouse-operator/pkg/controller/common/announcer"
 	"github.com/altinity/clickhouse-operator/pkg/interfaces"
 	chkNamer "github.com/altinity/clickhouse-operator/pkg/model/chk/namer"
+	"github.com/altinity/clickhouse-operator/pkg/model/managers"
 )
 
 // keeperRefFakeService serves the CR-level Service of every CHK it is asked for
@@ -96,4 +101,118 @@ func TestResolveAllKeeperReferencesKeepsInput(t *testing.T) {
 		require.Equal(t, wantFQDN, nodes[0].Host, "build %d", build)
 		require.Equal(t, pristine, raw, "build %d changed the CR it was given", build)
 	}
+}
+
+// https://github.com/Altinity/clickhouse-operator/issues/2164
+func TestBuildCRReportsUnresolvedKeeper(t *testing.T) {
+	cfg := chop.Config()
+	prev := cfg.Reconcile.Coordination.Keeper.ReadyTimeout
+	t.Cleanup(func() { cfg.Reconcile.Coordination.Keeper.ReadyTimeout = prev })
+	cfg.Reconcile.Coordination.Keeper.ReadyTimeout = 1
+
+	w, _, chi := newReadsWorker()
+	cr := chi()
+	// No CHK pod exists, so the keeper never becomes ready
+	cr.Spec.Configuration.Zookeeper = &api.ZookeeperConfig{Keeper: &api.KeeperRef{Name: "keeper"}}
+
+	_, err := w.buildCR(context.Background(), cr)
+	require.ErrorIs(t, err, ErrKeeperNotReady)
+}
+
+// The nodes of a resolved keeper reach the normalized CR, so the check for an unresolved one does not fire on it
+func TestBuildCRKeepsResolvedKeeper(t *testing.T) {
+	const chkName = "keeper"
+	w, client, chi := newReadsWorker()
+	cr := chi()
+	cr.Spec.Configuration.Zookeeper = &api.ZookeeperConfig{Keeper: &api.KeeperRef{Name: chkName, ServiceType: api.KeeperServiceTypeService}}
+
+	podLabels, err := labels.ConvertSelectorToLabelsMap(chkListOptions(chkName, cr.Namespace).LabelSelector)
+	require.NoError(t, err)
+	_, err = client.CoreV1().Pods(cr.Namespace).Create(context.Background(), &core.Pod{
+		ObjectMeta: meta.ObjectMeta{Namespace: cr.Namespace, Name: chkName + "-0", Labels: podLabels},
+		Status:     core.PodStatus{Phase: core.PodRunning},
+	}, meta.CreateOptions{})
+	require.NoError(t, err)
+	svcName := chkNamer.New().Name(interfaces.NameCRService, chkApi.NewClickHouseKeeperInstallation(chkName, cr.Namespace))
+	_, err = client.CoreV1().Services(cr.Namespace).Create(context.Background(), &core.Service{
+		ObjectMeta: meta.ObjectMeta{Namespace: cr.Namespace, Name: svcName},
+		Spec:       core.ServiceSpec{Ports: []core.ServicePort{{Name: api.KpDefaultZKPortName, Port: api.KpDefaultZKPortNumber}}},
+	}, meta.CreateOptions{})
+	require.NoError(t, err)
+
+	built, err := w.buildCR(context.Background(), cr)
+	require.NoError(t, err)
+	require.Len(t, built.Spec.GetConfiguration().GetZookeeper().Nodes, 1)
+	for _, cluster := range built.Spec.GetConfiguration().GetClusters() {
+		require.Len(t, cluster.GetZookeeper().Nodes, 1)
+	}
+}
+
+// A keeper reference from a template is merged into the CR after the references are resolved
+func TestUnresolvedKeeperError(t *testing.T) {
+	keeper := &api.KeeperRef{Name: "keeper"}
+	nodes := api.ZookeeperNodes{{Host: "zk"}}
+	cr := func(top *api.ZookeeperConfig, clusterZk *api.ZookeeperConfig) *api.ClickHouseInstallation {
+		cr := &api.ClickHouseInstallation{}
+		cr.Spec.Configuration = &api.Configuration{Zookeeper: top, Clusters: []*api.Cluster{{Name: "c", Zookeeper: clusterZk}}}
+		return cr
+	}
+
+	require.NoError(t, unresolvedKeeperError(cr(nil, nil)))
+	require.NoError(t, unresolvedKeeperError(cr(&api.ZookeeperConfig{Keeper: keeper, Nodes: nodes}, nil)))
+	require.Error(t, unresolvedKeeperError(cr(&api.ZookeeperConfig{Keeper: keeper}, nil)))
+	// One cluster left behind while the installation-level reference is resolved
+	require.Error(t, unresolvedKeeperError(cr(&api.ZookeeperConfig{Keeper: keeper, Nodes: nodes}, &api.ZookeeperConfig{Keeper: keeper})))
+}
+
+func TestKeeperUnresolvedAbort(t *testing.T) {
+	cr := &api.ClickHouseInstallation{}
+	require.False(t, hasAbortReason(cr, api.StatusReasonKeeperUnresolved))
+
+	cr.EnsureStatus().ReconcileAbortWithReason(api.StatusReasonKeeperUnresolved, "keeper not ready")
+	require.True(t, hasAbortReason(cr, api.StatusReasonKeeperUnresolved))
+	require.False(t, hasAbortReason(cr, api.StatusReasonFIPSValidationFailed))
+	// Recoverable without a spec edit
+	require.True(t, shouldTriggerAutoRecovery(cr))
+
+	// An untagged error prepended after the abort does not hide it
+	cr.EnsureStatus().PushError("some later error")
+	require.True(t, hasAbortReason(cr, api.StatusReasonKeeperUnresolved))
+
+	// A stale error of a CHI that has since completed is not a retry
+	cr.EnsureStatus().ReconcileComplete()
+	require.False(t, hasAbortReason(cr, api.StatusReasonKeeperUnresolved))
+}
+
+// Every aborted pass schedules a retry, including the ones started by other events: a CR must get one at most,
+// or each extra retry keeps a chain of its own going
+func TestScheduleKeeperUnresolvedRetryOnePending(t *testing.T) {
+	cfg := chop.Config()
+	prev := cfg.Reconcile.Coordination.Keeper.ReadyTimeout
+	t.Cleanup(func() { cfg.Reconcile.Coordination.Keeper.ReadyTimeout = prev })
+	cfg.Reconcile.Coordination.Keeper.ReadyTimeout = 1
+
+	// The CR is not Aborted, so a fired retry reads it and stops: the reads count the retries that fired
+	cr := &api.ClickHouseInstallation{ObjectMeta: meta.ObjectMeta{Name: "chi", Namespace: "ns"}}
+	chopClient := chopFake.NewSimpleClientset(cr)
+	namer := managers.NewNameManager(managers.NameManagerTypeClickHouse)
+	w := &worker{c: &Controller{kube: chiKube.NewAdapter(kubeFake.NewSimpleClientset(), chopClient, namer)}}
+	reads := func() (n int) {
+		for _, action := range chopClient.Actions() {
+			if action.GetVerb() == "get" && action.GetResource().Resource == "clickhouseinstallations" {
+				n++
+			}
+		}
+		return n
+	}
+
+	w.scheduleKeeperUnresolvedRetry(cr)
+	w.scheduleKeeperUnresolvedRetry(cr)
+	require.Eventually(t, func() bool { return reads() > 0 }, 5*time.Second, 20*time.Millisecond)
+	time.Sleep(200 * time.Millisecond)
+	require.Equal(t, 1, reads(), "the second pass found a retry pending")
+
+	// The retry has fired, so the pass it starts can schedule the next one
+	w.scheduleKeeperUnresolvedRetry(cr)
+	require.Eventually(t, func() bool { return reads() == 2 }, 5*time.Second, 20*time.Millisecond)
 }

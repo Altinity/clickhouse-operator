@@ -28,11 +28,14 @@ import (
 	"time"
 
 	core "k8s.io/api/core/v1"
+	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	log "github.com/altinity/clickhouse-operator/pkg/announcer"
 	api "github.com/altinity/clickhouse-operator/pkg/apis/clickhouse.altinity.com/v1"
 	"github.com/altinity/clickhouse-operator/pkg/apis/common/types"
 	"github.com/altinity/clickhouse-operator/pkg/chop"
+	"github.com/altinity/clickhouse-operator/pkg/controller/chi/cmd_queue"
+	a "github.com/altinity/clickhouse-operator/pkg/controller/common/announcer"
 	"github.com/altinity/clickhouse-operator/pkg/controller/common/poller"
 )
 
@@ -104,6 +107,47 @@ func (w *worker) resolveKeeperReference(ctx context.Context, chiNamespace string
 
 	zkc.Nodes = zkc.Nodes.Append(nodes...)
 	return nil
+}
+
+// unresolvedKeeperError reports a keeper reference that is left without nodes in the normalized CR.
+// References are resolved before the templates are merged, so one that comes from a template is never resolved.
+func unresolvedKeeperError(cr *api.ClickHouseInstallation) error {
+	if zkc := cr.Spec.GetConfiguration().GetZookeeper(); zkc.HasKeeper() && len(zkc.Nodes) == 0 {
+		return fmt.Errorf("keeper %q of the CR is not resolved to nodes", zkc.Keeper.Name)
+	}
+	for _, cluster := range cr.Spec.GetConfiguration().GetClusters() {
+		if zkc := cluster.GetZookeeper(); zkc.HasKeeper() && len(zkc.Nodes) == 0 {
+			return fmt.Errorf("keeper %q of cluster %q is not resolved to nodes", zkc.Keeper.Name, cluster.GetName())
+		}
+	}
+	return nil
+}
+
+// scheduleKeeperUnresolvedRetry re-enqueues a CHI aborted for an unresolved keeper after readyTimeout. Nothing else
+// would: the CHI pods may stay Ready, and the CHK watcher skips a keeper whose endpoints did not change.
+// The CHI is read again first, so a completed reconcile (a spec edit that fixed the keeper, say) or a deletion ends
+// the retries. It is enqueued as an add without an old CR, which is how the gate recognises it (gateKeeperRetry).
+// Every aborted pass comes here, including the ones started by other events, so a CR gets one pending retry at most:
+// each extra one would keep a chain of its own going.
+func (w *worker) scheduleKeeperUnresolvedRetry(cr *api.ClickHouseInstallation) {
+	delay := time.Duration(chop.Config().Reconcile.Coordination.Keeper.ReadyTimeout) * time.Second
+	namespace, name := cr.GetNamespace(), cr.GetName()
+	key := namespace + "/" + name
+	if _, pending := w.c.keeperRetries.LoadOrStore(key, struct{}{}); pending {
+		return
+	}
+	time.AfterFunc(delay, func() {
+		// Before the enqueue: the pass it starts schedules the next retry
+		w.c.keeperRetries.Delete(key)
+		fresh, err := w.c.GetCR(&api.ClickHouseInstallation{ObjectMeta: meta.ObjectMeta{Namespace: namespace, Name: name}})
+		if err != nil || !shouldTriggerAutoRecovery(fresh) || !hasAbortReason(fresh, api.StatusReasonKeeperUnresolved) {
+			return
+		}
+		w.a.V(1).M(fresh).F().
+			WithEvent(fresh, a.EventActionReconcile, a.EventReasonAutoRecoveryTriggered).
+			Info("Keeper retry: CHI %s/%s is Aborted for an unresolved keeper - re-enqueuing reconcile", namespace, name)
+		w.c.enqueueObject(cmd_queue.NewReconcileCHI(cmd_queue.ReconcileAdd, nil, fresh))
+	})
 }
 
 const (
