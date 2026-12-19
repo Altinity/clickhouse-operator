@@ -70,6 +70,7 @@ type Status struct {
 	TaskID                   string                        `json:"taskID,omitempty"                   yaml:"taskID,omitempty"`
 	TaskIDsStarted           []string                      `json:"taskIDsStarted,omitempty"           yaml:"taskIDsStarted,omitempty"`
 	TaskIDsCompleted         []string                      `json:"taskIDsCompleted,omitempty"         yaml:"taskIDsCompleted,omitempty"`
+	ObservedGeneration       int64                         `json:"observedGeneration,omitempty"       yaml:"observedGeneration,omitempty"`
 	Action                   string                        `json:"action,omitempty"                   yaml:"action,omitempty"`
 	Actions                  []string                      `json:"actions,omitempty"                  yaml:"actions,omitempty"`
 	Error                    string                        `json:"error,omitempty"                    yaml:"error,omitempty"`
@@ -393,6 +394,7 @@ func prepareOptions(opts types.CopyStatusOptions) types.CopyStatusOptions {
 	if opts.FieldGroupInheritable {
 		opts.Copy.TaskIDsStarted = true
 		opts.Copy.TaskIDsCompleted = true
+		opts.Copy.ObservedGeneration = true
 		opts.Copy.Actions = true
 		opts.Copy.Errors = true
 	}
@@ -421,6 +423,7 @@ func prepareOptions(opts types.CopyStatusOptions) types.CopyStatusOptions {
 		opts.Copy.TaskID = true
 		opts.Copy.TaskIDsStarted = true
 		opts.Copy.TaskIDsCompleted = true
+		opts.Copy.ObservedGeneration = true
 		opts.Copy.Action = true
 		opts.Merge.Actions = true
 		opts.Copy.Error = true
@@ -458,6 +461,7 @@ func prepareOptions(opts types.CopyStatusOptions) types.CopyStatusOptions {
 		opts.Copy.TaskID = true
 		opts.Copy.TaskIDsStarted = true
 		opts.Copy.TaskIDsCompleted = true
+		opts.Copy.ObservedGeneration = true
 		opts.Copy.Action = true
 		opts.Merge.Actions = true
 		opts.Copy.Error = true
@@ -527,6 +531,9 @@ func (s *Status) CopyFrom(f *Status, opts types.CopyStatusOptions) {
 			}
 			if opts.Copy.TaskIDsCompleted {
 				s.TaskIDsCompleted = from.TaskIDsCompleted
+			}
+			if opts.Copy.ObservedGeneration {
+				s.ObservedGeneration = from.ObservedGeneration
 			}
 			if opts.Copy.Action {
 				s.Action = from.Action
@@ -699,6 +706,22 @@ func (s *Status) GetTaskIDsStarted() []string {
 func (s *Status) GetTaskIDsCompleted() []string {
 	return getStringArrWithReadLock(s, func(s *Status) []string {
 		return s.TaskIDsCompleted
+	})
+}
+
+// GetObservedGeneration gets the metadata.generation of the last finished reconcile
+func (s *Status) GetObservedGeneration() int64 {
+	var g int64
+	doWithReadLock(s, func(s *Status) {
+		g = s.ObservedGeneration
+	})
+	return g
+}
+
+// SetObservedGeneration sets the metadata.generation of the last finished reconcile
+func (s *Status) SetObservedGeneration(g int64) {
+	doWithWriteLock(s, func(s *Status) {
+		s.ObservedGeneration = g
 	})
 }
 

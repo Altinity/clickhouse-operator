@@ -249,16 +249,18 @@ func (w *worker) finalizeCR(
 		return true, w.c.updateCRObjectStatus(ctx, cr, updateStatusOpts)
 	}
 
-	return false, w.persistReconcileCompleted(ctx, cr)
+	// cr is re-read from the cluster and may carry a newer generation than the one rolled out.
+	return false, w.persistReconcileCompleted(ctx, cr, obj.GetGeneration())
 }
 
 // persistReconcileCompleted stamps the completion bookkeeping onto cr and writes it. The status
 // write is reported rather than discarded: a completion the operator failed to persist must not
 // be announced as one.
-func (w *worker) persistReconcileCompleted(ctx context.Context, cr *apiChk.ClickHouseKeeperInstallation) error {
+func (w *worker) persistReconcileCompleted(ctx context.Context, cr *apiChk.ClickHouseKeeperInstallation, generation int64) error {
 	cr.SetAncestor(cr.GetTarget())
 	cr.SetTarget(nil)
 	cr.EnsureStatus().ReconcileComplete()
+	cr.EnsureStatus().SetObservedGeneration(generation)
 	return w.c.updateCRObjectStatus(ctx, cr, types.UpdateStatusOptions{
 		CopyStatusOptions: types.CopyStatusOptions{
 			CopyStatusFieldGroup: types.CopyStatusFieldGroup{
@@ -352,6 +354,7 @@ func (w *worker) markReconcileCompletedUnsuccessfully(ctx context.Context, cr *a
 	case errors.Is(err, common.ErrCRUDAbort):
 		cr.EnsureStatus().ReconcileAbort()
 	}
+	cr.EnsureStatus().SetObservedGeneration(cr.GetGeneration())
 	w.c.updateCRObjectStatus(ctx, cr, types.UpdateStatusOptions{
 		CopyStatusOptions: types.CopyStatusOptions{
 			CopyStatusFieldGroup: types.CopyStatusFieldGroup{
