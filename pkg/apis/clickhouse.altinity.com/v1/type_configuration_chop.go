@@ -15,6 +15,7 @@
 package v1
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -31,6 +32,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 
 	"github.com/altinity/clickhouse-operator/pkg/apis/common/types"
 	"github.com/altinity/clickhouse-operator/pkg/apis/deployment"
@@ -896,7 +898,19 @@ type OperatorConfigLabelRuntime struct {
 }
 
 type OperatorConfigMetrics struct {
-	Labels OperatorConfigMetricsLabels `json:"labels" yaml:"labels"`
+	Labels  OperatorConfigMetricsLabels  `json:"labels" yaml:"labels"`
+	Sources OperatorConfigMetricsSources `json:"sources" yaml:"sources"`
+}
+
+// OperatorConfigMetricsSources controls which ClickHouse system tables are mirrored.
+// An unset switch enables its source.
+type OperatorConfigMetricsSources struct {
+	// Metrics enables the system tables selected by clickhouse.metrics.tablesRegexp.
+	Metrics *bool `json:"metrics,omitempty" yaml:"metrics,omitempty"`
+	// AsynchronousMetrics enables system.asynchronous_metrics.
+	AsynchronousMetrics *bool `json:"asynchronousMetrics,omitempty" yaml:"asynchronousMetrics,omitempty"`
+	// Events enables system.events.
+	Events *bool `json:"events,omitempty" yaml:"events,omitempty"`
 }
 
 type OperatorConfigMetricsLabels struct {
@@ -1072,9 +1086,19 @@ func (c *OperatorConfig) MergeFrom(from *OperatorConfig) error {
 	}
 
 	excludeRegexp := from.ClickHouse.Metrics.ExcludeRegexp
-	if err := mergo.Merge(c, *from, mergo.WithAppendSlice, mergo.WithOverride); err != nil {
+	// Merge the switches separately because mergo treats a pointer to false as
+	// empty when it dereferences the destination and source booleans.
+	overlay := *from
+	overlay.Metrics.Sources = OperatorConfigMetricsSources{}
+	if err := mergo.Merge(c, overlay, mergo.WithAppendSlice, mergo.WithOverride); err != nil {
 		return fmt.Errorf("FAIL merge config Error: %q", err)
 	}
+	sources := OperatorConfigMetricsSources{
+		Metrics:             cmp.Or(from.Metrics.Sources.Metrics, c.Metrics.Sources.Metrics),
+		AsynchronousMetrics: cmp.Or(from.Metrics.Sources.AsynchronousMetrics, c.Metrics.Sources.AsynchronousMetrics),
+		Events:              cmp.Or(from.Metrics.Sources.Events, c.Metrics.Sources.Events),
+	}
+	sources.DeepCopyInto(&c.Metrics.Sources)
 
 	// Unlike additive label/template lists, metric exclusion regexps are a complete filter set.
 	// Preserve the distinction between omitted (nil) and explicitly empty ([]) CHOPCONF values.
@@ -1423,6 +1447,19 @@ func (c *OperatorConfig) normalizeSectionClickHouseMetrics() {
 	}
 }
 
+func (c *OperatorConfig) normalizeSectionMetrics() {
+	sources := &c.Metrics.Sources
+	if sources.Metrics == nil {
+		sources.Metrics = ptr.To(true)
+	}
+	if sources.AsynchronousMetrics == nil {
+		sources.AsynchronousMetrics = ptr.To(true)
+	}
+	if sources.Events == nil {
+		sources.Events = ptr.To(true)
+	}
+}
+
 func (c *OperatorConfig) normalizeSectionReconcileCoordination() {
 	if c.Reconcile.Coordination.Keeper.ReadyTimeout <= 0 {
 		c.Reconcile.Coordination.Keeper.ReadyTimeout = defaultKeeperReadyTimeout
@@ -1500,6 +1537,7 @@ func (c *OperatorConfig) normalize() {
 	c.normalizeSectionClickHouseAccess()
 	c.normalizeSectionReconcileCoordination()
 	c.normalizeSectionClickHouseMetrics()
+	c.normalizeSectionMetrics()
 	c.normalizeSectionKeeperConfigurationFile()
 	c.normalizeSectionTemplate()
 	c.normalizeSectionReconcileRuntime()

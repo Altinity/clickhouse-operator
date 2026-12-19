@@ -476,6 +476,13 @@ spec:
   statefulSet:
     revisionHistoryLimit: 0
 
+  # Global switches for mirroring ClickHouse system tables.
+  metrics:
+    sources:
+      metrics: true
+      asynchronousMetrics: true
+      events: true
+
   ################################################
   ##
   ## Pod management
