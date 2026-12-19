@@ -64,7 +64,7 @@ func TestMigrateTablesFailureIsDeferredSentinel(t *testing.T) {
 func TestShouldMigrateTablesSkipsHostThatHasData(t *testing.T) {
 	w := &worker{}
 
-	// shouldMigrateTables consults IsStopped/IsTroubleshoot/IsInNewCluster, all of which reach
+	// shouldMigrateTables consults IsStopped/IsTroubleshoot, both of which reach
 	// through GetCR(), so the host needs a CR attached.
 	hostWithData := newTestHost()
 	hostWithData.SetHasData(true)
@@ -88,15 +88,27 @@ func TestShouldMigrateTablesForceOutranksHasData(t *testing.T) {
 		"forceMigrate must override the tables-created short-circuit")
 }
 
-// newTestHost builds a Host wired to a CR, which shouldMigrateTables needs in order to evaluate its
-// stopped/troubleshoot/new-cluster guards.
-func newTestHost() *api.Host {
+// Every host of a new CHI is migrated, the last one created included. For that host HostsAddedCount
+// has caught up with HostsCount, so IsInNewCluster() is true; skipping on it left the host out of
+// hostsWithTablesCreated, and the next reconcile then migrated it against peers that might reject
+// the operator while the hosts created before it were migrated at once.
+func TestShouldMigrateTablesDoesNotSkipLastHostOfNewCluster(t *testing.T) {
 	cr := &api.ClickHouseInstallation{}
-	// Differing counts keep IsInNewCluster false, so the HasData branch is the one under test.
 	cr.EnsureStatus().HostsCount = 2
-	cr.EnsureStatus().HostsAddedCount = 1
+	cr.EnsureStatus().HostsAddedCount = 2
 	host := &api.Host{}
 	host.SetCR(cr)
+	require.True(t, host.IsInNewCluster(), "the scenario is the last host created in a new CHI")
+
+	require.True(t, (&worker{}).shouldMigrateTables(host),
+		"the last host of a new CHI must be migrated and recorded like the ones created before it")
+}
+
+// newTestHost builds a Host wired to a CR, which shouldMigrateTables needs in order to evaluate its
+// stopped/troubleshoot guards.
+func newTestHost() *api.Host {
+	host := &api.Host{}
+	host.SetCR(&api.ClickHouseInstallation{})
 	return host
 }
 

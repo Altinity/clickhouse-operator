@@ -566,8 +566,7 @@ func (w *worker) restartNewlyAddedHosts(ctx context.Context, cr *api.ClickHouseI
 		// none can hit CLUSTER_DOESNT_EXIST (no pre-existing cluster-dependent objects at first
 		// boot) - restarting them would just add a pointless restart to every fresh install.
 		// IsInNewCluster() (no ancestor AND all hosts added this reconcile) is true exactly for a
-		// brand-new cluster; a scale-up added only some hosts, so it is false there. Same predicate
-		// shouldMigrateTables uses to tell a scale-up host from a fresh-cluster host.
+		// brand-new cluster; a scale-up added only some hosts, so it is false there.
 		if host.IsInNewCluster() {
 			return nil
 		}
