@@ -7923,6 +7923,8 @@ def test_010081(self):
                 f"fresh-install replica {pod} must not be restarted, but restartCount={restarts}"
             )
 
+    wait_for_cluster(chi, cluster, 1, 2)
+
     with And("A cluster-wide Distributed table with data and a dictionary is created"):
         clickhouse.query(chi, "CREATE TABLE test_081_local ON CLUSTER '{cluster}' (a UInt32) Engine = ReplicatedMergeTree('/clickhouse/tables/{database}/{table}', '{replica}') ORDER BY a")
         clickhouse.query(chi, "CREATE TABLE test_081_dist ON CLUSTER '{cluster}' AS test_081_local Engine = Distributed('all-sharded', default, test_081_local, rand())")
