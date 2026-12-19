@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sanity-io/litter"
@@ -87,6 +88,9 @@ type Controller struct {
 
 	// backupConfigProblems is what is wrong with the backup configuration Secrets as last warned about
 	backupConfigProblems backupConfigProblems
+
+	// keeperRetries holds namespace/name of every CHI that has a keeper retry pending
+	keeperRetries sync.Map
 
 	// chiLister lists ClickHouseInstallations so a source Secret change can
 	// find the CHIs that reference it. Nil in tests that do not watch Secrets.

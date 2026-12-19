@@ -17,6 +17,7 @@ package chi
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	core "k8s.io/api/core/v1"
@@ -27,9 +28,12 @@ import (
 	chkApi "github.com/altinity/clickhouse-operator/pkg/apis/clickhouse-keeper.altinity.com/v1"
 	api "github.com/altinity/clickhouse-operator/pkg/apis/clickhouse.altinity.com/v1"
 	"github.com/altinity/clickhouse-operator/pkg/chop"
+	chopFake "github.com/altinity/clickhouse-operator/pkg/client/clientset/versioned/fake"
+	chiKube "github.com/altinity/clickhouse-operator/pkg/controller/chi/kube"
 	a "github.com/altinity/clickhouse-operator/pkg/controller/common/announcer"
 	"github.com/altinity/clickhouse-operator/pkg/interfaces"
 	chkNamer "github.com/altinity/clickhouse-operator/pkg/model/chk/namer"
+	"github.com/altinity/clickhouse-operator/pkg/model/managers"
 )
 
 // keeperRefFakeService serves the CR-level Service of every CHK it is asked for
@@ -178,4 +182,37 @@ func TestKeeperUnresolvedAbort(t *testing.T) {
 	// A stale error of a CHI that has since completed is not a retry
 	cr.EnsureStatus().ReconcileComplete()
 	require.False(t, hasAbortReason(cr, api.StatusReasonKeeperUnresolved))
+}
+
+// Every aborted pass schedules a retry, including the ones started by other events: a CR must get one at most,
+// or each extra retry keeps a chain of its own going
+func TestScheduleKeeperUnresolvedRetryOnePending(t *testing.T) {
+	cfg := chop.Config()
+	prev := cfg.Reconcile.Coordination.Keeper.ReadyTimeout
+	t.Cleanup(func() { cfg.Reconcile.Coordination.Keeper.ReadyTimeout = prev })
+	cfg.Reconcile.Coordination.Keeper.ReadyTimeout = 1
+
+	// The CR is not Aborted, so a fired retry reads it and stops: the reads count the retries that fired
+	cr := &api.ClickHouseInstallation{ObjectMeta: meta.ObjectMeta{Name: "chi", Namespace: "ns"}}
+	chopClient := chopFake.NewSimpleClientset(cr)
+	namer := managers.NewNameManager(managers.NameManagerTypeClickHouse)
+	w := &worker{c: &Controller{kube: chiKube.NewAdapter(kubeFake.NewSimpleClientset(), chopClient, namer)}}
+	reads := func() (n int) {
+		for _, action := range chopClient.Actions() {
+			if action.GetVerb() == "get" && action.GetResource().Resource == "clickhouseinstallations" {
+				n++
+			}
+		}
+		return n
+	}
+
+	w.scheduleKeeperUnresolvedRetry(cr)
+	w.scheduleKeeperUnresolvedRetry(cr)
+	require.Eventually(t, func() bool { return reads() > 0 }, 5*time.Second, 20*time.Millisecond)
+	time.Sleep(200 * time.Millisecond)
+	require.Equal(t, 1, reads(), "the second pass found a retry pending")
+
+	// The retry has fired, so the pass it starts can schedule the next one
+	w.scheduleKeeperUnresolvedRetry(cr)
+	require.Eventually(t, func() bool { return reads() == 2 }, 5*time.Second, 20*time.Millisecond)
 }

@@ -125,14 +125,22 @@ func unresolvedKeeperError(cr *api.ClickHouseInstallation) error {
 
 // scheduleKeeperUnresolvedRetry re-enqueues a CHI aborted for an unresolved keeper after readyTimeout. Nothing else
 // would: the CHI pods may stay Ready, and the CHK watcher skips a keeper whose endpoints did not change.
-// The CHI is read again first, so a spec edit (generation), a completed reconcile or a deletion ends the retries.
-// It is enqueued as an add without an old CR, which is how the gate recognises it (gateKeeperRetry).
+// The CHI is read again first, so a completed reconcile (a spec edit that fixed the keeper, say) or a deletion ends
+// the retries. It is enqueued as an add without an old CR, which is how the gate recognises it (gateKeeperRetry).
+// Every aborted pass comes here, including the ones started by other events, so a CR gets one pending retry at most:
+// each extra one would keep a chain of its own going.
 func (w *worker) scheduleKeeperUnresolvedRetry(cr *api.ClickHouseInstallation) {
 	delay := time.Duration(chop.Config().Reconcile.Coordination.Keeper.ReadyTimeout) * time.Second
-	namespace, name, generation := cr.GetNamespace(), cr.GetName(), cr.GetGeneration()
+	namespace, name := cr.GetNamespace(), cr.GetName()
+	key := namespace + "/" + name
+	if _, pending := w.c.keeperRetries.LoadOrStore(key, struct{}{}); pending {
+		return
+	}
 	time.AfterFunc(delay, func() {
+		// Before the enqueue: the pass it starts schedules the next retry
+		w.c.keeperRetries.Delete(key)
 		fresh, err := w.c.GetCR(&api.ClickHouseInstallation{ObjectMeta: meta.ObjectMeta{Namespace: namespace, Name: name}})
-		if err != nil || fresh.GetGeneration() != generation || !shouldTriggerAutoRecovery(fresh) || !hasAbortReason(fresh, api.StatusReasonKeeperUnresolved) {
+		if err != nil || !shouldTriggerAutoRecovery(fresh) || !hasAbortReason(fresh, api.StatusReasonKeeperUnresolved) {
 			return
 		}
 		w.a.V(1).M(fresh).F().
