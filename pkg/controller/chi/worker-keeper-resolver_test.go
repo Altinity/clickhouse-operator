@@ -27,6 +27,7 @@ import (
 
 	chkApi "github.com/altinity/clickhouse-operator/pkg/apis/clickhouse-keeper.altinity.com/v1"
 	api "github.com/altinity/clickhouse-operator/pkg/apis/clickhouse.altinity.com/v1"
+	"github.com/altinity/clickhouse-operator/pkg/apis/common/types"
 	"github.com/altinity/clickhouse-operator/pkg/chop"
 	chopFake "github.com/altinity/clickhouse-operator/pkg/client/clientset/versioned/fake"
 	chiKube "github.com/altinity/clickhouse-operator/pkg/controller/chi/kube"
@@ -215,4 +216,36 @@ func TestScheduleKeeperUnresolvedRetryOnePending(t *testing.T) {
 	// The retry has fired, so the pass it starts can schedule the next one
 	w.scheduleKeeperUnresolvedRetry(cr)
 	require.Eventually(t, func() bool { return reads() == 2 }, 5*time.Second, 20*time.Millisecond)
+}
+
+// The main reconcile and finalizeCR abort alike for an unresolved keeper, unless the CR is stopped or suspended
+func TestAbortForUnresolvedKeeper(t *testing.T) {
+	cfg := chop.Config()
+	prev := cfg.Reconcile.Coordination.Keeper.ReadyTimeout
+	t.Cleanup(func() { cfg.Reconcile.Coordination.Keeper.ReadyTimeout = prev })
+	// The retry it schedules must not fire during the test
+	cfg.Reconcile.Coordination.Keeper.ReadyTimeout = 3600
+
+	w := &worker{c: &Controller{}, a: a.NewAnnouncer(nil, nil)}
+	newCR := func(name string) *api.ClickHouseInstallation {
+		return &api.ClickHouseInstallation{ObjectMeta: meta.ObjectMeta{Name: name, Namespace: "ns"}}
+	}
+
+	cr := newCR("resolved")
+	require.False(t, w.abortForUnresolvedKeeper(cr, nil))
+	require.NotEqual(t, api.StatusAborted, cr.EnsureStatus().GetStatus())
+
+	cr = newCR("unresolved")
+	require.True(t, w.abortForUnresolvedKeeper(cr, ErrKeeperNotReady))
+	require.True(t, hasAbortReason(cr, api.StatusReasonKeeperUnresolved))
+	_, pending := w.c.keeperRetries.Load("ns/unresolved")
+	require.True(t, pending, "a retry is scheduled")
+
+	cr = newCR("stopped")
+	cr.Spec.Stop = types.NewStringBool(true)
+	require.False(t, w.abortForUnresolvedKeeper(cr, ErrKeeperNotReady))
+
+	cr = newCR("suspended")
+	cr.Spec.Suspend = types.NewStringBool(true)
+	require.False(t, w.abortForUnresolvedKeeper(cr, ErrKeeperNotReady))
 }

@@ -427,7 +427,7 @@ func (w *worker) finalizeCR(
 	updateStatusOpts types.UpdateStatusOptions,
 	f func(*api.ClickHouseInstallation),
 ) (aborted bool, err error) {
-	chi, err := w.buildCRFromObj(ctx, obj)
+	chi, keeperErr, err := w.buildCRFromObj(ctx, obj)
 	if err != nil {
 		log.V(1).Error("Unable to finalize CR: %s err: %v", util.NamespacedName(obj), err)
 		return false, err
@@ -445,6 +445,12 @@ func (w *worker) finalizeCR(
 	// credential source was rejected and who therefore fell through to
 	// ClickHouse.Config.User.Default.Password.
 	aborted = chi.EnsureStatus().GetStatus() == api.StatusAborted
+
+	// The keeper can become unresolved between the main reconcile and this re-derive. Completing then would save
+	// an ancestor with no keeper nodes. An endpoint update (nil f) completes nothing, so it does not abort.
+	if !aborted && f != nil && w.abortForUnresolvedKeeper(chi, keeperErr) {
+		aborted = true
+	}
 
 	if aborted {
 		// Skip f as well as the config map. finalizeReconcileAndMarkCompleted's f calls

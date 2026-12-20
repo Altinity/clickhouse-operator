@@ -88,13 +88,7 @@ func (w *worker) reconcileCR(ctx context.Context, old, new *api.ClickHouseInstal
 		return cr
 	})
 
-	// An unresolved keeper leaves the ZooKeeper config empty or partial. Publishing it would leave replicated
-	// tables readonly, so abort. Recovery: scheduleKeeperUnresolvedRetry.
-	// Not for a stopped or suspended CR: stopping must not depend on the keeper.
-	if keeperErr != nil && !new.IsStopped() && !new.Spec.Suspend.Value() {
-		new.EnsureStatus().ReconcileAbortWithReason(api.StatusReasonKeeperUnresolved, keeperErr.Error())
-		w.scheduleKeeperUnresolvedRetry(new)
-	}
+	w.abortForUnresolvedKeeper(new, keeperErr)
 
 	// If buildCR's normalize already aborted the CR (e.g. FIPS strict rejected
 	// plain-text ZooKeeper), persist the abort and skip reconcile — otherwise
@@ -301,15 +295,30 @@ func (w *worker) buildCR(ctx context.Context, _cr *api.ClickHouseInstallation) (
 	return cr, err
 }
 
-func (w *worker) buildCRFromObj(ctx context.Context, obj meta.Object) (*api.ClickHouseInstallation, error) {
+// buildCRFromObj returns the normalized CR, the error of a keeper reference that could not be resolved, and the
+// error of reading the CR
+func (w *worker) buildCRFromObj(ctx context.Context, obj meta.Object) (*api.ClickHouseInstallation, error, error) {
 	_cr, err := w.c.GetCR(obj)
 	if err != nil {
 		w.a.M(obj).F().Error("UNABLE-1 to find obj by labels: %v err: %v", obj.GetLabels(), err)
-		return nil, err
+		return nil, nil, err
 	}
-	// Finalize and endpoint updates do not publish ZooKeeper config
-	cr, _ := w.buildCR(ctx, _cr)
-	return cr, nil
+	cr, keeperErr := w.buildCR(ctx, _cr)
+	return cr, keeperErr, nil
+}
+
+// abortForUnresolvedKeeper aborts the reconcile of a CR whose keeper reference could not be resolved, and reports
+// whether it did. The ZooKeeper config of such a CR is empty or partial: publishing it would leave replicated
+// tables readonly, and saving it as the ancestor would make it the baseline of the next action plan.
+// Recovery: scheduleKeeperUnresolvedRetry.
+// Not for a stopped or suspended CR: stopping must not depend on the keeper.
+func (w *worker) abortForUnresolvedKeeper(cr *api.ClickHouseInstallation, keeperErr error) bool {
+	if keeperErr == nil || cr.IsStopped() || cr.Spec.Suspend.Value() {
+		return false
+	}
+	cr.EnsureStatus().ReconcileAbortWithReason(api.StatusReasonKeeperUnresolved, keeperErr.Error())
+	w.scheduleKeeperUnresolvedRetry(cr)
+	return true
 }
 
 func (w *worker) buildTemplates(chi *api.ClickHouseInstallation) (templates []*api.ClickHouseInstallation) {
