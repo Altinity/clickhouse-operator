@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+* **Lost-volume recovery now drops stale replica metadata through a healthy peer.** When the first replica in a shard loses its volume, the operator runs `SYSTEM DROP REPLICA` on another replica in the shard instead of the empty or unavailable host, allowing replicated databases and tables to be recreated correctly. by [@Tyagiquamar](https://github.com/Tyagiquamar) in [#2112](https://github.com/Altinity/clickhouse-operator/pull/2112). Fixes [#2096](https://github.com/Altinity/clickhouse-operator/issues/2096)
+
 * **Keeper discovery now works when watching all namespaces.** The operator creates a cluster-wide cache when `watch.namespaces` is unset, avoiding `unknown namespace for the cache` errors when Keeper and backup controllers list namespaced resources. by [@Kitio-Tek](https://github.com/Kitio-Tek) in [#2124](https://github.com/Altinity/clickhouse-operator/pull/2124). Fixes [#2117](https://github.com/Altinity/clickhouse-operator/issues/2117)
 
 * **Pending Keeper Pods are no longer treated as started when container statuses are missing.** Keeper reconciliation now waits instead of reporting completion before an unscheduled Pod has started, such as when its PVC is not yet bound. by [@levin-kitty](https://github.com/levin-kitty) in [#2162](https://github.com/Altinity/clickhouse-operator/pull/2162)
@@ -25,6 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * **Users stay available while Pods roll onto hot-reloaded passwords.** Enabling `hotReload` on the first user no longer removes that user from the users configuration of replicas that have not been replaced yet. Pods that project the hot-reload Secret now mount a separate `chi-<chi>-hot-usersd` ConfigMap, and the inactive users ConfigMap is removed once no Pod mounts it. **Upgrade note:** CHIs that already use `hotReload` get a one-time rolling restart after upgrading the operator, because their Pod template switches to the new ConfigMap. by [@alex-zaitsev](https://github.com/alex-zaitsev) in [#2207](https://github.com/Altinity/clickhouse-operator/pull/2207). Fixes [#2194](https://github.com/Altinity/clickhouse-operator/issues/2194)
 
 * **CHI reconcile no longer publishes an empty ZooKeeper config when a referenced Keeper cannot be resolved.** If the CHK is not ready within `reconcile.coordination.keeper.readyTimeout` (for example while its node reboots), the reconcile now aborts with `[KeeperUnresolved]` and the hosts keep their last good ZooKeeper configuration, instead of continuing, reaching `Completed` and leaving replicated tables readonly with `No hosts passed to ZooKeeper constructor`. The operator retries the reconcile by itself until the keeper resolves. by [@alex-zaitsev](https://github.com/alex-zaitsev) in [#2212](https://github.com/Altinity/clickhouse-operator/pull/2212). Fixes [#2164](https://github.com/Altinity/clickhouse-operator/issues/2164)
+
+* **Metrics exporter queries now set `max_execution_time = 30`.** A scrape query that ClickHouse keeps running after the exporter has stopped waiting is stopped by the server within 30 seconds.
 
 ### Security
 
