@@ -721,13 +721,16 @@ func (rh ReconcileHost) MergeFrom(from ReconcileHost, _type MergeType) Reconcile
 	return rh
 }
 
-// ReconcileHostWait defines reconcile host wait config
+// ReconcileHostWait defines reconcile host wait config.
+// ClusterTopology (operator config only, not overridden by CR): at the end of reconcile wait for every
+// host to see the whole cluster in system.clusters.
 type ReconcileHostWait struct {
-	Exclude  *types.StringBool          `json:"exclude,omitempty"  yaml:"exclude,omitempty"`
-	Queries  *types.StringBool          `json:"queries,omitempty"  yaml:"queries,omitempty"`
-	Include  *types.StringBool          `json:"include,omitempty"  yaml:"include,omitempty"`
-	Replicas *ReconcileHostWaitReplicas `json:"replicas,omitempty" yaml:"replicas,omitempty"`
-	Probes   *ReconcileHostWaitProbes   `json:"probes,omitempty"   yaml:"probes,omitempty"`
+	Exclude         *types.StringBool          `json:"exclude,omitempty"         yaml:"exclude,omitempty"`
+	Queries         *types.StringBool          `json:"queries,omitempty"         yaml:"queries,omitempty"`
+	Include         *types.StringBool          `json:"include,omitempty"         yaml:"include,omitempty"`
+	ClusterTopology *types.StringBool          `json:"clusterTopology,omitempty" yaml:"clusterTopology,omitempty"`
+	Replicas        *ReconcileHostWaitReplicas `json:"replicas,omitempty"        yaml:"replicas,omitempty"`
+	Probes          *ReconcileHostWaitProbes   `json:"probes,omitempty"          yaml:"probes,omitempty"`
 }
 
 func (wait ReconcileHostWait) Normalize() ReconcileHostWait {
@@ -751,6 +754,7 @@ func (wait ReconcileHostWait) MergeFrom(from ReconcileHostWait, _type MergeType)
 	wait.Exclude = MergeScalar(wait.Exclude, from.Exclude, _type)
 	wait.Queries = MergeScalar(wait.Queries, from.Queries, _type)
 	wait.Include = MergeScalar(wait.Include, from.Include, _type)
+	wait.ClusterTopology = MergeScalar(wait.ClusterTopology, from.ClusterTopology, _type)
 	wait.Replicas = wait.Replicas.MergeFrom(from.Replicas, _type)
 	wait.Probes = wait.Probes.MergeFrom(from.Probes, _type)
 

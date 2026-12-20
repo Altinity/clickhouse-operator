@@ -163,6 +163,12 @@ func (s *ClusterSchemer) IsHostInCluster(ctx context.Context, host *api.Host) bo
 	return inside
 }
 
+// HostClusterHostsNum returns how many hosts of the cluster the host itself sees in system.clusters,
+// i.e. per the remote_servers it has actually loaded.
+func (s *ClusterSchemer) HostClusterHostsNum(ctx context.Context, host *api.Host) (int, error) {
+	return s.QueryHostInt(ctx, host, s.sqlClusterHostsNum(host.Runtime.Address.ClusterName))
+}
+
 // HostActiveQueriesNum returns how many active queries are on the host
 func (s *ClusterSchemer) HostActiveQueriesNum(ctx context.Context, host *api.Host) (int, error) {
 	return s.QueryHostInt(ctx, host, s.sqlActiveQueriesNum())

@@ -220,14 +220,33 @@ func (c *Generator) clusterHostsNum(cluster chi.ICluster, selector *config.HostS
 
 // shardHostsNum count hosts according to the options
 func (c *Generator) shardHostsNum(shard chi.IShard, selector *config.HostSelector) int {
-	num := 0
+	return len(remoteServersShardHosts(shard, selector))
+}
+
+// remoteServersShardHosts returns the shard's hosts that remote_servers lists for the selector.
+func remoteServersShardHosts(shard chi.IShard, selector *config.HostSelector) []*chi.Host {
+	var hosts []*chi.Host
 	shard.WalkHosts(func(host *chi.Host) error {
 		if selector.Include(host) {
-			num++
+			hosts = append(hosts, host)
 		}
 		return nil
 	})
-	return num
+	return hosts
+}
+
+// RemoteServersHosts returns the hosts of the cluster that remote_servers lists for the selector
+// (nil selector - all hosts), the same way the generator counts and renders them.
+func RemoteServersHosts(cluster chi.ICluster, selector *config.HostSelector) []*chi.Host {
+	if selector == nil {
+		selector = defaultSelectorIncludeAll()
+	}
+	var hosts []*chi.Host
+	cluster.WalkShards(func(_ int, shard chi.IShard) error {
+		hosts = append(hosts, remoteServersShardHosts(shard, selector)...)
+		return nil
+	})
+	return hosts
 }
 
 func (c *Generator) getRemoteServersReplica(host *chi.Host, b *bytes.Buffer) {

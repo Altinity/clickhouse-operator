@@ -10723,6 +10723,71 @@ def test_010089(self):
 
 
 @TestScenario
+@Tags("HEAVY")
+@Name("test_010090. ON CLUSTER DDL works right after Completed with reconcile.host.wait.clusterTopology")
+def test_010090(self):
+    """With reconcile.host.wait.clusterTopology enabled in the operator config, a CHI becomes Completed only
+    once every host sees the whole cluster in system.clusters, so ON CLUSTER DDL sent right after Completed
+    reaches all hosts. Without it, the ConfigMap with the full remote_servers reaches pods with a delay, and the
+    DDL skips the hosts that still know a smaller cluster.
+
+    Checked on a fresh install and on a scale-up, with no wait for the cluster between Completed and the DDL."""
+    create_shell_namespace_clickhouse_template()
+    util.require_keeper(keeper_type=self.context.keeper_type)
+
+    chi = "test-090-topology"
+    cluster = "default"
+
+    def check_ddl_reaches_all(replicas, table):
+        pods = [f"chi-{chi}-{cluster}-0-{replica}-0" for replica in range(replicas)]
+        for pod in pods:
+            with Then(f"{pod} sees all {replicas} hosts of the cluster at once"):
+                seen = clickhouse.query(chi, f"SELECT count() FROM system.clusters WHERE cluster='{cluster}'", pod=pod)
+                assert seen == str(replicas), error(f"{pod} sees {seen} of {replicas} hosts right after Completed")
+
+        with When(f"ON CLUSTER DDL is sent right after Completed ({replicas} replicas)"):
+            clickhouse.query(
+                chi,
+                f"CREATE TABLE {table} ON CLUSTER '{{cluster}}' (a UInt32) "
+                "Engine = ReplicatedMergeTree('/clickhouse/tables/{database}/{table}', '{replica}') ORDER BY a",
+                pod=pods[0],
+            )
+
+        for pod in pods:
+            with Then(f"table {table} exists on {pod}"):
+                exists = clickhouse.query(
+                    chi, f"SELECT count() FROM system.tables WHERE database='default' AND name='{table}'", pod=pod
+                )
+                assert exists == "1", error(f"DDL ON CLUSTER did not reach {pod}")
+
+    with Given("reconcile.host.wait.clusterTopology is enabled in the operator config"):
+        util.apply_operator_config("manifests/chopconf/test-010090-cluster-topology.yaml")
+
+    with Given("A fresh two-replica cluster"):
+        kubectl.create_and_check(
+            manifest="manifests/chi/test-090-cluster-topology-2.yaml",
+            check={"pod_count": 2, "do_not_delete": 1},
+        )
+    check_ddl_reaches_all(2, "test_090_install")
+
+    with Given("The cluster is scaled up to three replicas"):
+        kubectl.create_and_check(
+            manifest="manifests/chi/test-090-cluster-topology-3.yaml",
+            check={"pod_count": 3, "do_not_delete": 1},
+        )
+    check_ddl_reaches_all(3, "test_090_scaleup")
+
+    with Finally("I clean up"):
+        kubectl.delete(
+            util.get_full_path("manifests/chopconf/test-010090-cluster-topology.yaml", lookup_in_host=False),
+            current().context.operator_namespace,
+            ok_to_fail=True,
+        )
+        util.restart_operator()
+        delete_test_namespace()
+
+
+@TestScenario
 @Name("test_020000. Test Basic CHK functions")
 def test_020000(self):
     create_shell_namespace_clickhouse_template()
