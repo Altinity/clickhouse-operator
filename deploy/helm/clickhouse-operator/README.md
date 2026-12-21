@@ -136,6 +136,7 @@ crdHook:
 | podSecurityContext | object | `{"runAsGroup":65534,"runAsNonRoot":true,"runAsUser":65534,"seccompProfile":{"type":"RuntimeDefault"}}` | operator deployment SecurityContext, check `kubectl explain pod.spec.securityContext` for details. The default meets the restricted Pod Security Standard. Both images run as `nobody` (uid and gid 65534); the user is set by number because the kubelet can only verify `runAsNonRoot` against a numeric user. Set a key to `null` to drop that default. On OpenShift, the restricted-v2 SCC rejects a uid outside the namespace range, so set `runAsUser` and `runAsGroup` to `null` here and in `crdHook.podSecurityContext` to let it assign one. |
 | rbac.create | bool | `true` | specifies whether rbac resources should be created |
 | rbac.namespaceScoped | bool | `false` | specifies whether to create roles and rolebindings at the cluster level or namespace level |
+| rbac.namespaceScopedCRDRead | bool | `false` | with `rbac.namespaceScoped`, grant `get` on the operator's own CRDs by a ClusterRole and a ClusterRoleBinding. Without it, deleting a CRD also deletes the PVCs of its CRs |
 | secret.create | bool | `true` | create a secret with operator credentials |
 | secret.password | string | `"clickhouse_operator_password"` | operator credentials password |
 | secret.username | string | `"clickhouse_operator"` | operator credentials username |
