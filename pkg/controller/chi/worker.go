@@ -736,7 +736,19 @@ func (w *worker) setHostStatusesPreliminary(ctx context.Context, cr *api.ClickHo
 		}
 	})
 
+	markHostsExistedBeforeReconcile(cr)
 	w.logHosts(cr)
+}
+
+// markHostsExistedBeforeReconcile records which hosts existed when this reconcile
+// started. Statuses are rewritten while hosts are reconciled, some of them
+// concurrently, so the schemer reads this snapshot instead when it picks peers to copy
+// the schema from.
+func markHostsExistedBeforeReconcile(cr *api.ClickHouseInstallation) {
+	cr.WalkHosts(func(host *api.Host) error {
+		host.SetExistedBeforeReconcile(!host.GetReconcileAttributes().GetStatus().Is(types.ObjectStatusRequested))
+		return nil
+	})
 }
 
 // Log hosts statuses
