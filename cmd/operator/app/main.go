@@ -53,8 +53,8 @@ var (
 	// masterURL defines URL of kubernetes master to be used
 	masterURL string
 
-	// configmapsSecretRequest defines request for creating required defaults in configmaps and a secret to be used by the operator.
-	// This is for OCP deployment only
+	// configmapsSecretRequest requests to create ConfigMaps with the default operator configuration and the operator's Secret,
+	// when they do not exist, and exit. It is used by an init container of the OLM (OperatorHub) deployment.
 	configmapsSecretRequest bool
 )
 
@@ -64,7 +64,7 @@ func init() {
 	flag.BoolVar(&debugRequest, "debug", false, "Debug run")
 	flag.StringVar(&chopConfigFile, "config", "", "Path to clickhouse-operator config file.")
 	flag.StringVar(&masterURL, "master", "", "The address of custom Kubernetes API server. Makes sense if runs outside of the cluster and not being specified in kube config file only.")
-	flag.BoolVar(&configmapsSecretRequest, "configmaps-secret", false, "Add configmaps and secret to the namespace the operator resides")
+	flag.BoolVar(&configmapsSecretRequest, "configmaps-secret", false, "Create ConfigMaps with default configuration and the operator Secret in the operator namespace, when missing, and exit")
 }
 
 // Run is an entry point of the application
@@ -92,15 +92,9 @@ func Run() {
 
 	if configmapsSecretRequest {
 		kubeClient, _, _, _, _ := chop.GetClientset(kubeConfigFile, masterURL, chopConfigFile)
-		err := chop.HandleConfigmapsCreation(kubeClient)
-		if err != nil {
-			fmt.Printf("Error creating ConfigMaps: %v\n", err)
+		if err := chop.CreateDefaultConfigMapsAndSecret(kubeClient); err != nil {
+			fmt.Printf("Unable to create default ConfigMaps and Secret: %v\n", err)
 			os.Exit(1)
-		}
-		err = chop.HandleSecretCreation(kubeClient)
-		if err != nil {
-			fmt.Printf("Error creating Secret: %v\n", err)
-			os.Exit(2)
 		}
 		os.Exit(0)
 	}
