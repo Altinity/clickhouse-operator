@@ -1340,9 +1340,29 @@ spec:
                         valueFrom:
                           fieldRef:
                             fieldPath: metadata.namespace
+                    # The init container waits for the ConfigMaps it creates to appear in these mounts,
+                    # so the operator container starts with filled volumes. Defaults are read from the image's /etc/clickhouse-operator
                     volumeMounts:
                       - name: tmp-for-init
                         mountPath: /tmp
+                      - name: etc-clickhouse-operator-folder
+                        mountPath: /etc/clickhouse-operator-configmaps
+                      - name: etc-clickhouse-operator-confd-folder
+                        mountPath: /etc/clickhouse-operator-configmaps/chi/conf.d
+                      - name: etc-clickhouse-operator-configd-folder
+                        mountPath: /etc/clickhouse-operator-configmaps/chi/config.d
+                      - name: etc-clickhouse-operator-templatesd-folder
+                        mountPath: /etc/clickhouse-operator-configmaps/chi/templates.d
+                      - name: etc-clickhouse-operator-usersd-folder
+                        mountPath: /etc/clickhouse-operator-configmaps/chi/users.d
+                      - name: etc-keeper-operator-confd-folder
+                        mountPath: /etc/clickhouse-operator-configmaps/chk/conf.d
+                      - name: etc-keeper-operator-configd-folder
+                        mountPath: /etc/clickhouse-operator-configmaps/chk/keeper_config.d
+                      - name: etc-keeper-operator-templatesd-folder
+                        mountPath: /etc/clickhouse-operator-configmaps/chk/templates.d
+                      - name: etc-keeper-operator-usersd-folder
+                        mountPath: /etc/clickhouse-operator-configmaps/chk/users.d
                     securityContext:
                       privileged: false
                       readOnlyRootFilesystem: true
