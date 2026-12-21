@@ -50,33 +50,54 @@ func TestBuildHostAliases(t *testing.T) {
 	}
 }
 
-func TestHostServiceBreaksSelfResolution(t *testing.T) {
+func TestSelfResolutionProblems(t *testing.T) {
 	serviceTemplate := func(clusterIP string, publishNotReady bool) *api.ServiceTemplate {
 		return &api.ServiceTemplate{
 			Name: "replica-svc",
 			Spec: core.ServiceSpec{ClusterIP: clusterIP, PublishNotReadyAddresses: publishNotReady},
 		}
 	}
+	generated := serviceTemplate("", true)
+	generated.Name = ""
+	generated.GenerateName = "replica-svc-"
 	tests := []struct {
-		name            string
-		serviceTemplate *api.ServiceTemplate
-		problem         string
+		name               string
+		serviceTemplate    *api.ServiceTemplate
+		podTemplateAliases []core.HostAlias
+		problems           []string
 	}{
-		{"no template: default headless Service", nil, ""},
-		{"headless, publishes not-ready", serviceTemplate("None", true), ""},
-		{"ClusterIP Service", serviceTemplate("", true), "not headless"},
-		{"explicit ClusterIP", serviceTemplate("10.96.0.10", true), "not headless"},
-		{"headless, no not-ready addresses", serviceTemplate("None", false), "does not publish not-ready addresses"},
+		{"no template: default headless Service", nil, nil, nil},
+		{"headless, publishes not-ready", serviceTemplate("None", true), nil, nil},
+		{"ClusterIP Service", serviceTemplate("", true), nil, []string{"replica-svc is not headless"}},
+		{"explicit ClusterIP", serviceTemplate("10.96.0.10", true), nil, []string{"replica-svc is not headless"}},
+		{"generateName template", generated, nil, []string{"replica-svc- is not headless"}},
+		{"headless, no not-ready addresses", serviceTemplate("None", false), nil, []string{"does not publish not-ready addresses"}},
+		{"pod template maps the host elsewhere", nil,
+			[]core.HostAlias{{IP: "10.0.0.1", Hostnames: []string{"other", "chi-a-b-0-0"}}},
+			[]string{"map chi-a-b-0-0 to 10.0.0.1"}},
+		{"pod template maps the host to loopback", nil,
+			[]core.HostAlias{{IP: "127.0.0.1", Hostnames: []string{"chi-a-b-0-0"}}, {IP: "::1", Hostnames: []string{"chi-a-b-0-0"}}},
+			nil},
+		{"pod template maps other names", nil, []core.HostAlias{{IP: "10.0.0.1", Hostnames: []string{"other"}}}, nil},
+		{"both Service and pod template", serviceTemplate("", true),
+			[]core.HostAlias{{IP: "10.0.0.1", Hostnames: []string{"chi-a-b-0-0"}}},
+			[]string{"is not headless", "map chi-a-b-0-0 to 10.0.0.1"}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			problem := hostServiceBreaksSelfResolution(tc.serviceTemplate)
-			if tc.problem == "" {
-				require.Empty(t, problem)
-				return
+			problems := selfResolutionProblems("chi-a-b-0-0", tc.serviceTemplate, tc.podTemplateAliases)
+			require.Len(t, problems, len(tc.problems), problems)
+			for i := range tc.problems {
+				require.Contains(t, problems[i], tc.problems[i])
 			}
-			require.Contains(t, problem, tc.problem)
-			require.Contains(t, problem, "replica-svc")
 		})
 	}
+}
+
+func TestIsFirstSelfResolutionWarning(t *testing.T) {
+	require.True(t, isFirstSelfResolutionWarning("ns1", "chi-a-b-0-0", "problem 1"))
+	require.False(t, isFirstSelfResolutionWarning("ns1", "chi-a-b-0-0", "problem 1"), "same host and problem")
+	require.True(t, isFirstSelfResolutionWarning("ns1", "chi-a-b-0-0", "problem 2"), "another problem")
+	require.True(t, isFirstSelfResolutionWarning("ns1", "chi-a-b-0-1", "problem 1"), "another host")
+	require.True(t, isFirstSelfResolutionWarning("ns2", "chi-a-b-0-0", "problem 1"), "another namespace")
 }

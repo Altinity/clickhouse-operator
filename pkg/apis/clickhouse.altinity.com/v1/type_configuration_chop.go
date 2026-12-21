@@ -1482,7 +1482,6 @@ func (c *OperatorConfig) normalizeSectionPod() {
 	if c.Pod.TerminationGracePeriod == 0 {
 		c.Pod.TerminationGracePeriod = defaultTerminationGracePeriod
 	}
-	c.Pod.LocalhostHostAlias = *c.Pod.LocalhostHostAlias.Normalize(true)
 }
 
 // IsLocalhostHostAliasEnabled tells whether pods get the "127.0.0.1 <host service name>" hostAlias.
@@ -1491,13 +1490,23 @@ func (c *OperatorConfig) normalizeSectionPod() {
 // that check independent of DNS. Without it a pod that starts before DNS has its address, or a host
 // Service that is not headless, makes ClickHouse treat its own replica as remote until remote_servers
 // changes: prefer_localhost_replica stops working, SELECTs and Distributed INSERTs into its own shard
-// go over the network, and ON CLUSTER DDL may not find the host. Anything but an explicit false
-// value ("no", "false", "0", ...) keeps the alias.
+// go over the network, parallel replicas queries fail. Anything but an explicit false value
+// ("no", "false", "0", "off", "disable", "disabled") keeps the alias, a value it does not recognize too:
+// IsLocalhostHostAliasValueUnrecognized tells about that.
 func (c *OperatorConfig) IsLocalhostHostAliasEnabled() bool {
 	if c == nil {
 		return true
 	}
 	return !c.Pod.LocalhostHostAlias.IsFalse()
+}
+
+// IsLocalhostHostAliasValueUnrecognized tells whether pod.localhostHostAlias holds a value that is neither
+// empty nor a bool, such as "none" or "no ". Such a value keeps the alias.
+func (c *OperatorConfig) IsLocalhostHostAliasValueUnrecognized() bool {
+	if c == nil {
+		return false
+	}
+	return c.Pod.LocalhostHostAlias != "" && !c.Pod.LocalhostHostAlias.IsValid()
 }
 
 func (c *OperatorConfig) normalizeSectionBackup() {

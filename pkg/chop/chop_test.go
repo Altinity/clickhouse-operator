@@ -32,6 +32,7 @@ func TestWarnIfLocalhostHostAliasDisabled(t *testing.T) {
 		{"yes", false},
 		{"no", true},
 		{"false", true},
+		{"none", true},
 	}
 	for _, tc := range tests {
 		t.Run(string(tc.value), func(t *testing.T) {

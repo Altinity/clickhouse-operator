@@ -25,28 +25,33 @@ import (
 // as written in config.yaml and after normalization.
 func TestLocalhostHostAlias(t *testing.T) {
 	tests := []struct {
-		name    string
-		yaml    string
-		enabled bool
+		name         string
+		yaml         string
+		enabled      bool
+		unrecognized bool
 	}{
-		{"absent", "pod:\n  terminationGracePeriod: 30\n", true},
-		{"empty string", "pod:\n  localhostHostAlias: \"\"\n", true},
-		{"yes", "pod:\n  localhostHostAlias: \"yes\"\n", true},
-		{"native true", "pod:\n  localhostHostAlias: true\n", true},
-		{"unrecognized value", "pod:\n  localhostHostAlias: \"maybe\"\n", true},
-		{"no", "pod:\n  localhostHostAlias: \"no\"\n", false},
-		{"false", "pod:\n  localhostHostAlias: \"false\"\n", false},
-		{"native false", "pod:\n  localhostHostAlias: false\n", false},
-		{"0", "pod:\n  localhostHostAlias: \"0\"\n", false},
-		{"Disabled", "pod:\n  localhostHostAlias: \"Disabled\"\n", false},
+		{"absent", "pod:\n  terminationGracePeriod: 30\n", true, false},
+		{"empty string", "pod:\n  localhostHostAlias: \"\"\n", true, false},
+		{"yes", "pod:\n  localhostHostAlias: \"yes\"\n", true, false},
+		{"native true", "pod:\n  localhostHostAlias: true\n", true, false},
+		{"unrecognized value", "pod:\n  localhostHostAlias: \"maybe\"\n", true, true},
+		{"none", "pod:\n  localhostHostAlias: \"none\"\n", true, true},
+		{"no with trailing space", "pod:\n  localhostHostAlias: \"no \"\n", true, true},
+		{"no", "pod:\n  localhostHostAlias: \"no\"\n", false, false},
+		{"false", "pod:\n  localhostHostAlias: \"false\"\n", false, false},
+		{"native false", "pod:\n  localhostHostAlias: false\n", false, false},
+		{"0", "pod:\n  localhostHostAlias: \"0\"\n", false, false},
+		{"Disabled", "pod:\n  localhostHostAlias: \"Disabled\"\n", false, false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			c := &OperatorConfig{}
 			require.NoError(t, yaml.Unmarshal([]byte(tc.yaml), c))
 			require.Equal(t, tc.enabled, c.IsLocalhostHostAliasEnabled(), "as parsed")
+			require.Equal(t, tc.unrecognized, c.IsLocalhostHostAliasValueUnrecognized(), "as parsed")
 			c.normalizeSectionPod()
 			require.Equal(t, tc.enabled, c.IsLocalhostHostAliasEnabled(), "after normalization")
+			require.Equal(t, tc.unrecognized, c.IsLocalhostHostAliasValueUnrecognized(), "after normalization, the value is kept for the warning")
 		})
 	}
 }
@@ -54,4 +59,5 @@ func TestLocalhostHostAlias(t *testing.T) {
 func TestLocalhostHostAliasNilConfig(t *testing.T) {
 	var c *OperatorConfig
 	require.True(t, c.IsLocalhostHostAliasEnabled())
+	require.False(t, c.IsLocalhostHostAliasValueUnrecognized())
 }

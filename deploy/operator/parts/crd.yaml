@@ -9678,8 +9678,8 @@ spec:
                         Default "yes". With it ClickHouse always sees its own replica in `remote_servers` as local.
                         Turn it off only when an admission policy forbids hostAliases (e.g. Gatekeeper podsecurity):
                         then ClickHouse resolves its own name through DNS once, when it loads `remote_servers`, and may
-                        treat its own replica as remote until `remote_servers` changes (`prefer_localhost_replica` stops
-                        working, ON CLUSTER DDL may not find the host). Changing it restarts all pods.
+                        treat its own replica as remote until `remote_servers` is loaded again (`prefer_localhost_replica`
+                        stops working, parallel replicas queries fail). Keeper does not need it. Changing it restarts all pods.
                         See docs/operator_configuration.md#pod
                 backup:
                   type: object
