@@ -4,6 +4,8 @@ metadata:
   name: clickhouserestores.clickhouse.altinity.com
   labels:
     clickhouse.altinity.com/chop: 0.28.1
+  annotations:
+    helm.sh/resource-policy: keep
 spec:
   group: clickhouse.altinity.com
   scope: Namespaced

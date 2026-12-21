@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 * **Helm chart now supports custom names for metrics ports.** Set `operator.metricsPortName` (port 9999) and `metrics.portName` (port 8888) to rename the ports consistently in the Deployment, Service, and ServiceMonitor. Defaults remain `op-metrics` and `ch-metrics`; update custom probes or external monitors if you rename them. by [@loglapa](https://github.com/loglapa) in [#2205](https://github.com/Altinity/clickhouse-operator/pull/2205). Fixes [#2202](https://github.com/Altinity/clickhouse-operator/issues/2202)
 
+* **CRDs now carry the `helm.sh/resource-policy: keep` annotation.** Packagers who ship the CRDs from the `templates/` directory of their own Helm chart no longer lose every CHI and CHK on `helm uninstall`. Nothing changes for the bundle, `kubectl apply` or this chart, which installs the CRDs from `crds/` or the CRD hook Job. Fixes [#2220](https://github.com/Altinity/clickhouse-operator/issues/2220)
+
 ### Fixed
 
 * **Lost-volume recovery now drops stale replica metadata through a healthy peer.** When the first replica in a shard loses its volume, the operator runs `SYSTEM DROP REPLICA` on another replica in the shard instead of the empty or unavailable host, allowing replicated databases and tables to be recreated correctly. by [@Tyagiquamar](https://github.com/Tyagiquamar) in [#2112](https://github.com/Altinity/clickhouse-operator/pull/2112). Fixes [#2096](https://github.com/Altinity/clickhouse-operator/issues/2096)
