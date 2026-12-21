@@ -6,7 +6,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.28.1](https://github.com/Altinity/clickhouse-operator/compare/release-0.28.0...0.28.1)
 
+### Added
+
+* **Helm chart now supports custom names for metrics ports.** Set `operator.metricsPortName` (port 9999) and `metrics.portName` (port 8888) to rename the ports consistently in the Deployment, Service, and ServiceMonitor. Defaults remain `op-metrics` and `ch-metrics`; update custom probes or external monitors if you rename them. by [@loglapa](https://github.com/loglapa) in [#2205](https://github.com/Altinity/clickhouse-operator/pull/2205). Fixes [#2202](https://github.com/Altinity/clickhouse-operator/issues/2202)
+
 ### Fixed
+
+* **Lost-volume recovery now drops stale replica metadata through a healthy peer.** When the first replica in a shard loses its volume, the operator runs `SYSTEM DROP REPLICA` on another replica in the shard instead of the empty or unavailable host, allowing replicated databases and tables to be recreated correctly. by [@Tyagiquamar](https://github.com/Tyagiquamar) in [#2112](https://github.com/Altinity/clickhouse-operator/pull/2112). Fixes [#2096](https://github.com/Altinity/clickhouse-operator/issues/2096)
 
 * **Keeper discovery now works when watching all namespaces.** The operator creates a cluster-wide cache when `watch.namespaces` is unset, avoiding `unknown namespace for the cache` errors when Keeper and backup controllers list namespaced resources. by [@Kitio-Tek](https://github.com/Kitio-Tek) in [#2124](https://github.com/Altinity/clickhouse-operator/pull/2124). Fixes [#2117](https://github.com/Altinity/clickhouse-operator/issues/2117)
 
@@ -17,6 +23,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * **Metrics exporter now fails startup when an HTTP endpoint cannot bind.** If the metrics or CHI-list listener cannot open, the exporter reports an error and exits instead of running without metrics, allowing Kubernetes to restart it. by [@loglapa](https://github.com/loglapa) in [#2187](https://github.com/Altinity/clickhouse-operator/pull/2187). Addresses [#2178](https://github.com/Altinity/clickhouse-operator/issues/2178)
 
 * **Keeper status updates no longer trigger repeated reconciliation.** The operator now filters Keeper watch events using the action plan, avoiding a tight reconcile loop after a CHK reaches `Completed` and preventing repeated CHI reconcile interruptions when `onKeeperResourceUpdate: reconcile` is enabled. Spec, label, finalizer, and deletion changes still trigger reconciliation. by [@alex-zaitsev](https://github.com/alex-zaitsev) in [#2204](https://github.com/Altinity/clickhouse-operator/pull/2204). Fixes [#2107](https://github.com/Altinity/clickhouse-operator/issues/2107)
+
+* **Users stay available while Pods roll onto hot-reloaded passwords.** Enabling `hotReload` on the first user no longer removes that user from the users configuration of replicas that have not been replaced yet. Pods that project the hot-reload Secret now mount a separate `chi-<chi>-hot-usersd` ConfigMap, and the inactive users ConfigMap is removed once no Pod mounts it. **Upgrade note:** CHIs that already use `hotReload` get a one-time rolling restart after upgrading the operator, because their Pod template switches to the new ConfigMap. by [@alex-zaitsev](https://github.com/alex-zaitsev) in [#2207](https://github.com/Altinity/clickhouse-operator/pull/2207). Fixes [#2194](https://github.com/Altinity/clickhouse-operator/issues/2194)
+
+* **Metrics exporter queries now set `max_execution_time = 30`.** A scrape query that ClickHouse keeps running after the exporter has stopped waiting is stopped by the server within 30 seconds.
 
 ### Security
 

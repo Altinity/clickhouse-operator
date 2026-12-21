@@ -39,6 +39,7 @@ import (
 	"github.com/altinity/clickhouse-operator/pkg/interfaces"
 	"github.com/altinity/clickhouse-operator/pkg/model"
 	"github.com/altinity/clickhouse-operator/pkg/model/chi/config"
+	"github.com/altinity/clickhouse-operator/pkg/model/chi/namer"
 	commonNormalizer "github.com/altinity/clickhouse-operator/pkg/model/common/normalizer"
 	"github.com/altinity/clickhouse-operator/pkg/util"
 )
@@ -501,12 +502,22 @@ func (w *worker) reconcileCRAuxObjectsFinal(ctx context.Context, cr *api.ClickHo
 	// Host rollout has finished, so a Secret that hotReload no longer uses can
 	// be removed once the new Pods have dropped the projected volume. The
 	// preliminary pass keeps it while the previous Pods still mount it.
-	if !cr.GetRuntime().GetAttributes().GetHotReloadUsers() {
+	// The same holds for the users ConfigMap the spec no longer selects.
+	if deferred {
+		return err
+	}
+	if !namer.UsesHotReloadUsers(cr) {
 		if delErr := w.deleteObsoleteHotReloadUsersSecret(ctx, cr); delErr != nil {
 			w.a.F().Error("failed to delete obsolete hot-reload users Secret. err: %v", delErr)
 			if err == nil {
 				err = delErr
 			}
+		}
+	}
+	if delErr := w.deleteInactiveUsersConfigMap(ctx, cr); delErr != nil {
+		w.a.F().Error("failed to delete inactive users ConfigMap. err: %v", delErr)
+		if err == nil {
+			err = delErr
 		}
 	}
 	return err
