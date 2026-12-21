@@ -123,11 +123,16 @@ func (c *CHOp) logUpdate(name, value string) {
 
 // WarnIfLocalhostHostAliasDisabled warns when pod.localhostHostAlias is off, so the operator no longer
 // adds "127.0.0.1 <host service name>" to the hostAliases of ClickHouse and Keeper pods, or when its value
-// is not recognized, so the alias stays. Returns whether it warned.
+// or the value of pod.localhostHostAliasIPv6 is not recognized. Returns whether it warned.
 func WarnIfLocalhostHostAliasDisabled(config *api.OperatorConfig) bool {
 	if config.IsLocalhostHostAliasValueUnrecognized() {
 		log.Warning("pod.localhostHostAlias has unrecognized value %q, the operator keeps adding the "+
 			"\"127.0.0.1 <host service name>\" hostAlias. Use \"no\" to turn it off", config.Pod.LocalhostHostAlias)
+		return true
+	}
+	if config.IsLocalhostHostAliasIPv6ValueUnrecognized() {
+		log.Warning("pod.localhostHostAliasIPv6 has unrecognized value %q, the operator adds no "+
+			"\"::1 <host service name>\" hostAlias. Use \"yes\" to turn it on", config.Pod.LocalhostHostAliasIPv6)
 		return true
 	}
 	if config.IsLocalhostHostAliasEnabled() {

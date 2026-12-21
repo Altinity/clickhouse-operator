@@ -343,6 +343,7 @@ In `config.yaml` (and the Helm chart values) the section is at the top level:
 pod:
   terminationGracePeriod: 30
   localhostHostAlias: "yes"
+  localhostHostAliasIPv6: "no"
 ```
 
 In a `ClickHouseOperatorConfiguration` resource it is `spec.pod`.
@@ -409,6 +410,27 @@ The operator warns:
 
 Changing the setting changes the StatefulSet of every host, so the operator restarts all ClickHouse
 and Keeper pods.
+
+### `pod.localhostHostAliasIPv6`
+
+`localhostHostAliasIPv6: "yes"` adds a second entry right after the first: `::1 <host service name>`.
+It works only while `localhostHostAlias` is on. The default is `"no"`.
+
+ClickHouse resolves names with `AI_ADDRCONFIG`: it skips IPv4 answers when the pod has no IPv4 address
+other than loopback, and IPv6 answers when the pod has no IPv6 address other than loopback. So:
+
+| Pod addresses | `127.0.0.1` alias only | `127.0.0.1` and `::1` aliases |
+|---|---|---|
+| IPv4 only | local through `127.0.0.1` | `::1` skipped, local through `127.0.0.1` |
+| IPv4 and IPv6 (a link-local `fe80::` address counts) | local through `127.0.0.1` | local through `::1` |
+| IPv6 only | **alias skipped**, name resolved through DNS as with `localhostHostAlias: "no"` | local through `::1` |
+
+Turn it on for IPv6-only clusters. Where a pod has any IPv6 address ClickHouse then connects to itself
+through `::1`, so it must listen on `::`. The default `listen_host` of the operator covers both `::` and
+`0.0.0.0`; a `listen_host` reduced to `0.0.0.0` breaks such connections.
+
+It is off by default because a new alias changes the StatefulSet of every host: turning it on or off
+restarts all ClickHouse and Keeper pods. An unrecognized value leaves it off and gets a warning at startup.
 
 ## Security
 

@@ -61,3 +61,33 @@ func TestLocalhostHostAliasNilConfig(t *testing.T) {
 	require.True(t, c.IsLocalhostHostAliasEnabled())
 	require.False(t, c.IsLocalhostHostAliasValueUnrecognized())
 }
+
+// TestLocalhostHostAliasIPv6 checks that pod.localhostHostAliasIPv6 adds ::1 only when explicitly true and
+// only with the localhost alias on.
+func TestLocalhostHostAliasIPv6(t *testing.T) {
+	tests := []struct {
+		name         string
+		yaml         string
+		enabled      bool
+		unrecognized bool
+	}{
+		{"absent", "pod:\n  localhostHostAlias: \"yes\"\n", false, false},
+		{"yes", "pod:\n  localhostHostAliasIPv6: \"yes\"\n", true, false},
+		{"native true", "pod:\n  localhostHostAliasIPv6: true\n", true, false},
+		{"no", "pod:\n  localhostHostAliasIPv6: \"no\"\n", false, false},
+		{"unrecognized value", "pod:\n  localhostHostAliasIPv6: \"maybe\"\n", false, true},
+		{"yes with the localhost alias off", "pod:\n  localhostHostAlias: \"no\"\n  localhostHostAliasIPv6: \"yes\"\n", false, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &OperatorConfig{}
+			require.NoError(t, yaml.Unmarshal([]byte(tc.yaml), c))
+			c.normalizeSectionPod()
+			require.Equal(t, tc.enabled, c.IsLocalhostHostAliasIPv6Enabled())
+			require.Equal(t, tc.unrecognized, c.IsLocalhostHostAliasIPv6ValueUnrecognized())
+		})
+	}
+	var c *OperatorConfig
+	require.False(t, c.IsLocalhostHostAliasIPv6Enabled())
+	require.False(t, c.IsLocalhostHostAliasIPv6ValueUnrecognized())
+}

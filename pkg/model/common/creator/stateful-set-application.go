@@ -124,8 +124,8 @@ func (c *Creator) stsEnsureAppContainerProbesSpecified(statefulSet *apps.Statefu
 }
 
 // stsSetupHostAliases sets the hostAliases of the pod: "127.0.0.1 <host service name>", unless
-// pod.localhostHostAlias of the operator config turns it off, followed by the hostAliases of the
-// PodTemplate. With no aliases at all hostAliases stays unset, which admission policies that forbid
+// pod.localhostHostAlias of the operator config turns it off, and "::1 <host service name>" when
+// pod.localhostHostAliasIPv6 turns it on, followed by the hostAliases of the PodTemplate. With no aliases at all hostAliases stays unset, which admission policies that forbid
 // hostAliases (such as Gatekeeper podsecurity) require.
 func (c *Creator) stsSetupHostAliases(statefulSet *apps.StatefulSet, host *api.Host) {
 	addLocalhostAlias := chop.Config().IsLocalhostHostAliasEnabled()
@@ -134,7 +134,12 @@ func (c *Creator) stsSetupHostAliases(statefulSet *apps.StatefulSet, host *api.H
 	if podTemplate, ok := host.GetPodTemplate(); ok {
 		podTemplateAliases = podTemplate.Spec.HostAliases
 	}
-	statefulSet.Spec.Template.Spec.HostAliases = buildHostAliases(podHostname, addLocalhostAlias, podTemplateAliases)
+	statefulSet.Spec.Template.Spec.HostAliases = buildHostAliases(
+		podHostname,
+		addLocalhostAlias,
+		chop.Config().IsLocalhostHostAliasIPv6Enabled(),
+		podTemplateAliases,
+	)
 
 	// Keeper finds itself in the raft configuration by server_id, not by host name: the alias does not matter to it.
 	if _, isKeeper := host.GetCR().(*apiChk.ClickHouseKeeperInstallation); addLocalhostAlias || isKeeper {
@@ -164,15 +169,22 @@ func isFirstSelfResolutionWarning(namespace, podHostname, problem string) bool {
 	return !warned
 }
 
-// buildHostAliases returns the hostAliases of a pod: the localhost alias of podHostname when
-// addLocalhostAlias, then podTemplateAliases. It returns nil, not an empty list, when there are none.
-func buildHostAliases(podHostname string, addLocalhostAlias bool, podTemplateAliases []core.HostAlias) []core.HostAlias {
+// buildHostAliases returns the hostAliases of a pod: the 127.0.0.1 alias of podHostname when
+// addLocalhostAlias, the ::1 alias when addLocalhostAliasIPv6 too, then podTemplateAliases.
+// It returns nil, not an empty list, when there are none.
+func buildHostAliases(podHostname string, addLocalhostAlias, addLocalhostAliasIPv6 bool, podTemplateAliases []core.HostAlias) []core.HostAlias {
 	var aliases []core.HostAlias
 	if addLocalhostAlias {
 		aliases = append(aliases, core.HostAlias{
 			IP:        "127.0.0.1",
 			Hostnames: []string{podHostname},
 		})
+		if addLocalhostAliasIPv6 {
+			aliases = append(aliases, core.HostAlias{
+				IP:        "::1",
+				Hostnames: []string{podHostname},
+			})
+		}
 	}
 	aliases = append(aliases, podTemplateAliases...)
 	return aliases

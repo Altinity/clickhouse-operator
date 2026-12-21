@@ -42,3 +42,11 @@ func TestWarnIfLocalhostHostAliasDisabled(t *testing.T) {
 		})
 	}
 }
+
+func TestWarnIfLocalhostHostAliasIPv6Unrecognized(t *testing.T) {
+	config := &api.OperatorConfig{}
+	config.Pod.LocalhostHostAliasIPv6 = "yes"
+	require.False(t, WarnIfLocalhostHostAliasDisabled(config))
+	config.Pod.LocalhostHostAliasIPv6 = "maybe"
+	require.True(t, WarnIfLocalhostHostAliasDisabled(config))
+}

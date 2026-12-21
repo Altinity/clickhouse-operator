@@ -425,6 +425,9 @@
                                         "localhostHostAlias": {
                                             "type": "string"
                                         },
+                                        "localhostHostAliasIPv6": {
+                                            "type": "string"
+                                        },
                                         "terminationGracePeriod": {
                                             "type": "integer"
                                         }

@@ -965,6 +965,9 @@ type OperatorConfig struct {
 		// hostAliases of every ClickHouse and Keeper pod. Default "yes". Turning it off is unsafe,
 		// see IsLocalhostHostAliasEnabled.
 		LocalhostHostAlias types.StringBool `json:"localhostHostAlias" yaml:"localhostHostAlias"`
+		// LocalhostHostAliasIPv6 adds "::1 <host service name>" after the localhost alias. Default "no".
+		// See IsLocalhostHostAliasIPv6Enabled.
+		LocalhostHostAliasIPv6 types.StringBool `json:"localhostHostAliasIPv6" yaml:"localhostHostAliasIPv6"`
 	} `json:"pod" yaml:"pod"`
 	Logger struct {
 		// Logger section
@@ -1507,6 +1510,28 @@ func (c *OperatorConfig) IsLocalhostHostAliasValueUnrecognized() bool {
 		return false
 	}
 	return c.Pod.LocalhostHostAlias != "" && !c.Pod.LocalhostHostAlias.IsValid()
+}
+
+// IsLocalhostHostAliasIPv6Enabled tells whether pods get "::1 <host service name>" after "127.0.0.1 <host service name>".
+// ClickHouse resolves names with AI_ADDRCONFIG: it skips IPv4 answers when the pod has no IPv4 address but loopback,
+// so on IPv6-only pods it skips the 127.0.0.1 alias and falls back to DNS. The ::1 alias covers them. Pods without
+// IPv6 addresses skip it in turn and keep 127.0.0.1. Pods with any IPv6 address, link-local included, pick ::1,
+// so ClickHouse must listen on :: there. Off by default, because a new alias changes the StatefulSet of every host
+// and so restarts all pods. Only an explicit true value turns it on, and only with the localhost alias on.
+func (c *OperatorConfig) IsLocalhostHostAliasIPv6Enabled() bool {
+	if c == nil {
+		return false
+	}
+	return c.IsLocalhostHostAliasEnabled() && c.Pod.LocalhostHostAliasIPv6.IsTrue()
+}
+
+// IsLocalhostHostAliasIPv6ValueUnrecognized tells whether pod.localhostHostAliasIPv6 holds a value that is neither
+// empty nor a bool. Such a value leaves the ::1 alias off.
+func (c *OperatorConfig) IsLocalhostHostAliasIPv6ValueUnrecognized() bool {
+	if c == nil {
+		return false
+	}
+	return c.Pod.LocalhostHostAliasIPv6 != "" && !c.Pod.LocalhostHostAliasIPv6.IsValid()
 }
 
 func (c *OperatorConfig) normalizeSectionBackup() {

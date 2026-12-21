@@ -25,22 +25,27 @@ import (
 
 func TestBuildHostAliases(t *testing.T) {
 	localhost := core.HostAlias{IP: "127.0.0.1", Hostnames: []string{"chi-a-b-0-0"}}
+	localhostIPv6 := core.HostAlias{IP: "::1", Hostnames: []string{"chi-a-b-0-0"}}
 	custom := core.HostAlias{IP: "10.0.0.1", Hostnames: []string{"backup-target"}}
 	tests := []struct {
-		name               string
-		addLocalhostAlias  bool
-		podTemplateAliases []core.HostAlias
-		expected           []core.HostAlias
+		name                  string
+		addLocalhostAlias     bool
+		addLocalhostAliasIPv6 bool
+		podTemplateAliases    []core.HostAlias
+		expected              []core.HostAlias
 	}{
-		{"default: localhost alias only", true, nil, []core.HostAlias{localhost}},
-		{"default: localhost alias first, then pod template", true, []core.HostAlias{custom}, []core.HostAlias{localhost, custom}},
-		{"off: no aliases at all stays nil", false, nil, nil},
-		{"off: empty pod template list stays nil", false, []core.HostAlias{}, nil},
-		{"off: pod template aliases kept", false, []core.HostAlias{custom}, []core.HostAlias{custom}},
+		{"default: localhost alias only", true, false, nil, []core.HostAlias{localhost}},
+		{"default: localhost alias first, then pod template", true, false, []core.HostAlias{custom}, []core.HostAlias{localhost, custom}},
+		{"IPv6: ::1 right after 127.0.0.1", true, true, nil, []core.HostAlias{localhost, localhostIPv6}},
+		{"IPv6: pod template last", true, true, []core.HostAlias{custom}, []core.HostAlias{localhost, localhostIPv6, custom}},
+		{"off: no aliases at all stays nil", false, false, nil, nil},
+		{"off: IPv6 alone adds nothing", false, true, nil, nil},
+		{"off: empty pod template list stays nil", false, false, []core.HostAlias{}, nil},
+		{"off: pod template aliases kept", false, false, []core.HostAlias{custom}, []core.HostAlias{custom}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			aliases := buildHostAliases("chi-a-b-0-0", tc.addLocalhostAlias, tc.podTemplateAliases)
+			aliases := buildHostAliases("chi-a-b-0-0", tc.addLocalhostAlias, tc.addLocalhostAliasIPv6, tc.podTemplateAliases)
 			require.Equal(t, tc.expected, aliases)
 			if tc.expected == nil {
 				// Gatekeeper podsecurity denies a pod whose hostAliases is set, even to an empty list
