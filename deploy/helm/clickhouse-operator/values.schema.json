@@ -422,6 +422,9 @@
                                 "pod": {
                                     "type": "object",
                                     "properties": {
+                                        "localhostHostAlias": {
+                                            "type": "string"
+                                        },
                                         "terminationGracePeriod": {
                                             "type": "integer"
                                         }

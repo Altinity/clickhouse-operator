@@ -120,3 +120,17 @@ func (c *CHOp) SetupLog() {
 func (c *CHOp) logUpdate(name, value string) {
 	log.V(1).Info("Log option '%s' change value from '%s' to '%s'", name, flag.Lookup(name).Value, value)
 }
+
+// WarnIfLocalhostHostAliasDisabled warns when pod.localhostHostAlias is off, so the operator no longer
+// adds "127.0.0.1 <host service name>" to the hostAliases of ClickHouse and Keeper pods. Returns whether it warned.
+func WarnIfLocalhostHostAliasDisabled(config *api.OperatorConfig) bool {
+	if config.IsLocalhostHostAliasEnabled() {
+		return false
+	}
+	log.Warning("pod.localhostHostAlias is off: pods get no \"127.0.0.1 <host service name>\" hostAlias. " +
+		"ClickHouse then finds its own replica in remote_servers through DNS, once, when it loads remote_servers. " +
+		"If the name does not resolve to a pod address at that moment, the replica counts as remote until remote_servers " +
+		"changes: prefer_localhost_replica stops working, SELECTs and Distributed INSERTs into the own shard go over the network, " +
+		"ON CLUSTER DDL may not find the host. Changing this setting restarts every ClickHouse and Keeper pod. See docs/operator_configuration.md#pod")
+	return true
+}

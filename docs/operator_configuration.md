@@ -335,6 +335,51 @@ old paths where they are. See [Storage paths](backup.md#storage-paths).
 
 See [Timeouts](backup.md#timeouts).
 
+## Pod
+
+```yaml
+spec:
+  pod:
+    terminationGracePeriod: 30
+    localhostHostAlias: "yes"
+```
+
+### `pod.localhostHostAlias`
+
+By default the operator adds one entry to `hostAliases` of every ClickHouse and Keeper pod:
+`127.0.0.1 <host service name>`, for example `127.0.0.1 chi-demo-cluster-0-0`. That is the name of the
+host in `remote_servers`. The `hostAliases` of the pod template are added after it.
+
+ClickHouse needs this entry to find itself in `remote_servers`. It resolves the name of each host and
+counts the host as local when the address is on one of its own interfaces. It does this once, when it
+loads `remote_servers`: at startup and when the operator changes the cluster layout. With the alias
+the answer is always `127.0.0.1`, so the replica of the pod is always local:
+
+* `prefer_localhost_replica` reads its own shard in the server process, with no TCP connection;
+* `INSERT` into a `Distributed` table writes its own shard directly to the local table;
+* `ON CLUSTER` DDL finds the host in the cluster.
+
+Some admission policies forbid `hostAliases`, for example the Gatekeeper `podsecurity` constraint
+("Pods cannot specify host aliases"). Only for them, set `localhostHostAlias: "no"`. The operator
+then leaves `hostAliases` unset, unless the pod template has its own. **This is unsafe.** ClickHouse
+then finds its own replica through DNS:
+
+* If the name does not resolve to the pod address when ClickHouse loads `remote_servers`, for example
+  because the pod starts before DNS has its record, ClickHouse counts its own replica as remote. It stays
+  remote until `remote_servers` changes or the pod restarts, which can be weeks. During that time
+  `prefer_localhost_replica` does not work, `SELECT` and `Distributed` `INSERT` into its own shard go
+  over the network, and `ON CLUSTER` DDL may not find the host.
+* The default host Service is headless (`clusterIP: None`) with `publishNotReadyAddresses: true`, so
+  its name resolves to the pod address. A host Service from a `serviceTemplate` that is not headless
+  resolves to a ClusterIP, which is never local: the replica is then always remote. A Service without
+  `publishNotReadyAddresses: true` does not resolve while the pod starts. For these Services the
+  operator logs a warning for every host.
+* With `spec.defaults.replicasUseFQDN: "yes"` the name in `remote_servers` is the FQDN, which the alias
+  does not cover. These clusters resolve it through DNS in either case.
+
+The operator logs a warning at startup when the setting is off. Changing the setting changes the
+StatefulSet of every host, so the operator restarts all ClickHouse and Keeper pods.
+
 ## Security
 
 The `security:` block at the chopconf top level (sibling of `clickhouse:`) holds operator-wide hardening defaults across three orthogonal axes: transport hardening (`security.policy`), FIPS cryptographic-module enforcement (`security.fips.enforced`), and workload supply-chain gating (`security.images.policy`). Per-component sub-blocks under it cover ClickHouse-client TLS, ZooKeeper-client TLS, Kubernetes-client TLS, and the operator↔metrics-exporter IPC channel.

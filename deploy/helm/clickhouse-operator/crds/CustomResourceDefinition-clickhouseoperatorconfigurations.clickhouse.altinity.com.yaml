@@ -784,6 +784,16 @@ spec:
                       description: |
                         Optional duration in seconds the pod needs to terminate gracefully.
                         Look details in `pod.spec.terminationGracePeriodSeconds`
+                    localhostHostAlias:
+                      !!merge <<: *TypeStringBool
+                      description: |
+                        Whether to add `127.0.0.1 <host service name>` to `pod.spec.hostAliases` of every ClickHouse and Keeper pod.
+                        Default "yes". With it ClickHouse always sees its own replica in `remote_servers` as local.
+                        Turn it off only when an admission policy forbids hostAliases (e.g. Gatekeeper podsecurity):
+                        then ClickHouse resolves its own name through DNS once, when it loads `remote_servers`, and may
+                        treat its own replica as remote until `remote_servers` changes (`prefer_localhost_replica` stops
+                        working, ON CLUSTER DDL may not find the host). Changing it restarts all pods.
+                        See docs/operator_configuration.md#pod
                 backup:
                   type: object
                   description: "EXPERIMENTAL. Defaults of operator-managed backup, see docs/backup.md"

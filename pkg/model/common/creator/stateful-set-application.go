@@ -21,6 +21,7 @@ import (
 	log "github.com/altinity/clickhouse-operator/pkg/announcer"
 	api "github.com/altinity/clickhouse-operator/pkg/apis/clickhouse.altinity.com/v1"
 	"github.com/altinity/clickhouse-operator/pkg/apis/common/types"
+	"github.com/altinity/clickhouse-operator/pkg/chop"
 	"github.com/altinity/clickhouse-operator/pkg/interfaces"
 	"github.com/altinity/clickhouse-operator/pkg/model/k8s"
 	"github.com/altinity/clickhouse-operator/pkg/util"
@@ -119,24 +120,62 @@ func (c *Creator) stsEnsureAppContainerProbesSpecified(statefulSet *apps.Statefu
 	}
 }
 
-// stsSetupHostAliases
+// stsSetupHostAliases sets the hostAliases of the pod: "127.0.0.1 <host service name>", unless
+// pod.localhostHostAlias of the operator config turns it off, followed by the hostAliases of the
+// PodTemplate. With no aliases at all hostAliases stays unset, which admission policies that forbid
+// hostAliases (such as Gatekeeper podsecurity) require.
 func (c *Creator) stsSetupHostAliases(statefulSet *apps.StatefulSet, host *api.Host) {
-	// Ensure pod created by this StatefulSet has alias 127.0.0.1
-	statefulSet.Spec.Template.Spec.HostAliases = []core.HostAlias{
-		{
-			IP: "127.0.0.1",
-			Hostnames: []string{
-				c.nm.Name(interfaces.NamePodHostname, host),
-			},
-		},
-	}
-	// Add hostAliases from PodTemplate if any
+	addLocalhostAlias := chop.Config().IsLocalhostHostAliasEnabled()
+	var podTemplateAliases []core.HostAlias
 	if podTemplate, ok := host.GetPodTemplate(); ok {
-		statefulSet.Spec.Template.Spec.HostAliases = append(
-			statefulSet.Spec.Template.Spec.HostAliases,
-			podTemplate.Spec.HostAliases...,
-		)
+		podTemplateAliases = podTemplate.Spec.HostAliases
 	}
+	statefulSet.Spec.Template.Spec.HostAliases = buildHostAliases(
+		c.nm.Name(interfaces.NamePodHostname, host),
+		addLocalhostAlias,
+		podTemplateAliases,
+	)
+
+	if !addLocalhostAlias {
+		serviceTemplate, _ := host.GetServiceTemplate()
+		if problem := hostServiceBreaksSelfResolution(serviceTemplate); problem != "" {
+			log.M(host).F().Warning(
+				"Host %s: pod.localhostHostAlias is off and the host Service %s: ClickHouse may treat its own replica "+
+					"as remote (prefer_localhost_replica stops working, ON CLUSTER DDL may not find the host). "+
+					"Use a headless Service (clusterIP: None) with publishNotReadyAddresses: true, or turn pod.localhostHostAlias back on",
+				host.GetName(), problem)
+		}
+	}
+}
+
+// buildHostAliases returns the hostAliases of a pod: the localhost alias of podHostname when
+// addLocalhostAlias, then podTemplateAliases. It returns nil, not an empty list, when there are none.
+func buildHostAliases(podHostname string, addLocalhostAlias bool, podTemplateAliases []core.HostAlias) []core.HostAlias {
+	var aliases []core.HostAlias
+	if addLocalhostAlias {
+		aliases = append(aliases, core.HostAlias{
+			IP:        "127.0.0.1",
+			Hostnames: []string{podHostname},
+		})
+	}
+	aliases = append(aliases, podTemplateAliases...)
+	return aliases
+}
+
+// hostServiceBreaksSelfResolution tells why, without the localhost alias, a pod may fail to see its
+// own host Service name as a local address, or "" when it does not. No serviceTemplate means the
+// operator's default host Service, which is headless and publishes not-ready addresses.
+func hostServiceBreaksSelfResolution(serviceTemplate *api.ServiceTemplate) string {
+	if serviceTemplate == nil {
+		return ""
+	}
+	if serviceTemplate.Spec.ClusterIP != "None" {
+		return "from serviceTemplate " + serviceTemplate.Name + " is not headless, its name resolves to a ClusterIP that is not on the pod"
+	}
+	if !serviceTemplate.Spec.PublishNotReadyAddresses {
+		return "from serviceTemplate " + serviceTemplate.Name + " does not publish not-ready addresses, its name does not resolve while the pod starts"
+	}
+	return ""
 }
 
 // stsAppContainerSetupTroubleshootingMode
