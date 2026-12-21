@@ -117,8 +117,9 @@ func newTestHost() *api.Host {
 // on the deferral strands an already-serving replica outside the CR-, cluster- and shard-scope
 // Services for as long as the underlying object stays un-creatable, while the pod still reads Ready.
 //
-// The exemption is a host that never reached ObjectStatusCreated: admitting a replica that has no
-// schema is precisely what the deferral is defending against.
+// The exemptions are a host that never reached ObjectStatusCreated and a host whose storage loss was
+// detected in this pass: admitting a replica that has no schema is precisely what the deferral is
+// defending against.
 func TestShouldRestoreHostToServiceOnDeferral(t *testing.T) {
 	deferred := migrateTablesFailure(&api.Host{Name: "0-0"}, errors.New("boom"))
 
@@ -130,6 +131,17 @@ func TestShouldRestoreHostToServiceOnDeferral(t *testing.T) {
 
 	t.Run("an existing host is restored to service", func(t *testing.T) {
 		require.True(t, shouldRestoreHostToServiceOnDeferral(hostWithStatus(types.ObjectStatusCreated), deferred))
+	})
+
+	t.Run("an existing host that lost its storage stays out", func(t *testing.T) {
+		lost := withStorageLost(deferred, true)
+		require.ErrorIs(t, lost, common.ErrCRUDDeferred, "the deferral must stay recognisable")
+		require.False(t, shouldRestoreHostToServiceOnDeferral(hostWithStatus(types.ObjectStatusFound), lost),
+			"an empty replica must not be admitted to the Services")
+	})
+
+	t.Run("a host with unknown data state is restored", func(t *testing.T) {
+		require.True(t, shouldRestoreHostToServiceOnDeferral(hostWithStatus(types.ObjectStatusFound), withStorageLost(deferred, false)))
 	})
 
 	t.Run("a never-created host stays out", func(t *testing.T) {

@@ -4854,7 +4854,8 @@ def test_010036_2(self):
 
     1. 1 shard x 2 replicas with a replicated table and data
     2. The peer (replica 1) rejects the queries of the operator user
-    3. Lose the volume of replica 0 and reconcile: it comes back empty and cannot read the schema from its peer
+    3. Lose the volume of replica 0 and reconcile: it comes back empty, cannot read the schema from its peer
+       and must not be served by the Services
     4. The peer accepts the operator again and reconcile again: replica 0 must get the table and the data
     """
     create_shell_namespace_clickhouse_template()
@@ -4915,16 +4916,22 @@ def test_010036_2(self):
         # Completed, or Aborted when the schema could not be read
         kubectl.force_chi_reconcile(chi, "reconcile-peer-rejects", status=["Completed", "Aborted"])
 
-    with Then("The peer accepts the operator again"):
+    with Then("The empty replica 0 is not served by the Services"):
+        labels = kubectl.launch(f"get pod {pod0} --show-labels", ok_to_fail=True)
+        assert "/ready=yes" not in labels, error("Empty replica is back in the Service")
+
+    with And("The peer accepts the operator again"):
         clickhouse.query(chi, "DROP QUOTA IF EXISTS reject_operator", pod=pod1)
 
     with And("Reconcile runs again"):
         kubectl.force_chi_reconcile(chi, "reconcile-peer-accepts")
         wait_for_cluster(chi, cluster, 1, 2, force_wait=True)
 
-    with Then("Replica 0 has the table and the data"):
+    with Then("Replica 0 has the table and the data and is served again"):
         r = clickhouse.query_with_error(chi, pod=pod0, sql="SELECT count(*) FROM test_036.test_local_036")
         assert r == "10000", error()
+        labels = kubectl.launch(f"get pod {pod0} --show-labels")
+        assert "/ready=yes" in labels, error("Restored replica is not in the Service")
 
     with Finally("I clean up"):
         delete_test_namespace()
