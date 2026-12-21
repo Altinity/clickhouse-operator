@@ -427,13 +427,14 @@ func (w *worker) finalizeCR(
 	updateStatusOpts types.UpdateStatusOptions,
 	f func(*api.ClickHouseInstallation),
 ) (aborted bool, err error) {
-	chi, keeperErr, err := w.buildCRFromObj(ctx, obj)
+	_cr, err := w.c.GetCR(obj)
 	if err != nil {
 		log.V(1).Error("Unable to finalize CR: %s err: %v", util.NamespacedName(obj), err)
 		return false, err
 	}
+	chi, keeperErr := w.buildCR(ctx, _cr)
 
-	// Capture the verdict of the normalize just performed by buildCRFromObj, BEFORE f runs.
+	// Capture the verdict of the normalize just performed by buildCR, BEFORE f runs.
 	// f is not read-only: finalizeReconcileAndMarkCompleted passes one that calls
 	// ReconcileComplete(), which overwrites Status unconditionally - so a check placed after it
 	// could never observe an abort. The other caller (updateEndpoints) passes a nil f.

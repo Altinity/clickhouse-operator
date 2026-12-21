@@ -24,10 +24,12 @@ package chi
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
 	core "k8s.io/api/core/v1"
+	apiErrors "k8s.io/apimachinery/pkg/api/errors"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	log "github.com/altinity/clickhouse-operator/pkg/announcer"
@@ -92,14 +94,19 @@ func (w *worker) resolveKeeperReference(ctx context.Context, chiNamespace string
 	ns := keeper.GetNamespace(chiNamespace)
 	name := keeper.Name
 
-	// Wait until the referenced keeper (CHK) is ready before resolving it to zookeeper nodes
-	if err := w.waitKeeperReady(ctx, ns, name); err != nil {
-		return err
-	}
+	// Wait until the referenced keeper (CHK) is ready before resolving it to zookeeper nodes. A keeper that is not
+	// ready in time may still have quorum (one pod Pending, say), so its nodes decide: the CR is aborted only when
+	// they cannot be resolved either.
+	notReadyErr := w.waitKeeperReady(ctx, ns, name)
 
 	nodes, err := w.c.resolveKeeperNodes(ctx, keeper, chiNamespace, domainPattern)
-	if err != nil {
+	switch {
+	case err != nil && notReadyErr != nil:
+		return fmt.Errorf("%w: %w", notReadyErr, err)
+	case err != nil:
 		return err
+	case notReadyErr != nil:
+		log.V(1).Warning("Keeper %s/%s is not ready, resolved its %d node(s) anyway: %v", ns, name, len(nodes), notReadyErr)
 	}
 
 	// Looks good, append resolved nodes to the CHI's ZookeeperConfig
@@ -109,15 +116,19 @@ func (w *worker) resolveKeeperReference(ctx context.Context, chiNamespace string
 	return nil
 }
 
+// errKeeperRefNotResolved marks a keeper reference that is left without nodes in the normalized CR.
+// References are resolved before the templates are merged, so such a reference comes from a template and is never
+// resolved: no retry can fix it, only a spec edit.
+var errKeeperRefNotResolved = errors.New("keeper reference left unresolved (references from templates are not resolved)")
+
 // unresolvedKeeperError reports a keeper reference that is left without nodes in the normalized CR.
-// References are resolved before the templates are merged, so one that comes from a template is never resolved.
 func unresolvedKeeperError(cr *api.ClickHouseInstallation) error {
 	if zkc := cr.Spec.GetConfiguration().GetZookeeper(); zkc.HasKeeper() && len(zkc.Nodes) == 0 {
-		return fmt.Errorf("keeper %q of the CR is not resolved to nodes", zkc.Keeper.Name)
+		return fmt.Errorf("%w: keeper %q of the CR", errKeeperRefNotResolved, zkc.Keeper.Name)
 	}
 	for _, cluster := range cr.Spec.GetConfiguration().GetClusters() {
 		if zkc := cluster.GetZookeeper(); zkc.HasKeeper() && len(zkc.Nodes) == 0 {
-			return fmt.Errorf("keeper %q of cluster %q is not resolved to nodes", zkc.Keeper.Name, cluster.GetName())
+			return fmt.Errorf("%w: keeper %q of cluster %q", errKeeperRefNotResolved, zkc.Keeper.Name, cluster.GetName())
 		}
 	}
 	return nil
@@ -140,7 +151,15 @@ func (w *worker) scheduleKeeperUnresolvedRetry(cr *api.ClickHouseInstallation) {
 		// Before the enqueue: the pass it starts schedules the next retry
 		w.c.keeperRetries.Delete(key)
 		fresh, err := w.c.GetCR(&api.ClickHouseInstallation{ObjectMeta: meta.ObjectMeta{Namespace: namespace, Name: name}})
-		if err != nil || !shouldTriggerAutoRecovery(fresh) || !hasAbortReason(fresh, api.StatusReasonKeeperUnresolved) {
+		if err != nil {
+			// A failed read must not end the chain, only a CR that is gone does
+			if !apiErrors.IsNotFound(err) {
+				w.scheduleKeeperUnresolvedRetry(cr)
+			}
+			return
+		}
+		// Not shouldTriggerAutoRecovery: it refuses a CR with a stale normalize-time tag among its errors
+		if !fresh.GetDeletionTimestamp().IsZero() || !hasAbortReason(fresh, api.StatusReasonKeeperUnresolved) {
 			return
 		}
 		w.a.V(1).M(fresh).F().

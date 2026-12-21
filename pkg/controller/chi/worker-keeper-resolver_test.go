@@ -57,14 +57,14 @@ type keeperRefFakeKube struct {
 
 func (k *keeperRefFakeKube) Service() interfaces.IKubeService { return &keeperRefFakeService{} }
 
-// newKeeperRefWorker wires a worker whose referenced CHK is running
-func newKeeperRefWorker(t *testing.T, namespace, chkName string) *worker {
+// newKeeperRefWorker wires a worker whose referenced CHK has one pod, in the phase given
+func newKeeperRefWorker(t *testing.T, namespace, chkName string, phase core.PodPhase) *worker {
 	t.Helper()
 	podLabels, err := labels.ConvertSelectorToLabelsMap(chkListOptions(chkName, namespace).LabelSelector)
 	require.NoError(t, err)
 	pod := &core.Pod{
 		ObjectMeta: meta.ObjectMeta{Namespace: namespace, Name: chkName + "-0", Labels: podLabels},
-		Status:     core.PodStatus{Phase: core.PodRunning},
+		Status:     core.PodStatus{Phase: phase},
 	}
 	return &worker{
 		c: &Controller{kube: &keeperRefFakeKube{}, kubeClient: kubeFake.NewSimpleClientset(pod)},
@@ -91,7 +91,7 @@ func TestResolveAllKeeperReferencesKeepsInput(t *testing.T) {
 		Clusters: []*api.Cluster{{Name: "c"}},
 	}
 	pristine := raw.DeepCopy()
-	w := newKeeperRefWorker(t, namespace, chkName)
+	w := newKeeperRefWorker(t, namespace, chkName, core.PodRunning)
 
 	wantFQDN := chkNamer.New().Name(interfaces.NameCRServiceFQDN, chkApi.NewClickHouseKeeperInstallation(chkName, namespace), raw.Spec.GetNamespaceDomainPattern())
 	for build := 1; build <= 2; build++ {
@@ -102,6 +102,23 @@ func TestResolveAllKeeperReferencesKeepsInput(t *testing.T) {
 		require.Equal(t, wantFQDN, nodes[0].Host, "build %d", build)
 		require.Equal(t, pristine, raw, "build %d changed the CR it was given", build)
 	}
+}
+
+// A keeper with a pod that is not Running may still have quorum, so its nodes are used when they resolve
+func TestResolveKeeperReferenceUsesNodesOfKeeperNotReady(t *testing.T) {
+	cfg := chop.Config()
+	prev := cfg.Reconcile.Coordination.Keeper.ReadyTimeout
+	t.Cleanup(func() { cfg.Reconcile.Coordination.Keeper.ReadyTimeout = prev })
+	cfg.Reconcile.Coordination.Keeper.ReadyTimeout = 1
+
+	const (
+		namespace = "ns"
+		chkName   = "keeper"
+	)
+	w := newKeeperRefWorker(t, namespace, chkName, core.PodPending)
+	zkc := &api.ZookeeperConfig{Keeper: &api.KeeperRef{Name: chkName, ServiceType: api.KeeperServiceTypeService}}
+	require.NoError(t, w.resolveKeeperReference(context.Background(), namespace, nil, zkc))
+	require.Len(t, zkc.Nodes, 1)
 }
 
 // https://github.com/Altinity/clickhouse-operator/issues/2164
@@ -161,7 +178,7 @@ func TestUnresolvedKeeperError(t *testing.T) {
 
 	require.NoError(t, unresolvedKeeperError(cr(nil, nil)))
 	require.NoError(t, unresolvedKeeperError(cr(&api.ZookeeperConfig{Keeper: keeper, Nodes: nodes}, nil)))
-	require.Error(t, unresolvedKeeperError(cr(&api.ZookeeperConfig{Keeper: keeper}, nil)))
+	require.ErrorIs(t, unresolvedKeeperError(cr(&api.ZookeeperConfig{Keeper: keeper}, nil)), errKeeperRefNotResolved)
 	// One cluster left behind while the installation-level reference is resolved
 	require.Error(t, unresolvedKeeperError(cr(&api.ZookeeperConfig{Keeper: keeper, Nodes: nodes}, &api.ZookeeperConfig{Keeper: keeper})))
 }
@@ -241,6 +258,15 @@ func TestAbortForUnresolvedKeeper(t *testing.T) {
 	_, pending := w.c.keeperRetries.Load("ns/unresolved")
 	require.True(t, pending, "a retry is scheduled")
 
+	// A reference from a template is never resolved, so no retry is scheduled for it
+	cr = newCR("from-template")
+	require.True(t, w.abortForUnresolvedKeeper(cr, unresolvedKeeperError(&api.ClickHouseInstallation{Spec: api.ChiSpec{
+		Configuration: &api.Configuration{Zookeeper: &api.ZookeeperConfig{Keeper: &api.KeeperRef{Name: "keeper"}}},
+	}})))
+	require.True(t, hasAbortReason(cr, api.StatusReasonKeeperUnresolved))
+	_, pending = w.c.keeperRetries.Load("ns/from-template")
+	require.False(t, pending, "no retry is scheduled")
+
 	cr = newCR("stopped")
 	cr.Spec.Stop = types.NewStringBool(true)
 	require.False(t, w.abortForUnresolvedKeeper(cr, ErrKeeperNotReady))
@@ -248,4 +274,17 @@ func TestAbortForUnresolvedKeeper(t *testing.T) {
 	cr = newCR("suspended")
 	cr.Spec.Suspend = types.NewStringBool(true)
 	require.False(t, w.abortForUnresolvedKeeper(cr, ErrKeeperNotReady))
+}
+
+// The status the abort writes comes back as an update event of the same generation. It must not start a pass:
+// the pass would wait out the keeper timeout and abort again, for good.
+func TestReconcileCRSkipsStatusUpdateOfCRAbortedForKeeper(t *testing.T) {
+	w := &worker{c: &Controller{}, a: a.NewAnnouncer(nil, nil)}
+	newCR := func(generation int64) *api.ClickHouseInstallation {
+		cr := &api.ClickHouseInstallation{ObjectMeta: meta.ObjectMeta{Name: "chi", Namespace: "ns", Generation: generation}}
+		cr.EnsureStatus().ReconcileAbortWithReason(api.StatusReasonKeeperUnresolved, "keeper not ready")
+		return cr
+	}
+	// buildCR would fail on the nil kube client of this worker, if it were reached
+	require.NoError(t, w.reconcileCR(context.Background(), newCR(1), newCR(1)))
 }
