@@ -162,7 +162,9 @@ fi
 
 echo "=== Install the bundle with OLM into namespace ${NAMESPACE}"
 kubectl create namespace "${NAMESPACE}"
-# Waits for the CSV to reach phase Succeeded, fails otherwise
+# Waits for the CSV to reach phase Succeeded, fails otherwise.
+# operator-sdk unpacks the bundle into bundle-<random> in the current folder and leaves it on failure: run it in WORK_DIR
+cd "${WORK_DIR}"
 operator-sdk run bundle "${REGISTRY_IN_CLUSTER}/${BUNDLE_IMAGE}" \
     --namespace "${NAMESPACE}" \
     --install-mode OwnNamespace \
