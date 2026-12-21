@@ -961,6 +961,10 @@ type OperatorConfig struct {
 	Pod struct {
 		// Grace period for Pod termination.
 		TerminationGracePeriod int `json:"terminationGracePeriod" yaml:"terminationGracePeriod"`
+		// LocalhostHostAlias controls the "127.0.0.1 <host service name>" entry the operator adds to
+		// hostAliases of every ClickHouse and Keeper pod. Default "yes". Turning it off is unsafe,
+		// see IsLocalhostHostAliasEnabled.
+		LocalhostHostAlias types.StringBool `json:"localhostHostAlias" yaml:"localhostHostAlias"`
 	} `json:"pod" yaml:"pod"`
 	Logger struct {
 		// Logger section
@@ -1478,6 +1482,22 @@ func (c *OperatorConfig) normalizeSectionPod() {
 	if c.Pod.TerminationGracePeriod == 0 {
 		c.Pod.TerminationGracePeriod = defaultTerminationGracePeriod
 	}
+	c.Pod.LocalhostHostAlias = *c.Pod.LocalhostHostAlias.Normalize(true)
+}
+
+// IsLocalhostHostAliasEnabled tells whether pods get the "127.0.0.1 <host service name>" hostAlias.
+// ClickHouse finds itself in remote_servers by resolving each host name and checking whether the
+// address is on a local interface; it does this only when it loads remote_servers. The alias makes
+// that check independent of DNS. Without it a pod that starts before DNS has its address, or a host
+// Service that is not headless, makes ClickHouse treat its own replica as remote until remote_servers
+// changes: prefer_localhost_replica stops working, SELECTs and Distributed INSERTs into its own shard
+// go over the network, and ON CLUSTER DDL may not find the host. Anything but an explicit false
+// value ("no", "false", "0", ...) keeps the alias.
+func (c *OperatorConfig) IsLocalhostHostAliasEnabled() bool {
+	if c == nil {
+		return true
+	}
+	return !c.Pod.LocalhostHostAlias.IsFalse()
 }
 
 func (c *OperatorConfig) normalizeSectionBackup() {

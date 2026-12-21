@@ -108,7 +108,7 @@ func (m *ConfigMapManager) createConfigMapCommonUsers() *core.ConfigMap {
 			APIVersion: "v1",
 		},
 		ObjectMeta: meta.ObjectMeta{
-			Name:            m.namer.Name(interfaces.NameConfigMapCommonUsers, m.cr),
+			Name:            m.namer.Name(namer.UsersConfigMapType(m.cr), m.cr),
 			Namespace:       m.cr.GetNamespace(),
 			Labels:          m.macro.Scope(m.cr).Map(m.tagger.Label(interfaces.LabelConfigMapCommonUsers)),
 			Annotations:     m.macro.Scope(m.cr).Map(m.tagger.Annotate(interfaces.AnnotateConfigMapCommonUsers)),
