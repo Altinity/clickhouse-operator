@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # OLM (OpenShift / OperatorHub) install check of the operator bundle, built from the local source tree.
 #
-# Runs against the current kubectl context (minikube in CI):
+# Runs against the current kubectl context (minikube in CI, OrbStack or minikube locally):
 #   1. builds operator and metrics-exporter images from the working tree
 #   2. renders the OperatorHub bundle (CSV + CRDs) with deploy/builder/operatorhub.sh, pointed to the local images
 #   3. pushes all images to a temporary plain-HTTP registry (registry:2 docker container on this host)
@@ -15,15 +15,19 @@
 # pulls a tagged image), so all three must reach the registry by one address and the node must allow plain HTTP for it.
 # For minikube (docker driver) the registry container gets a fixed IP in the minikube docker network:
 #   minikube start --insecure-registry 192.168.49.100:5000
-# On macOS the host can not reach container IPs, with OrbStack use the container DNS name instead:
+# OrbStack Kubernetes (orb start k8s) pulls with the OrbStack docker engine, which reaches the registry container
+# by its OrbStack DNS name. Allow plain HTTP for it once in ~/.orbstack/config/docker.json and restart OrbStack:
+#   { "insecure-registries": ["clickhouse-operator-olm-registry.orb.local:5000"] }
+# On macOS the host can not reach container IPs, so for minikube under OrbStack use the same DNS name:
 #   minikube start --insecure-registry clickhouse-operator-olm-registry.orb.local:5000
-#   REGISTRY_IN_CLUSTER=clickhouse-operator-olm-registry.orb.local:5000 dev/check_openshift.sh
+#   REGISTRY_IN_CLUSTER=clickhouse-operator-olm-registry.orb.local:5000 dev/check_operator_lifecycle_manager.sh
 # For other clusters run your own registry reachable by that address and set REGISTRY_IN_CLUSTER.
 #
 #   REGISTRY_IP          fixed IP of the registry container in the minikube docker network, default 192.168.49.100
-#   REGISTRY_IN_CLUSTER  registry address as this host, the node and pods reach it, default ${REGISTRY_IP}:5000 for minikube
+#   REGISTRY_IN_CLUSTER  registry address as this host, the node and pods reach it,
+#                        default ${REGISTRY_IP}:5000 for minikube, clickhouse-operator-olm-registry.orb.local:5000 for orbstack
 #
-# Usage: dev/check_openshift.sh
+# Usage: dev/check_operator_lifecycle_manager.sh
 #   KEEP=yes             keep the installed operator, the registry and OLM after the check, for debugging
 #   SKIP_BUILD=yes       do not build images, use already built altinity/clickhouse-operator:<release> and altinity/metrics-exporter:<release>
 
@@ -93,6 +97,14 @@ if docker inspect "${KUBE_CONTEXT}" >/dev/null 2>&1; then
     docker run -d --name "${REGISTRY_CONTAINER}" --network "${MINIKUBE_NETWORK}" --ip "${REGISTRY_IP}" -p "${REGISTRY_PORT}:5000" registry:2 >/dev/null
     REGISTRY_IN_CLUSTER="${REGISTRY_IN_CLUSTER:-${REGISTRY_IP}:5000}"
 else
+    if [[ "${KUBE_CONTEXT}" == "orbstack" ]]; then
+        REGISTRY_IN_CLUSTER="${REGISTRY_IN_CLUSTER:-${REGISTRY_CONTAINER}.orb.local:5000}"
+        # OrbStack Kubernetes pulls with this docker engine: it must allow plain HTTP for the registry
+        if ! docker info --format '{{json .RegistryConfig.IndexConfigs}}' | grep "\"${REGISTRY_IN_CLUSTER}\"" >/dev/null; then
+            echo "Add \"insecure-registries\": [\"${REGISTRY_IN_CLUSTER}\"] to ~/.orbstack/config/docker.json and restart OrbStack" >&2
+            exit 1
+        fi
+    fi
     docker run -d --name "${REGISTRY_CONTAINER}" -p "${REGISTRY_PORT}:5000" registry:2 >/dev/null
     : "${REGISTRY_IN_CLUSTER:?set REGISTRY_IN_CLUSTER to the address the cluster and this host reach the registry by}"
 fi
@@ -215,19 +227,19 @@ kubectl get configmap chi-simple-01-common-usersd -n "${NAMESPACE}" -o json | yq
 echo "=== Check user edits of ConfigMaps and the Secret survive an operator pod restart"
 PASSWORD_BEFORE="$(kubectl get secret clickhouse-operator -n "${NAMESPACE}" -o jsonpath='{.data.password}')"
 kubectl patch configmap etc-clickhouse-operator-configd-files -n "${NAMESPACE}" --type merge \
-    -p '{"data":{"99-check-openshift.xml":"<clickhouse><max_connections>4097</max_connections></clickhouse>"}}'
+    -p '{"data":{"99-check-olm.xml":"<clickhouse><max_connections>4097</max_connections></clickhouse>"}}'
 kubectl delete -n "${NAMESPACE}" "${OPERATOR_POD}" --wait=true
 kubectl rollout status deployment/clickhouse-operator -n "${NAMESPACE}" --timeout=180s
 OPERATOR_POD="$(kubectl get pod -n "${NAMESPACE}" -l app=clickhouse-operator --field-selector=status.phase=Running -o name | head -1)"
 kubectl logs -n "${NAMESPACE}" "${OPERATOR_POD}" -c create-default-configmaps-secret | grep "ConfigMap ${NAMESPACE}/etc-clickhouse-operator-configd-files already exists, keep it" >/dev/null
 [[ "${PASSWORD_BEFORE}" == "$(kubectl get secret clickhouse-operator -n "${NAMESPACE}" -o jsonpath='{.data.password}')" ]]
-kubectl exec -n "${NAMESPACE}" "${OPERATOR_POD}" -c clickhouse-operator -- bash -c 'test -f /etc/clickhouse-operator/chi/config.d/99-check-openshift.xml'
+kubectl exec -n "${NAMESPACE}" "${OPERATOR_POD}" -c clickhouse-operator -- bash -c 'test -f /etc/clickhouse-operator/chi/config.d/99-check-olm.xml'
 for attempt in $(seq 1 30); do
-    if kubectl get configmap chi-simple-01-common-configd -n "${NAMESPACE}" -o json | yq -e '.data | has("99-check-openshift.xml")' >/dev/null 2>&1; then
+    if kubectl get configmap chi-simple-01-common-configd -n "${NAMESPACE}" -o json | yq -e '.data | has("99-check-olm.xml")' >/dev/null 2>&1; then
         break
     fi
     if [[ "${attempt}" == "30" ]]; then
-        echo "user edit 99-check-openshift.xml did not reach CHI ConfigMap chi-simple-01-common-configd"
+        echo "user edit 99-check-olm.xml did not reach CHI ConfigMap chi-simple-01-common-configd"
         exit 1
     fi
     sleep 5

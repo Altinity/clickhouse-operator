@@ -1,12 +1,12 @@
-name: check_openshift
+name: check_operator_lifecycle_manager
 on:
   workflow_dispatch:
   pull_request:
     branches:
       - '*'
     paths:
-      - '.github/workflows/check_openshift.yaml'
-      - 'dev/check_openshift.sh'
+      - '.github/workflows/check_operator_lifecycle_manager.yaml'
+      - 'dev/check_operator_lifecycle_manager.sh'
       - 'deploy/builder/operatorhub.sh'
       - 'deploy/builder/templates-operatorhub/**'
       - 'deploy/builder/templates-install-bundle/**'
@@ -19,8 +19,8 @@ on:
     branches:
       - '*'
     paths:
-      - '.github/workflows/check_openshift.yaml'
-      - 'dev/check_openshift.sh'
+      - '.github/workflows/check_operator_lifecycle_manager.yaml'
+      - 'dev/check_operator_lifecycle_manager.sh'
       - 'deploy/builder/operatorhub.sh'
       - 'deploy/builder/templates-operatorhub/**'
       - 'deploy/builder/templates-install-bundle/**'
@@ -34,7 +34,7 @@ env:
   OPERATOR_SDK_VERSION: v1.42.3
 
 jobs:
-  check_openshift:
+  check_operator_lifecycle_manager:
     name: Test OLM (OperatorHub) bundle install
     runs-on: ubuntu-latest
     steps:
@@ -50,7 +50,7 @@ jobs:
           kubernetes-version: v1.33.0
           cpus: max
           memory: max
-          # dev/check_openshift.sh runs a plain-HTTP registry container with this IP in the minikube docker network,
+          # dev/check_operator_lifecycle_manager.sh runs a plain-HTTP registry container with this IP in the minikube docker network,
           # OLM pulls the bundle and operator images from it on the node
           insecure-registry: '192.168.49.100:5000'
 
@@ -72,4 +72,4 @@ jobs:
       # Builds images and the bundle from this commit, installs OLM and the bundle into minikube
       # with operator-sdk and checks the operator comes up with the default ConfigMaps and Secret.
       - name: OLM bundle check
-        run: ./dev/check_openshift.sh
+        run: ./dev/check_operator_lifecycle_manager.sh
