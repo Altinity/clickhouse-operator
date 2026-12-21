@@ -610,8 +610,7 @@ func (w *worker) restartNewlyAddedHosts(ctx context.Context, cr *api.ClickHouseI
 		// none can hit CLUSTER_DOESNT_EXIST (no pre-existing cluster-dependent objects at first
 		// boot) - restarting them would just add a pointless restart to every fresh install.
 		// IsInNewCluster() (no ancestor AND all hosts added this reconcile) is true exactly for a
-		// brand-new cluster; a scale-up added only some hosts, so it is false there. Same predicate
-		// shouldMigrateTables uses to tell a scale-up host from a fresh-cluster host.
+		// brand-new cluster; a scale-up added only some hosts, so it is false there.
 		if host.IsInNewCluster() {
 			return nil
 		}
@@ -1220,16 +1219,31 @@ func (w *worker) reconcileShardService(ctx context.Context, shard api.IShard) er
 	return err
 }
 
+// errHostStorageLost marks a reconcile error of a host whose storage loss was detected in this pass.
+// Such a host is an empty replica until its schema is restored.
+var errHostStorageLost = errors.New("host storage lost")
+
+// withStorageLost marks err so that shouldRestoreHostToServiceOnDeferral can tell the host is empty.
+func withStorageLost(err error, lost bool) error {
+	if err == nil || !lost {
+		return err
+	}
+	return fmt.Errorf("%w: %w", errHostStorageLost, err)
+}
+
 // shouldRestoreHostToServiceOnDeferral reports whether a host whose reconcile ended in a deferral
 // must still be put back into the Services it was drained from. Extracted so the decision is
 // reachable from a test - the surrounding reconcileHost needs a live cluster.
 //
-// Only a host that already reached ObjectStatusCreated qualifies. A still-Requested host has never
-// carried a schema, and re-admitting one is the hazard the deferral exists to prevent; an existing
-// replica, by contrast, was serving before this pass and loses its ready mark to
-// reconcileHostPrepare, so leaving it out is a regression rather than a safeguard.
+// An existing replica was serving before this pass and loses its ready mark to
+// reconcileHostPrepare, so leaving it out is a regression. The exceptions are the hosts known to
+// have no schema: a never-created host, and a host whose storage loss was detected in this pass.
+// Re-admitting an empty replica is the hazard the deferral exists to prevent.
 func shouldRestoreHostToServiceOnDeferral(host *api.Host, err error) bool {
-	if !errors.Is(err, common.ErrCRUDDeferred) {
+	switch {
+	case !errors.Is(err, common.ErrCRUDDeferred):
+		return false
+	case errors.Is(err, errHostStorageLost):
 		return false
 	}
 	return !host.GetReconcileAttributes().GetStatus().Is(types.ObjectStatusRequested)
@@ -1271,8 +1285,8 @@ func (w *worker) reconcileHost(ctx context.Context, host *api.Host) error {
 		// kubectl - persistent Kubernetes state no later pass can undo, because the only writer
 		// sits past this return.
 		//
-		// A host that never reached ObjectStatusCreated stays out on purpose: re-admitting a
-		// replica that has no schema is the hazard this whole path exists to prevent.
+		// A host without a schema stays out on purpose (never created, or storage lost in this
+		// pass): re-admitting an empty replica is the hazard this whole path exists to prevent.
 		if shouldRestoreHostToServiceOnDeferral(host, err) {
 			_ = w.reconcileHostIncludeIntoAllActivities(ctx, host)
 		}
@@ -1387,6 +1401,8 @@ func (w *worker) reconcileHostMain(ctx context.Context, host *api.Host) error {
 			Info("Data volume missed detected for host: %s.", host.GetName())
 	}
 
+	storageLost := migrateTableOpts.ForceDropReplicaUponStorageLoss()
+
 	// Reconcile Service
 	if err := w.reconcileHostService(ctx, host); err != nil {
 		w.a.V(1).
@@ -1400,7 +1416,7 @@ func (w *worker) reconcileHostMain(ctx context.Context, host *api.Host) error {
 		w.a.V(1).
 			M(host).F().
 			Warning("Reconcile Host Main - unable to reconcile StatefulSet. Host: %s Err: %v", host.GetName(), err)
-		return err
+		return withStorageLost(err, storageLost)
 	}
 
 	// Polish all new volumes that the operator has to create
@@ -1436,7 +1452,7 @@ func (w *worker) reconcileHostMain(ctx context.Context, host *api.Host) error {
 		// Unlike Abort it does not unwind the shard walk; runConcurrently carries on with the
 		// siblings and surfaces the deferral once the pass is done.
 		if errors.Is(err, common.ErrCRUDAbort) || errors.Is(err, common.ErrCRUDDeferred) {
-			return err
+			return withStorageLost(err, storageLost)
 		}
 	}
 
