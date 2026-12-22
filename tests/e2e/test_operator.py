@@ -8874,7 +8874,6 @@ def test_010086_1(self, version_from="0.27.4", version_to=None):
 
 
 @TestScenario
-@Tags("HEAVY")
 @Name("test_010090. Operator settings remoteServers.compact and remoteServers.autoClusters")
 def test_010090(self):
     """With both settings on, remote_servers shrinks without a Pod restart, the all-* clusters are gone, and the
