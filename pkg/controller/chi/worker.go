@@ -427,13 +427,14 @@ func (w *worker) finalizeCR(
 	updateStatusOpts types.UpdateStatusOptions,
 	f func(*api.ClickHouseInstallation),
 ) (aborted bool, err error) {
-	chi, err := w.buildCRFromObj(ctx, obj)
+	_cr, err := w.c.GetCR(obj)
 	if err != nil {
 		log.V(1).Error("Unable to finalize CR: %s err: %v", util.NamespacedName(obj), err)
 		return false, err
 	}
+	chi, keeperErr := w.buildCR(ctx, _cr)
 
-	// Capture the verdict of the normalize just performed by buildCRFromObj, BEFORE f runs.
+	// Capture the verdict of the normalize just performed by buildCR, BEFORE f runs.
 	// f is not read-only: finalizeReconcileAndMarkCompleted passes one that calls
 	// ReconcileComplete(), which overwrites Status unconditionally - so a check placed after it
 	// could never observe an abort. The other caller (updateEndpoints) passes a nil f.
@@ -445,6 +446,11 @@ func (w *worker) finalizeCR(
 	// credential source was rejected and who therefore fell through to
 	// ClickHouse.Config.User.Default.Password.
 	aborted = chi.EnsureStatus().GetStatus() == api.StatusAborted
+
+	// The keeper can become unresolved between the main reconcile and this re-derive. Completing then would save
+	// an ancestor with no keeper nodes. An endpoint update (nil f) completes nothing, so it does not abort.
+	keeperAborted := !aborted && f != nil && w.abortForUnresolvedKeeper(chi, keeperErr)
+	aborted = aborted || keeperAborted
 
 	if aborted {
 		// Skip f as well as the config map. finalizeReconcileAndMarkCompleted's f calls
@@ -474,7 +480,10 @@ func (w *worker) finalizeCR(
 	} else if f != nil {
 		f(chi)
 	}
-	_ = w.c.updateCRObjectStatus(ctx, chi, updateStatusOpts)
+	saveErr := w.c.updateCRObjectStatus(ctx, chi, updateStatusOpts)
+	if keeperAborted {
+		w.retryUnresolvedKeeper(chi, keeperErr, saveErr)
+	}
 
 	return aborted, err
 }
@@ -525,6 +534,7 @@ func (w *worker) updateCHI(ctx context.Context, old, new *api.ClickHouseInstalla
 
 	if w.deleteCHI(ctx, old, new) {
 		// CHI is being deleted
+		w.c.dropKeeperWait(new)
 		metrics.CRUnregister(ctx, new)
 		return nil
 	}
@@ -571,6 +581,7 @@ func (w *worker) finalizeReconcileAndMarkCompleted(ctx context.Context, _cr *api
 	w.a.V(1).M(_cr).F().S().Info("finalize reconcile")
 
 	// Update CR object
+	keeperNodesPublished := true
 	aborted, _ := w.finalizeCR(
 		ctx,
 		_cr,
@@ -582,6 +593,7 @@ func (w *worker) finalizeReconcileAndMarkCompleted(ctx context.Context, _cr *api
 			},
 		},
 		func(c *api.ClickHouseInstallation) {
+			keeperNodesPublished = sameKeeperNodes(_cr, c)
 			c.SetAncestor(c.GetTarget())
 			c.SetTarget(nil)
 			c.EnsureStatus().ReconcileComplete()
@@ -598,6 +610,12 @@ func (w *worker) finalizeReconcileAndMarkCompleted(ctx context.Context, _cr *api
 			M(_cr).F().
 			Warning("reconcile not marked completed - spec refused on finalize, task id: %s", _cr.GetSpecT().GetTaskID())
 		return
+	}
+
+	if !keeperNodesPublished {
+		// More keeper hosts have appeared since the host configs were written. The ancestor has them already, so a
+		// comparison with it finds nothing to do
+		w.scheduleKeeperRetry(_cr, true)
 	}
 
 	w.a.V(1).

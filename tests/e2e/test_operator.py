@@ -7,6 +7,7 @@ import hashlib
 import base64
 import json
 import shlex
+import tempfile
 
 from e2e.retry_sleep import retry_for, retry_sleep
 
@@ -7230,6 +7231,109 @@ def test_010064(self):
             # What we verify is that CH is still connected to keeper at all (non-empty time).
             new_connected_time = clickhouse.query(chi, "SELECT connected_time from system.zookeeper_connection")
             assert new_connected_time != "", error("ClickHouse is not connected to Keeper after rescale")
+
+    with Finally("I clean up"):
+        delete_test_namespace()
+
+
+@TestScenario
+@Name("test_010063_1. A Keeper pod that is not Running does not empty the ZooKeeper config of the CHI")
+@Requirements(RQ_SRS_026_ClickHouseOperator_Create("1.0"))
+def test_010063_1(self):
+    """https://github.com/Altinity/clickhouse-operator/issues/2164
+    A CHI reconcile that finds one of three Keeper pods not Running (a node reboot) must keep the Keeper
+    endpoints in the host configs. An empty <zookeeper> section leaves the replicated tables readonly with
+    "No hosts passed to ZooKeeper constructor", while the CHI is Completed."""
+    create_shell_namespace_clickhouse_template()
+
+    chk = "test-063-chk"
+    chi = "test-063-keeper-ref"
+    # The last of the three Keeper pods; the other two keep the quorum
+    keeper_sts = f"chk-{chk}-keeper-0-2"
+    keeper_pod = f"{keeper_sts}-0"
+    zk_configmaps = [f"chi-{chi}-deploy-confd-default-0-{replica}" for replica in range(2)]
+
+    def zk_nodes(configmap):
+        data = kubectl.get("configmap", configmap).get("data") or {}
+        return data.get("chop-generated-zookeeper.xml", "").count("<node>")
+
+    def set_keeper_node_selector(selector):
+        kubectl.launch(f"patch statefulset {keeper_sts} --type=merge -p '{{\"spec\":{{\"template\":{{\"spec\":{{\"nodeSelector\":{selector}}}}}}}}}'")
+        # The pod keeps the spec it was created with, so it has to be recreated
+        kubectl.launch(f"delete pod {keeper_pod} --wait=false")
+
+    with Given("Operator waits a short time for the Keeper"):
+        util.apply_operator_config("manifests/chopconf/test-063-1-keeper-ready-timeout.yaml")
+
+    with And("CHK with 3 nodes is installed"):
+        kubectl.create_and_check(
+            manifest="manifests/chk/test-063-keeper-ref-chk-2.yaml",
+            kind="chk",
+            check={"pod_count": 3, "do_not_delete": 1},
+        )
+
+    with And("CHI referencing the CHK is installed"):
+        kubectl.create_and_check(
+            manifest="manifests/chi/test-063-keeper-ref.yaml",
+            check={
+                "apply_templates": {current().context.clickhouse_template},
+                "object_counts": {"statefulset": 2, "pod": 2, "service": 3},
+                "do_not_delete": 1,
+            },
+        )
+
+    with Then("Both hosts have the 3 Keeper nodes in their config"):
+        for configmap in zk_configmaps:
+            assert zk_nodes(configmap) == 3, error(f"{configmap} should list 3 Keeper nodes")
+
+    with When("One Keeper pod cannot be scheduled"):
+        set_keeper_node_selector('{"e2e-unschedulable":"true"}')
+        kubectl.wait_pod_status(keeper_pod, "Pending")
+
+    with And("CHI is reconciled while the Keeper pod is not Running"):
+        kubectl.force_chi_reconcile(chi, "keeper-pod-pending")
+
+    with Then("Both hosts still have the Keeper nodes in their config"):
+        for configmap in zk_configmaps:
+            assert zk_nodes(configmap) == 3, error(f"{configmap} lost its Keeper nodes")
+
+    with When("The Keeper pod can be scheduled again"):
+        set_keeper_node_selector("null")
+        kubectl.wait_pod_status(keeper_pod, "Running")
+
+    with Then("ClickHouse reaches Keeper from every host"):
+        for pod_name in kubectl.get_pod_names(chi):
+            out = clickhouse.query(chi, "SELECT path FROM system.zookeeper WHERE path = '/' limit 1", pod=pod_name)
+            assert out == "/", error(f"ZooKeeper should be accessible from {pod_name}")
+
+    with When("The Service of one Keeper host does not exist yet"):
+        # A new CHK creates the Services of its hosts one by one, so a CHI can find only a part of them
+        service = kubectl.get("service", f"{keeper_sts}-client")
+        for field in ("resourceVersion", "uid", "creationTimestamp", "managedFields"):
+            service["metadata"].pop(field, None)
+        service.pop("status", None)
+        kubectl.launch(f"delete service {keeper_sts}-client")
+
+    with And("CHI is reconciled without it"):
+        kubectl.force_chi_reconcile(chi, "keeper-service-missing")
+
+    with Then("Both hosts use the 2 Keeper nodes that exist"):
+        for configmap in zk_configmaps:
+            assert zk_nodes(configmap) == 2, error(f"{configmap} should list 2 Keeper nodes")
+
+    with When("The Service appears"):
+        with tempfile.NamedTemporaryFile("w", suffix=".json") as manifest:
+            json.dump(service, manifest)
+            manifest.flush()
+            kubectl.launch(f"create -f {manifest.name}")
+
+    with Then("The operator adds the node to both hosts by itself"):
+        for configmap in zk_configmaps:
+            for _ in range(30):
+                if zk_nodes(configmap) == 3:
+                    break
+                time.sleep(5)
+            assert zk_nodes(configmap) == 3, error(f"{configmap} should list 3 Keeper nodes")
 
     with Finally("I clean up"):
         delete_test_namespace()

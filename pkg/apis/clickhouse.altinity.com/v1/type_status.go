@@ -77,6 +77,10 @@ const (
 	// the shard left serving. Recoverable without a spec edit - the peer coming back triggers
 	// a retry - so it is deliberately absent from normalizeTimeAbortReasons.
 	StatusReasonShardHasNoHealthyPeer = "ShardHasNoHealthyPeer"
+	// StatusReasonKeeperUnresolved: a keeper reference cannot be resolved, so reconcile aborts instead of
+	// publishing an empty <zookeeper> section. Recoverable without a spec edit, so it is deliberately
+	// absent from normalizeTimeAbortReasons.
+	StatusReasonKeeperUnresolved = "KeeperUnresolved"
 	// StatusReasonRaftQuorumUnsafe: a CHK host's reconcile would disrupt a Ready replica while
 	// the ensemble lacks Raft quorum headroom. Disruption is deferred until siblings recover.
 	StatusReasonRaftQuorumUnsafe = "RaftQuorumUnsafe"
