@@ -38,7 +38,6 @@ import (
 	"github.com/altinity/clickhouse-operator/pkg/chop"
 	"github.com/altinity/clickhouse-operator/pkg/controller/chi/cmd_queue"
 	a "github.com/altinity/clickhouse-operator/pkg/controller/common/announcer"
-	"github.com/altinity/clickhouse-operator/pkg/controller/common/poller"
 )
 
 // resolveAllKeeperReferences resolves all keeper references in the CHI spec to ZooKeeper nodes.
@@ -82,7 +81,7 @@ func (w *worker) resolveAllKeeperReferences(ctx context.Context, cr *api.ClickHo
 }
 
 // resolveKeeperReference resolves a single KeeperRef into ZookeeperNodes within the given
-// ZookeeperConfig and appends them to its Nodes slice. Does not wait for the CHK, see waitKeepersReady.
+// ZookeeperConfig and appends them to its Nodes slice. Does not wait for the CHK, see putOffUntilKeepersReady.
 func (w *worker) resolveKeeperReference(ctx context.Context, chiNamespace string, domainPattern *types.String, zkc *api.ZookeeperConfig) error {
 	// Sanity check: if no keeper reference, nothing to do
 	if !zkc.HasKeeper() {
@@ -95,6 +94,9 @@ func (w *worker) resolveKeeperReference(ctx context.Context, chiNamespace string
 
 	nodes, err := w.c.resolveKeeperNodes(ctx, keeper, chiNamespace, domainPattern)
 	if err != nil {
+		if w.c.isKeeperMissing(ctx, ns, name) {
+			return fmt.Errorf("%w %s/%s: %w", ErrKeeperNotFound, ns, name, err)
+		}
 		return err
 	}
 
@@ -210,65 +212,103 @@ const (
 	keeperReadyPollInterval = 5 * time.Second
 )
 
-// waitKeepersReady waits for every keeper the CR refers to, once each. Called once per reconcile pass, ahead of
-// buildCR: a pass builds the CR up to three times, and with a keeper pod down each wait takes the whole timeout.
-// A keeper that is not ready in time may still have quorum (one pod Pending, say), so this is not an error: the CR
-// is aborted only when the nodes cannot be resolved.
+// keeperWait is a CHI whose reconcile is put off until its keepers are ready. Guarded by Controller.keeperWaitsMutex.
+type keeperWait struct {
+	// old and new are what the pass put off was given, merged over all the events that came meanwhile
+	old, new *api.ClickHouseInstallation
+	// passwordSecret: nothing but changes of a referenced password Secret was put off
+	passwordSecret bool
+	// over: the wait has ended and the CHI is enqueued, the pass must not wait again
+	over bool
+}
+
+// putOffUntilKeepersReady reports whether the pass has to stop because a keeper of the CR is not ready. The CR is
+// then enqueued again once all its keepers are ready, or after readyTimeout: a keeper may have quorum with one pod
+// down, so the pass goes on without it. The wait does not hold the worker, which has other CHIs to reconcile.
 // A stopped or suspended CR does not need the keeper.
-func (w *worker) waitKeepersReady(ctx context.Context, cr *api.ClickHouseInstallation) {
-	if cr.IsStopped() || cr.Spec.Suspend.Value() {
-		return
-	}
-	waited := map[string]bool{}
-	for _, keeper := range keeperRefs(cr) {
-		namespace, name := keeper.GetNamespace(cr.GetNamespace()), keeper.Name
-		if key := namespace + "/" + name; !waited[key] {
-			waited[key] = true
-			if err := w.waitKeeperReady(ctx, namespace, name); err != nil {
-				w.a.V(1).M(cr).F().Warning("Go on with a keeper that is not ready: %v", err)
-			}
+func (w *worker) putOffUntilKeepersReady(ctx context.Context, old, new *api.ClickHouseInstallation) bool {
+	key := new.GetNamespace() + "/" + new.GetName()
+	ready := new.IsStopped() || new.Spec.Suspend.Value() || w.c.keepersReady(ctx, new)
+
+	w.c.keeperWaitsMutex.Lock()
+	defer w.c.keeperWaitsMutex.Unlock()
+	wait := w.c.keeperWaits[key]
+	switch {
+	case ready, wait != nil && wait.over:
+		// Also ends a wait that is still going, there is nothing left to put off
+		delete(w.c.keeperWaits, key)
+		return false
+	case wait != nil:
+		// The oldest old spans all the changes put off. None at all means the CR has to be reconciled anyway
+		if old == nil || wait.old == nil {
+			wait.old = nil
 		}
+		wait.new = new
+		wait.passwordSecret = wait.passwordSecret && passwordSecretReconcile(ctx)
+		return true
+	}
+
+	wait = &keeperWait{old: old, new: new, passwordSecret: passwordSecretReconcile(ctx)}
+	if w.c.keeperWaits == nil {
+		w.c.keeperWaits = map[string]*keeperWait{}
+	}
+	w.c.keeperWaits[key] = wait
+	timeout := time.Duration(chop.Config().Reconcile.Coordination.Keeper.ReadyTimeout) * time.Second
+	go w.c.waitForKeepers(key, wait, time.Now().Add(timeout))
+	return true
+}
+
+// waitForKeepers enqueues the CHI put off once its keepers are ready or the deadline is reached.
+func (c *Controller) waitForKeepers(key string, wait *keeperWait, deadline time.Time) {
+	for {
+		time.Sleep(min(keeperReadyPollInterval, time.Until(deadline)))
+
+		c.keeperWaitsMutex.Lock()
+		cr := wait.new
+		c.keeperWaitsMutex.Unlock()
+		ready := c.keepersReady(context.Background(), cr)
+		if !ready && time.Now().Before(deadline) {
+			continue
+		}
+
+		c.keeperWaitsMutex.Lock()
+		if c.keeperWaits[key] != wait {
+			// Another pass has gone on in the meantime
+			c.keeperWaitsMutex.Unlock()
+			return
+		}
+		wait.over = true
+		old, new, passwordSecret := wait.old, wait.new, wait.passwordSecret
+		c.keeperWaitsMutex.Unlock()
+
+		if !ready {
+			log.V(1).M(new).F().Warning("Keeper of the CHI %s is not ready in time, go on with it as it is", key)
+		}
+		switch {
+		case passwordSecret:
+			c.enqueueObject(cmd_queue.NewReconcileCHI(cmd_queue.ReconcilePasswordSecret, nil, new))
+		case old == nil:
+			c.enqueueObject(cmd_queue.NewReconcileCHI(cmd_queue.ReconcileAdd, nil, new))
+		default:
+			c.enqueueObject(cmd_queue.NewReconcileCHI(cmd_queue.ReconcileUpdate, old, new))
+		}
+		return
 	}
 }
 
-// waitKeeperReady blocks until the referenced CHK has all pods in Running phase.
-// Uses the project's standard poller infrastructure.
-// Timeout is configurable via CHOP config: clickhouse.keeperReadyTimeout (seconds).
-// Returns ErrKeeperNotReady if the timeout expires.
-func (w *worker) waitKeeperReady(ctx context.Context, namespace, name string) error {
-	opts := chkListOptions(name, namespace)
-
-	timeout := time.Duration(chop.Config().Reconcile.Coordination.Keeper.ReadyTimeout) * time.Second
-
-	pollerName := fmt.Sprintf("keeper-ready/%s/%s", namespace, name)
-	if err := poller.New(ctx, pollerName).
-		WithOptions(&poller.Options{
-			Timeout:                    timeout,
-			MainInterval:               keeperReadyPollInterval,
-			StartBotheringAfterTimeout: 30 * time.Second,
-		}).
-		WithFunctions(&poller.Functions{
-			Get: func(ctx context.Context) (any, error) {
-				return w.c.kubeClient.CoreV1().Pods(namespace).List(ctx, opts)
-			},
-			IsDone: func(_ context.Context, item any) bool {
-				pods, ok := item.(*core.PodList)
-				if !ok || len(pods.Items) == 0 {
-					return false
-				}
-				for _, pod := range pods.Items {
-					if pod.Status.Phase != core.PodRunning {
-						return false
-					}
-				}
-				return true
-			},
-			ShouldContinueOnGetError: func(_ context.Context, _ any, _ error) bool {
-				return true
-			},
-		}).
-		Poll(); err != nil {
-		return fmt.Errorf("%w %s/%s: %w", ErrKeeperNotReady, namespace, name, err)
+// keepersReady reports whether all pods of every keeper the CR refers to are Running.
+func (c *Controller) keepersReady(ctx context.Context, cr *api.ClickHouseInstallation) bool {
+	for _, keeper := range keeperRefs(cr) {
+		namespace := keeper.GetNamespace(cr.GetNamespace())
+		pods, err := c.kubeClient.CoreV1().Pods(namespace).List(ctx, chkListOptions(keeper.Name, namespace))
+		if err != nil || len(pods.Items) == 0 {
+			return false
+		}
+		for _, pod := range pods.Items {
+			if pod.Status.Phase != core.PodRunning {
+				return false
+			}
+		}
 	}
-	return nil
+	return true
 }

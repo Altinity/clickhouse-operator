@@ -47,8 +47,8 @@ var (
 	ErrKeeperRefResolve = errors.New("failed to resolve keeper ref")
 	// ErrKeeperRefNoNodes indicates a keeper reference resolved successfully but produced zero nodes.
 	ErrKeeperRefNoNodes = errors.New("keeper ref resolved to 0 nodes")
-	// ErrKeeperNotReady indicates the referenced keeper's pods are not all Running yet.
-	ErrKeeperNotReady = errors.New("keeper not ready")
+	// ErrKeeperNotFound indicates the referenced CHK does not exist: it is deleted, or the reference has a wrong name.
+	ErrKeeperNotFound = errors.New("no such ClickHouseKeeperInstallation")
 )
 
 // resolveKeeperNodes is the pure resolver: given a KeeperRef, returns the list of
@@ -205,6 +205,15 @@ func (c *Controller) getKeeperHostsCount(ctx context.Context, namespace, name st
 	}
 	hosts, _, err := unstructured.NestedInt64(chk.Object, "status", "hosts")
 	return int(hosts), err
+}
+
+// isKeeperMissing reports whether the CHK does not exist. A failed read is not an answer, so it is not missing then.
+func (c *Controller) isKeeperMissing(ctx context.Context, namespace, name string) bool {
+	if c.dynamicClient == nil {
+		return false
+	}
+	_, err := c.dynamicClient.Resource(chkGVR).Namespace(namespace).Get(ctx, name, controller.NewGetOptions())
+	return apiErrors.IsNotFound(err)
 }
 
 // chkListOptions builds meta.ListOptions to select all resources belonging to a CHK by name.

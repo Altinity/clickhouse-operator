@@ -93,6 +93,10 @@ type Controller struct {
 	// re-enqueue the CHI whatever its status is
 	keeperRetries sync.Map
 
+	// keeperWaits holds namespace/name of every CHI whose reconcile is put off until its keepers are ready
+	keeperWaits      map[string]*keeperWait
+	keeperWaitsMutex sync.Mutex
+
 	// chiLister lists ClickHouseInstallations so a source Secret change can
 	// find the CHIs that reference it. Nil in tests that do not watch Secrets.
 	chiLister chiListerV1.ClickHouseInstallationLister

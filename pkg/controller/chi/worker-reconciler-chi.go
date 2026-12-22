@@ -61,11 +61,15 @@ func (w *worker) reconcileCR(ctx context.Context, old, new *api.ClickHouseInstal
 		w.a.M(new).F().Info("isAfterFinalizerInstalled - continue reconcile-1")
 	}
 
-	// Nothing but the retry timer reacts to a CR that is already aborted for its keeper: a pass here would wait out
-	// the keeper timeout and abort again. Only while the timer is pending: without it nothing would reconcile the CR.
+	// Nothing but the retry timer reacts to a CR that is already aborted for its keeper: a pass here would only
+	// abort again. Only while the timer is pending: without it nothing would reconcile the CR.
 	_, retryPending := w.c.keeperRetries.Load(new.GetNamespace() + "/" + new.GetName())
 	if retryPending && old != nil && !afterFinalizerInstalled && old.GetGeneration() == new.GetGeneration() && hasAbortReason(new, api.StatusReasonKeeperUnresolved) {
 		w.a.V(1).M(new).F().Info("CR is aborted for an unresolved keeper, waiting for the retry")
+		return nil
+	}
+	if w.putOffUntilKeepersReady(ctx, old, new) {
+		w.a.V(1).M(new).F().Info("Keeper of the CR is not ready, the reconcile is put off")
 		return nil
 	}
 
@@ -87,7 +91,6 @@ func (w *worker) reconcileCR(ctx context.Context, old, new *api.ClickHouseInstal
 	raw := new
 	// Captured before buildCR: the normalized CR does not carry the previous abort.
 	keeperRetry := hasAbortReason(raw, api.StatusReasonKeeperUnresolved)
-	w.waitKeepersReady(ctx, raw)
 	new, keeperErr := w.buildCR(ctx, raw)
 	backupSecretChanged := false
 	// An aborted CR is not rebuilt

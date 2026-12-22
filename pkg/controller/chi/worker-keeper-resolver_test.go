@@ -17,6 +17,7 @@ package chi
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -37,6 +38,7 @@ import (
 	"github.com/altinity/clickhouse-operator/pkg/apis/common/types"
 	"github.com/altinity/clickhouse-operator/pkg/chop"
 	chopFake "github.com/altinity/clickhouse-operator/pkg/client/clientset/versioned/fake"
+	"github.com/altinity/clickhouse-operator/pkg/controller/chi/cmd_queue"
 	chiKube "github.com/altinity/clickhouse-operator/pkg/controller/chi/kube"
 	a "github.com/altinity/clickhouse-operator/pkg/controller/common/announcer"
 	"github.com/altinity/clickhouse-operator/pkg/interfaces"
@@ -112,37 +114,66 @@ func TestResolveAllKeeperReferencesKeepsInput(t *testing.T) {
 	}
 }
 
-// A keeper with a pod that is not Running may still have quorum, so its nodes are used when they resolve. The wait
-// for it is not repeated by the builds of the pass.
-func TestKeeperNotReadyIsWaitedForOncePerPass(t *testing.T) {
+// The wait for a keeper must not hold the worker: the pass stops, and the CHI is enqueued again when the wait is over.
+// A keeper with a pod that is not Running may still have quorum, so the pass then goes on with it.
+func TestPutOffUntilKeepersReady(t *testing.T) {
 	setKeeperReadyTimeout(t, 1)
-	w := newKeeperRefWorker(t, "ns", "keeper", core.PodPending)
-	podLists := func() (n int) {
-		for _, action := range w.c.kubeClient.(*kubeFake.Clientset).Actions() {
-			if action.Matches("list", "pods") {
-				n++
-			}
-		}
-		return n
+	ctx := context.Background()
+	newWorker := func(phase core.PodPhase) (*worker, chan queue.PriorityQueueItem) {
+		w, _, items := newKeeperRetryWorker(newKeeperCHI(""))
+		w.c.kubeClient = newKeeperRefWorker(t, "ns", "keeper", phase).c.kubeClient
+		return w, items
 	}
+	newCR := func(generation int64) *api.ClickHouseInstallation {
+		cr := newKeeperCHI("")
+		cr.Generation = generation
+		cr.Labels = map[string]string{"edit": fmt.Sprint(generation)}
+		return cr
+	}
+
+	w, _ := newWorker(core.PodRunning)
+	require.False(t, w.putOffUntilKeepersReady(ctx, nil, newCR(1)), "the keeper is ready")
+
+	w, items := newWorker(core.PodPending)
+	stopped := newCR(1)
+	stopped.Spec.Stop = types.NewStringBool(true)
+	require.False(t, w.putOffUntilKeepersReady(ctx, nil, stopped), "a stopped CR does not need the keeper")
+
+	// Two spec edits while the keeper is not ready end up in one update that spans both
+	start := time.Now()
+	require.True(t, w.putOffUntilKeepersReady(ctx, newCR(1), newCR(2)))
+	require.True(t, w.putOffUntilKeepersReady(ctx, newCR(2), newCR(3)))
+	require.Less(t, time.Since(start), 500*time.Millisecond, "the worker is not held")
+	select {
+	case item := <-items:
+		cmd := item.(*cmd_queue.ReconcileCHI)
+		require.Equal(t, cmd_queue.ReconcileUpdate, cmd.Cmd)
+		require.EqualValues(t, 1, cmd.Old.Generation)
+		require.EqualValues(t, 3, cmd.New.Generation)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the CHI is not enqueued again")
+	}
+	require.False(t, w.putOffUntilKeepersReady(ctx, newCR(1), newCR(3)), "the timeout is over: go on")
+	require.True(t, w.putOffUntilKeepersReady(ctx, nil, newCR(3)), "the next pass waits anew")
+
+	// Stopping the CHI ends the wait: the pass put off must not come on top of it
+	require.False(t, w.putOffUntilKeepersReady(ctx, newCR(3), stopped))
+	time.Sleep(1500 * time.Millisecond)
+	require.Empty(t, items)
+}
+
+// A missing CHK is told apart from one that has no Services yet
+func TestMissingKeeperHasItsOwnError(t *testing.T) {
+	w, _, _ := newKeeperRetryWorker(newKeeperCHI(""))
+	w.c.dynamicClient = newKeeperDynamicClient(3)
 	cr := newKeeperCHI("")
-	cr.Spec.Configuration.Clusters = []*api.Cluster{{Name: "c", Zookeeper: cr.Spec.Configuration.Zookeeper.DeepCopy()}}
+	_, err := w.resolveAllKeeperReferences(context.Background(), cr)
+	require.ErrorIs(t, err, ErrKeeperRefResolve)
+	require.NotErrorIs(t, err, ErrKeeperNotFound)
 
-	// A stopped CR does not need the keeper
-	cr.Spec.Stop = types.NewStringBool(true)
-	w.waitKeepersReady(context.Background(), cr)
-	require.Zero(t, podLists())
-	cr.Spec.Stop = nil
-
-	// Both references are to the same keeper: one wait, which polls twice before it times out
-	w.waitKeepersReady(context.Background(), cr)
-	require.Equal(t, 2, podLists())
-
-	resolved, err := w.resolveAllKeeperReferences(context.Background(), cr)
-	require.NoError(t, err)
-	require.Len(t, resolved.Spec.Configuration.Zookeeper.Nodes, 1)
-	require.Len(t, resolved.Spec.Configuration.Clusters[0].Zookeeper.Nodes, 1)
-	require.Equal(t, 2, podLists(), "resolving does not wait")
+	cr.Spec.Configuration.Zookeeper.Keeper.Name = "renamed"
+	_, err = w.resolveAllKeeperReferences(context.Background(), cr)
+	require.ErrorIs(t, err, ErrKeeperNotFound)
 }
 
 // https://github.com/Altinity/clickhouse-operator/issues/2164
@@ -320,7 +351,7 @@ func TestKeeperRetryOfAbortNotSaved(t *testing.T) {
 	w, _, items := newKeeperRetryWorker(cr)
 
 	w.scheduleKeeperRetry(cr, false)
-	w.retryUnresolvedKeeper(cr, ErrKeeperNotReady, errors.New("status write failed"))
+	w.retryUnresolvedKeeper(cr, ErrKeeperRefNoNodes, errors.New("status write failed"))
 	require.Eventually(t, func() bool { return len(items) == 1 }, 5*time.Second, 20*time.Millisecond)
 }
 
@@ -403,9 +434,9 @@ func TestAbortForUnresolvedKeeper(t *testing.T) {
 	require.NotEqual(t, api.StatusAborted, cr.EnsureStatus().GetStatus())
 
 	cr = newCR("unresolved")
-	require.True(t, w.abortForUnresolvedKeeper(cr, ErrKeeperNotReady))
+	require.True(t, w.abortForUnresolvedKeeper(cr, ErrKeeperRefNoNodes))
 	require.True(t, hasAbortReason(cr, api.StatusReasonKeeperUnresolved))
-	w.retryUnresolvedKeeper(cr, ErrKeeperNotReady, nil)
+	w.retryUnresolvedKeeper(cr, ErrKeeperRefNoNodes, nil)
 	_, pending := w.c.keeperRetries.Load("ns/unresolved")
 	require.True(t, pending, "a retry is scheduled")
 
@@ -420,11 +451,11 @@ func TestAbortForUnresolvedKeeper(t *testing.T) {
 
 	cr = newCR("stopped")
 	cr.Spec.Stop = types.NewStringBool(true)
-	require.False(t, w.abortForUnresolvedKeeper(cr, ErrKeeperNotReady))
+	require.False(t, w.abortForUnresolvedKeeper(cr, ErrKeeperRefNoNodes))
 
 	cr = newCR("suspended")
 	cr.Spec.Suspend = types.NewStringBool(true)
-	require.False(t, w.abortForUnresolvedKeeper(cr, ErrKeeperNotReady))
+	require.False(t, w.abortForUnresolvedKeeper(cr, ErrKeeperRefNoNodes))
 }
 
 // While a retry is pending, an update event of the same generation must not start a pass: the pass would wait out
