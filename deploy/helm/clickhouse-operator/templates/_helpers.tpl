@@ -230,3 +230,16 @@ but it is a difference from the raw-include form this replaced.
 {{- define "altinity-clickhouse-operator.configMapContentHash" -}}
 {{ pick (include (print .ctx.Template.BasePath .name) .ctx | fromYaml) "data" "binaryData" | toYaml | sha256sum }}
 {{- end -}}
+
+{{/* Older releases may not have either key when upgrading with --reuse-values. */}}
+{{- define "altinity-clickhouse-operator.operator.metricsPortName" -}}
+{{- default "op-metrics" .Values.operator.metricsPortName -}}
+{{- end -}}
+
+{{- define "altinity-clickhouse-operator.metrics.portName" -}}
+{{- $name := default "ch-metrics" .Values.metrics.portName -}}
+{{- if eq $name (include "altinity-clickhouse-operator.operator.metricsPortName" .) -}}
+  {{- fail "metrics.portName and operator.metricsPortName must be different" -}}
+{{- end -}}
+{{- $name -}}
+{{- end -}}

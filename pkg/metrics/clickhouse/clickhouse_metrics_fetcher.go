@@ -177,6 +177,11 @@ const (
 			disk,
 			reason
     `
+
+	// metricsQueryMaxExecutionTimeSec caps each scrape query on the server. The exporter
+	// already stops waiting when its client timeout fires, but ClickHouse can keep an
+	// HTTP query running after that client disconnects.
+	metricsQueryMaxExecutionTimeSec = 30
 )
 
 // MetricsFetcher specifies clickhouse fetcher object
@@ -435,7 +440,7 @@ func (f *MetricsFetcher) clickHouseQueryScanRows(
 	if util.IsContextDone(ctx) {
 		return nil, ctx.Err()
 	}
-	query, err := f.connection().QueryContext(ctx, heredoc.Doc(sql))
+	query, err := f.connection().QueryContext(ctx, withMetricsQuerySettings(heredoc.Doc(sql)))
 	if err != nil {
 		return nil, err
 	}
@@ -448,4 +453,10 @@ func (f *MetricsFetcher) clickHouseQueryScanRows(
 		_ = scanner(query.Rows, &data)
 	}
 	return data, nil
+}
+
+// withMetricsQuerySettings appends the server-side execution cap to a scrape query.
+// SETTINGS belongs at the end of the statement, including a UNION ALL.
+func withMetricsQuerySettings(sql string) string {
+	return strings.TrimSpace(sql) + fmt.Sprintf("\nSETTINGS max_execution_time = %d", metricsQueryMaxExecutionTimeSec)
 }
