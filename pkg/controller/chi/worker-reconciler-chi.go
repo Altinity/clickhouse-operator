@@ -87,9 +87,10 @@ func (w *worker) reconcileCR(ctx context.Context, old, new *api.ClickHouseInstal
 	raw := new
 	// Captured before buildCR: the normalized CR does not carry the previous abort.
 	keeperRetry := hasAbortReason(raw, api.StatusReasonKeeperUnresolved)
+	w.waitKeepersReady(ctx, raw)
 	new, keeperErr := w.buildCR(ctx, raw)
 	backupSecretChanged := false
-	// An aborted CR is not rebuilt: with the keeper down each build waits out the keeper timeout
+	// An aborted CR is not rebuilt
 	keeperAborted := w.abortForUnresolvedKeeper(new, keeperErr)
 	if !keeperAborted {
 		new, backupSecretChanged = w.prepareBackupSecret(ctx, new, func() *api.ClickHouseInstallation {

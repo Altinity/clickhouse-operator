@@ -82,8 +82,7 @@ func (w *worker) resolveAllKeeperReferences(ctx context.Context, cr *api.ClickHo
 }
 
 // resolveKeeperReference resolves a single KeeperRef into ZookeeperNodes within the given
-// ZookeeperConfig. Waits for the CHK to be ready before resolving, then appends the resolved
-// nodes to the ZookeeperConfig's Nodes slice.
+// ZookeeperConfig and appends them to its Nodes slice. Does not wait for the CHK, see waitKeepersReady.
 func (w *worker) resolveKeeperReference(ctx context.Context, chiNamespace string, domainPattern *types.String, zkc *api.ZookeeperConfig) error {
 	// Sanity check: if no keeper reference, nothing to do
 	if !zkc.HasKeeper() {
@@ -94,19 +93,9 @@ func (w *worker) resolveKeeperReference(ctx context.Context, chiNamespace string
 	ns := keeper.GetNamespace(chiNamespace)
 	name := keeper.Name
 
-	// Wait until the referenced keeper (CHK) is ready before resolving it to zookeeper nodes. A keeper that is not
-	// ready in time may still have quorum (one pod Pending, say), so its nodes decide: the CR is aborted only when
-	// they cannot be resolved either.
-	notReadyErr := w.waitKeeperReady(ctx, ns, name)
-
 	nodes, err := w.c.resolveKeeperNodes(ctx, keeper, chiNamespace, domainPattern)
-	switch {
-	case err != nil && notReadyErr != nil:
-		return fmt.Errorf("%w: %w", notReadyErr, err)
-	case err != nil:
+	if err != nil {
 		return err
-	case notReadyErr != nil:
-		log.V(1).Warning("Keeper %s/%s is not ready, resolved its %d node(s) anyway: %v", ns, name, len(nodes), notReadyErr)
 	}
 
 	// Looks good, append resolved nodes to the CHI's ZookeeperConfig
@@ -220,6 +209,27 @@ const (
 	// keeperReadyPollInterval is how often to re-check CHK pod readiness.
 	keeperReadyPollInterval = 5 * time.Second
 )
+
+// waitKeepersReady waits for every keeper the CR refers to, once each. Called once per reconcile pass, ahead of
+// buildCR: a pass builds the CR up to three times, and with a keeper pod down each wait takes the whole timeout.
+// A keeper that is not ready in time may still have quorum (one pod Pending, say), so this is not an error: the CR
+// is aborted only when the nodes cannot be resolved.
+// A stopped or suspended CR does not need the keeper.
+func (w *worker) waitKeepersReady(ctx context.Context, cr *api.ClickHouseInstallation) {
+	if cr.IsStopped() || cr.Spec.Suspend.Value() {
+		return
+	}
+	waited := map[string]bool{}
+	for _, keeper := range keeperRefs(cr) {
+		namespace, name := keeper.GetNamespace(cr.GetNamespace()), keeper.Name
+		if key := namespace + "/" + name; !waited[key] {
+			waited[key] = true
+			if err := w.waitKeeperReady(ctx, namespace, name); err != nil {
+				w.a.V(1).M(cr).F().Warning("Go on with a keeper that is not ready: %v", err)
+			}
+		}
+	}
+}
 
 // waitKeeperReady blocks until the referenced CHK has all pods in Running phase.
 // Uses the project's standard poller infrastructure.

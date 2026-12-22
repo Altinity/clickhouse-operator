@@ -158,16 +158,25 @@ func (c *Controller) resolveKeeperByReplicas(ctx context.Context, namespace, nam
 	return nodes, nil
 }
 
+// keeperRefs lists the keeper references of the CR, installation-level and per cluster.
+func keeperRefs(cr *api.ClickHouseInstallation) (refs []*api.KeeperRef) {
+	if keeper := cr.Spec.GetConfiguration().GetZookeeper().GetKeeper(); keeper.HasName() {
+		refs = append(refs, keeper)
+	}
+	for _, cluster := range cr.Spec.GetConfiguration().GetClusters() {
+		if keeper := cluster.GetZookeeper().GetKeeper(); keeper.HasName() {
+			refs = append(refs, keeper)
+		}
+	}
+	return refs
+}
+
 // keeperHasMissingHosts reports whether a keeper the CR refers to by replicas resolves to fewer nodes than it has
 // hosts: the CHK creates the Services of its hosts one by one, so a new keeper is resolved partially for a while.
 // A failed read counts as missing hosts, the caller checks again later.
 func (c *Controller) keeperHasMissingHosts(ctx context.Context, cr *api.ClickHouseInstallation) bool {
-	keepers := []*api.KeeperRef{cr.Spec.GetConfiguration().GetZookeeper().GetKeeper()}
-	for _, cluster := range cr.Spec.GetConfiguration().GetClusters() {
-		keepers = append(keepers, cluster.GetZookeeper().GetKeeper())
-	}
-	for _, keeper := range keepers {
-		if !keeper.HasName() || keeper.GetServiceType() != api.KeeperServiceTypeReplicas {
+	for _, keeper := range keeperRefs(cr) {
+		if keeper.GetServiceType() != api.KeeperServiceTypeReplicas {
 			continue
 		}
 		hosts, err := c.getKeeperHostsCount(ctx, keeper.GetNamespace(cr.GetNamespace()), keeper.Name)

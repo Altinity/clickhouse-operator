@@ -265,12 +265,8 @@ func (c *Controller) shouldReconcileOnKeeperUpdate(ctx context.Context, cr *api.
 // keeperNodesChanged reports whether any keeper the CHI refers to resolves to other nodes than the CHI consumed in
 // its last completed reconcile.
 func (c *Controller) keeperNodesChanged(ctx context.Context, cr *api.ClickHouseInstallation) bool {
-	keepers := []*api.KeeperRef{cr.Spec.GetConfiguration().GetZookeeper().GetKeeper()}
-	for _, cluster := range cr.Spec.GetConfiguration().GetClusters() {
-		keepers = append(keepers, cluster.GetZookeeper().GetKeeper())
-	}
-	for _, keeper := range keepers {
-		if keeper.HasName() && c.shouldReconcileOnKeeperUpdate(ctx, cr, keeper.Name, keeper.GetNamespace(cr.GetNamespace())) {
+	for _, keeper := range keeperRefs(cr) {
+		if c.shouldReconcileOnKeeperUpdate(ctx, cr, keeper.Name, keeper.GetNamespace(cr.GetNamespace())) {
 			return true
 		}
 	}

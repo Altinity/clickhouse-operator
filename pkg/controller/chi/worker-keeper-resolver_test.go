@@ -112,37 +112,48 @@ func TestResolveAllKeeperReferencesKeepsInput(t *testing.T) {
 	}
 }
 
-// A keeper with a pod that is not Running may still have quorum, so its nodes are used when they resolve
-func TestResolveKeeperReferenceUsesNodesOfKeeperNotReady(t *testing.T) {
-	cfg := chop.Config()
-	prev := cfg.Reconcile.Coordination.Keeper.ReadyTimeout
-	t.Cleanup(func() { cfg.Reconcile.Coordination.Keeper.ReadyTimeout = prev })
-	cfg.Reconcile.Coordination.Keeper.ReadyTimeout = 1
+// A keeper with a pod that is not Running may still have quorum, so its nodes are used when they resolve. The wait
+// for it is not repeated by the builds of the pass.
+func TestKeeperNotReadyIsWaitedForOncePerPass(t *testing.T) {
+	setKeeperReadyTimeout(t, 1)
+	w := newKeeperRefWorker(t, "ns", "keeper", core.PodPending)
+	podLists := func() (n int) {
+		for _, action := range w.c.kubeClient.(*kubeFake.Clientset).Actions() {
+			if action.Matches("list", "pods") {
+				n++
+			}
+		}
+		return n
+	}
+	cr := newKeeperCHI("")
+	cr.Spec.Configuration.Clusters = []*api.Cluster{{Name: "c", Zookeeper: cr.Spec.Configuration.Zookeeper.DeepCopy()}}
 
-	const (
-		namespace = "ns"
-		chkName   = "keeper"
-	)
-	w := newKeeperRefWorker(t, namespace, chkName, core.PodPending)
-	zkc := &api.ZookeeperConfig{Keeper: &api.KeeperRef{Name: chkName, ServiceType: api.KeeperServiceTypeService}}
-	require.NoError(t, w.resolveKeeperReference(context.Background(), namespace, nil, zkc))
-	require.Len(t, zkc.Nodes, 1)
+	// A stopped CR does not need the keeper
+	cr.Spec.Stop = types.NewStringBool(true)
+	w.waitKeepersReady(context.Background(), cr)
+	require.Zero(t, podLists())
+	cr.Spec.Stop = nil
+
+	// Both references are to the same keeper: one wait, which polls twice before it times out
+	w.waitKeepersReady(context.Background(), cr)
+	require.Equal(t, 2, podLists())
+
+	resolved, err := w.resolveAllKeeperReferences(context.Background(), cr)
+	require.NoError(t, err)
+	require.Len(t, resolved.Spec.Configuration.Zookeeper.Nodes, 1)
+	require.Len(t, resolved.Spec.Configuration.Clusters[0].Zookeeper.Nodes, 1)
+	require.Equal(t, 2, podLists(), "resolving does not wait")
 }
 
 // https://github.com/Altinity/clickhouse-operator/issues/2164
 func TestBuildCRReportsUnresolvedKeeper(t *testing.T) {
-	cfg := chop.Config()
-	prev := cfg.Reconcile.Coordination.Keeper.ReadyTimeout
-	t.Cleanup(func() { cfg.Reconcile.Coordination.Keeper.ReadyTimeout = prev })
-	cfg.Reconcile.Coordination.Keeper.ReadyTimeout = 1
-
 	w, _, chi := newReadsWorker()
 	cr := chi()
-	// No CHK pod exists, so the keeper never becomes ready
+	// Neither the CHK nor its Services exist
 	cr.Spec.Configuration.Zookeeper = &api.ZookeeperConfig{Keeper: &api.KeeperRef{Name: "keeper"}}
 
 	_, err := w.buildCR(context.Background(), cr)
-	require.ErrorIs(t, err, ErrKeeperNotReady)
+	require.ErrorIs(t, err, ErrKeeperRefResolve)
 }
 
 // The nodes of a resolved keeper reach the normalized CR, so the check for an unresolved one does not fire on it
