@@ -4,6 +4,44 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.28.1](https://github.com/Altinity/clickhouse-operator/compare/release-0.28.0...0.28.1)
+
+### Added
+
+* **Helm chart now supports custom names for metrics ports.** Set `operator.metricsPortName` (port 9999) and `metrics.portName` (port 8888) to rename the ports consistently in the Deployment, Service, and ServiceMonitor. Defaults remain `op-metrics` and `ch-metrics`; update custom probes or external monitors if you rename them. by [@loglapa](https://github.com/loglapa) in [#2205](https://github.com/Altinity/clickhouse-operator/pull/2205). Fixes [#2202](https://github.com/Altinity/clickhouse-operator/issues/2202)
+
+* **CRDs now carry the `helm.sh/resource-policy: keep` annotation.** Packagers who ship the CRDs from the `templates/` directory of their own Helm chart no longer lose every CHI and CHK on `helm uninstall`. Nothing changes for the bundle, `kubectl apply` or this chart, which installs the CRDs from `crds/` or the CRD hook Job. by [@Slach](https://github.com/Slach) in [#2222](https://github.com/Altinity/clickhouse-operator/pull/2222). Fixes [#2220](https://github.com/Altinity/clickhouse-operator/issues/2220)
+
+* **New operator settings `pod.localhostHostAlias` for clusters that forbid `hostAliases`, and `pod.localhostHostAliasIPv6` for IPv6-only clusters.** Admission policies such as the Gatekeeper `podsecurity` constraint deny pods with `hostAliases`, and the operator adds `127.0.0.1 <host service name>` to every ClickHouse and Keeper pod. Set `pod.localhostHostAlias: "no"` to drop that alias; the default stays `"yes"`. **This is unsafe:** without the alias ClickHouse finds its own replica in `remote_servers` through DNS, once, when it loads `remote_servers`. A pod that starts before DNS has its record, or a host Service that is not headless, then treats its own replica as remote until `remote_servers` is loaded again: `prefer_localhost_replica` stops working and parallel replicas queries fail with `INCONSISTENT_CLUSTER_DEFINITION`. Keeper does not need the alias. The operator warns at startup when the setting is off or not recognized, and once per ClickHouse host whose Service or pod template breaks self-resolution. Changing it restarts all pods. On IPv6-only clusters ClickHouse skips the `127.0.0.1` alias; set `pod.localhostHostAliasIPv6: "yes"` to add `::1 <host service name>` as well (off by default, changing it restarts all pods). See [docs](docs/operator_configuration.md#pod). by [@HighWatersDev](https://github.com/HighWatersDev) and [@Slach](https://github.com/Slach) in [#1895](https://github.com/Altinity/clickhouse-operator/pull/1895)
+
+### Fixed
+
+* **Lost-volume recovery now drops stale replica metadata through a healthy peer.** When the first replica in a shard loses its volume, the operator runs `SYSTEM DROP REPLICA` on another replica in the shard instead of the empty or unavailable host, allowing replicated databases and tables to be recreated correctly. by [@Tyagiquamar](https://github.com/Tyagiquamar) in [#2112](https://github.com/Altinity/clickhouse-operator/pull/2112). Fixes [#2096](https://github.com/Altinity/clickhouse-operator/issues/2096)
+
+* **Keeper discovery now works when watching all namespaces.** The operator creates a cluster-wide cache when `watch.namespaces` is unset, avoiding `unknown namespace for the cache` errors when Keeper and backup controllers list namespaced resources. by [@Kitio-Tek](https://github.com/Kitio-Tek) in [#2124](https://github.com/Altinity/clickhouse-operator/pull/2124). Fixes [#2117](https://github.com/Altinity/clickhouse-operator/issues/2117)
+
+* **Pending Keeper Pods are no longer treated as started when container statuses are missing.** Keeper reconciliation now waits instead of reporting completion before an unscheduled Pod has started, such as when its PVC is not yet bound. by [@levin-kitty](https://github.com/levin-kitty) in [#2162](https://github.com/Altinity/clickhouse-operator/pull/2162)
+
+* **CHI Service reconciliation now preserves existing Services when updates fail.** API and admission errors no longer trigger deletion of working Services, protecting LoadBalancer addresses and avoiding unnecessary disruption. Conflicting updates are retried once; recreation is limited to missing Services and Service type or headless/ClusterIP transitions. by [@devmalcevv](https://github.com/devmalcevv) and [@alex-zaitsev](https://github.com/alex-zaitsev) in [#2185](https://github.com/Altinity/clickhouse-operator/pull/2185). Fixes [#1650](https://github.com/Altinity/clickhouse-operator/issues/1650)
+
+* **Metrics exporter now fails startup when an HTTP endpoint cannot bind.** If the metrics or CHI-list listener cannot open, the exporter reports an error and exits instead of running without metrics, allowing Kubernetes to restart it. by [@loglapa](https://github.com/loglapa) in [#2187](https://github.com/Altinity/clickhouse-operator/pull/2187). Addresses [#2178](https://github.com/Altinity/clickhouse-operator/issues/2178)
+
+* **Failed schema reads no longer mark replicas as migrated.** If the operator cannot read database or table definitions from existing peers, it defers migration instead of recording an empty replica as having its tables created. Replicas that lost storage remain out of Services until restored; migration can be retried on the next reconciliation. New clusters are unaffected by unavailable peers that are still being created. by [@SaiPisey2](https://github.com/SaiPisey2) in [#2201](https://github.com/Altinity/clickhouse-operator/pull/2201). Fixes [#2129](https://github.com/Altinity/clickhouse-operator/issues/2129)
+
+* **Keeper status updates no longer trigger repeated reconciliation.** The operator now filters Keeper watch events using the action plan, avoiding a tight reconcile loop after a CHK reaches `Completed` and preventing repeated CHI reconcile interruptions when `onKeeperResourceUpdate: reconcile` is enabled. Spec, label, finalizer, and deletion changes still trigger reconciliation. by [@alex-zaitsev](https://github.com/alex-zaitsev) in [#2204](https://github.com/Altinity/clickhouse-operator/pull/2204). Fixes [#2107](https://github.com/Altinity/clickhouse-operator/issues/2107)
+
+* **Users stay available while Pods roll onto hot-reloaded passwords.** Enabling `hotReload` on the first user no longer removes that user from the users configuration of replicas that have not been replaced yet. Pods that project the hot-reload Secret now mount a separate `chi-<chi>-hot-usersd` ConfigMap, and the inactive users ConfigMap is removed once no Pod mounts it. **Upgrade note:** CHIs that already use `hotReload` get a one-time rolling restart after upgrading the operator, because their Pod template switches to the new ConfigMap. by [@alex-zaitsev](https://github.com/alex-zaitsev) in [#2207](https://github.com/Altinity/clickhouse-operator/pull/2207). Fixes [#2194](https://github.com/Altinity/clickhouse-operator/issues/2194)
+
+* **Metrics exporter queries now set `max_execution_time = 30`.** A scrape query that ClickHouse keeps running after the exporter has stopped waiting is stopped by the server within 30 seconds. by [@alex-zaitsev](https://github.com/alex-zaitsev) in [#2217](https://github.com/Altinity/clickhouse-operator/pull/2217)
+
+### Security
+
+* **Removed unused PersistentVolume access from operator RBAC.** The Helm chart and generated installation manifests no longer grant `get`, `list`, `watch`, `patch`, or `update` permissions on `persistentvolumes`, reducing unnecessary privileges without affecting active operator functionality. by [@TaiSHiNet](https://github.com/TaiSHiNet) in [#2198](https://github.com/Altinity/clickhouse-operator/pull/2198). Related [#2192](https://github.com/Altinity/clickhouse-operator/issues/2192)
+
+* **Updated Go from `1.27.4` to `1.27.5`** to address `CVE-2026-97044`, `CVE-2026-97047`, `CVE-2026-97048`, `CVE-2026-97049`, `CVE-2026-97050`, and `CVE-2026-97053`.
+
+* **Updated `golang.org/x/net` from `v0.62.0` to `v0.64.0` and `golang.org/x/text` from `v0.43.0` to `v0.44.0`.** `v0.64.0` addresses `CVE-2026-97044` and `CVE-2026-97047`.
+
 ## [0.28.0](https://github.com/Altinity/clickhouse-operator/compare/release-0.27.4...0.28.0)
 
 ### Added

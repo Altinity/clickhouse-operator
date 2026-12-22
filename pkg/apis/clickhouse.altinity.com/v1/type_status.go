@@ -253,6 +253,20 @@ func (s *Status) PushHostTablesCreated(host string) {
 	})
 }
 
+// PopHostTablesCreated removes host from the list of hosts with created tables
+func (s *Status) PopHostTablesCreated(host string) {
+	host = util.NormalizeFQDN(host)
+	doWithWriteLock(s, func(s *Status) {
+		var kept []string
+		for _, listed := range s.HostsWithTablesCreated {
+			if util.NormalizeFQDN(listed) != host {
+				kept = append(kept, listed)
+			}
+		}
+		s.HostsWithTablesCreated = kept
+	})
+}
+
 // SyncHostTablesCreated syncs list of hosts with tables created with actual list of hosts
 func (s *Status) SyncHostTablesCreated() {
 	doWithWriteLock(s, func(s *Status) {

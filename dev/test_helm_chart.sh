@@ -102,6 +102,60 @@ expect_contains "selector is overridable" "clickhouse-keeper.altinity.com/Servic
     "${KEEPER_ON[@]}" --set 'serviceMonitor.keeperMetrics.selector.clickhouse-keeper\.altinity\.com/Service=chk'
 
 echo
+echo "metrics port names"
+expect_metrics_ports() {
+    local label="$1" operator_port="$2" exporter_port="$3"; shift 3
+    local rendered deployment service monitor
+    if ! rendered="$(render --set serviceMonitor.enabled=true "$@")"; then
+        report "${label} metrics ports render" no "${rendered}"
+        return
+    fi
+    printf -v deployment '["altinity-clickhouse-operator","%s",9999]' "${operator_port}"
+    printf -v service '["%s",9999]' "${operator_port}"
+    printf -v monitor '["%s"]' "${operator_port}"
+    if [[ -n "${exporter_port}" ]]; then
+        printf -v deployment '%s\n["metrics-exporter","%s",8888]' "${deployment}" "${exporter_port}"
+        printf -v service '["%s",8888]\n%s' "${exporter_port}" "${service}"
+        printf -v monitor '["%s"]\n%s' "${exporter_port}" "${monitor}"
+    fi
+
+    local got
+    got="$(yq -N -o=json -I=0 'select(.kind == "Deployment") | .spec.template.spec.containers[] | .name as $container | .ports[] | [$container, .name, .containerPort] | select(length > 0)' <<<"${rendered}")"
+    if [[ "${got}" == "${deployment}" ]]; then
+        report "${label} Deployment ports" yes
+    else
+        report "${label} Deployment ports" no "${got}"
+    fi
+    got="$(yq -N -o=json -I=0 'select(.kind == "Service") | .spec.ports[] | [.name, .port] | select(length > 0)' <<<"${rendered}")"
+    if [[ "${got}" == "${service}" ]]; then
+        report "${label} Service ports" yes
+    else
+        report "${label} Service ports" no "${got}"
+    fi
+    got="$(yq -N -o=json -I=0 'select(.kind == "ServiceMonitor") | .spec.endpoints[] | [.port] | select(length > 0)' <<<"${rendered}")"
+    if [[ "${got}" == "${monitor}" ]]; then
+        report "${label} ServiceMonitor endpoints" yes
+    else
+        report "${label} ServiceMonitor endpoints" no "${got}"
+    fi
+}
+
+expect_metrics_ports "default" op-metrics ch-metrics
+# Upgrades with --reuse-values can omit both new keys.
+expect_metrics_ports "legacy values" op-metrics ch-metrics --set operator.metricsPortName=null --set metrics.portName=null
+# "true" is a valid port name and must be rendered as a YAML string.
+metrics_names=(--set-string operator.metricsPortName=true --set-string metrics.portName=https-metrics-1)
+expect_metrics_ports "custom" true https-metrics-1 "${metrics_names[@]}"
+expect_metrics_ports "exporter disabled" true "" "${metrics_names[@]}" --set metrics.enabled=false
+
+if ! duplicate="$(render --set metrics.portName=op-metrics)" && grep -qF 'must be different' <<<"${duplicate}"; then
+    report "reject duplicate metrics port names" yes
+else
+    report "reject duplicate metrics port names" no "expected duplicate port name error"
+fi
+expect_metrics_ports "no collision without exporter" op-metrics "" --set metrics.enabled=false --set metrics.portName=op-metrics
+
+echo
 echo "regressions"
 # A numeric port NAME is a valid string in values.schema.json, but prometheus-operator declares
 # endpoints[].port as a string: rendering it bare makes it a YAML integer and the apiserver
@@ -235,6 +289,22 @@ if helm template "${RELEASE}" "${CHART}" -n "${NS}" --set serviceMonitor.keeperM
 else
     report "values.schema.json rejects a wrong type" yes
 fi
+for key in operator.metricsPortName metrics.portName; do
+    for invalid in "" 123 12-34 Bad bad_name -bad bad- bad--name abcdefghijklmnop; do
+        if ! invalid_out="$(render --set-string "${key}=${invalid}")" &&
+            grep -qF 'schema(s)' <<<"${invalid_out}" && grep -qF "${key##*.}" <<<"${invalid_out}"; then
+            report "${key} rejects '${invalid}'" yes
+        else
+            report "${key} rejects '${invalid}'" no "expected a validation error for ${key}"
+        fi
+    done
+    if ! invalid_out="$(render --set "${key}=123")" &&
+        grep -qF 'schema(s)' <<<"${invalid_out}" && grep -qF "${key##*.}" <<<"${invalid_out}"; then
+        report "${key} requires a string" yes
+    else
+        report "${key} requires a string" no "expected a validation error for ${key}"
+    fi
+done
 
 echo
 echo "aggregated RBAC"

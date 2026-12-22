@@ -8,6 +8,8 @@ metadata:
   name: clickhousekeeperinstallations.clickhouse-keeper.altinity.com
   labels:
     clickhouse-keeper.altinity.com/chop: 0.28.1
+  annotations:
+    helm.sh/resource-policy: keep
 spec:
   group: clickhouse-keeper.altinity.com
   scope: Namespaced

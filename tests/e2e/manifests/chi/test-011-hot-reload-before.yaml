@@ -1,0 +1,30 @@
+apiVersion: clickhouse.altinity.com/v1
+kind: ClickHouseInstallation
+metadata:
+  name: test-011-hot-reload
+spec:
+  useTemplates:
+    - name: clickhouse-version
+  configuration:
+    users:
+      default/password: default
+      alice/password:
+        valueFrom:
+          secretKeyRef:
+            name: clickhouse-passwords
+            key: alice_password
+      bob/password_sha256_hex:
+        valueFrom:
+          secretKeyRef:
+            name: clickhouse-passwords
+            key: bob_password
+      carol/password:
+        valueFrom:
+          secretKeyRef:
+            name: clickhouse-passwords
+            key: carol_password
+    clusters:
+      - name: default
+        layout:
+          shardsCount: 1
+          replicasCount: 2
