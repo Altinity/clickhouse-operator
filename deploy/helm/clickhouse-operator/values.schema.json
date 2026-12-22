@@ -422,6 +422,12 @@
                                 "pod": {
                                     "type": "object",
                                     "properties": {
+                                        "localhostHostAlias": {
+                                            "type": "string"
+                                        },
+                                        "localhostHostAliasIPv6": {
+                                            "type": "string"
+                                        },
                                         "terminationGracePeriod": {
                                             "type": "integer"
                                         }
@@ -936,6 +942,15 @@
         "rbac": {
             "type": "object",
             "properties": {
+                "aggregate": {
+                    "type": "object",
+                    "properties": {
+                        "enabled": {
+                            "description": "opt-in: create ClusterRoles aggregated into the builtin `view`, `edit` and `admin` roles for the operator CRDs (requires rbac.create, skipped when rbac.namespaceScoped). `view` gets read on ClickHouseKeeperInstallation only; `edit`/`admin` read ClickHouseInstallation, ClickHouseInstallationTemplate and ClickHouseOperatorConfiguration and write all but ClickHouseOperatorConfiguration",
+                            "type": "boolean"
+                        }
+                    }
+                },
                 "create": {
                     "description": "specifies whether rbac resources should be created",
                     "type": "boolean"

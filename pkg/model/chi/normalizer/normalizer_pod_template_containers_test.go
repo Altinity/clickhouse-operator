@@ -33,7 +33,7 @@ const (
 	olderServerImage  = "clickhouse/clickhouse-server:24.8"
 	mirroredImage     = "registry.example.com/altinity/clickhouse-server:24.8"
 	customServerImage = "registry.example.com/platform/clickhouse-custom:25.3"
-	backupImage       = "altinity/clickhouse-backup:2.6"
+	backupImage       = "altinity/clickhouse-backup:stable"
 	// One registry repository tagged per product, so every image has the same base name.
 	productRepoServerImage  = "123456789012.dkr.ecr.us-east-1.amazonaws.com/images:clickhouse-25.3"
 	productRepoSidecarImage = "123456789012.dkr.ecr.us-east-1.amazonaws.com/images:fluent-bit-2.1"

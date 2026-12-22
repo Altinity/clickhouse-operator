@@ -8,6 +8,8 @@ metadata:
   name: clickhousekeeperinstallations.clickhouse-keeper.altinity.com
   labels:
     clickhouse-keeper.altinity.com/chop: ${OPERATOR_VERSION}
+  annotations:
+    helm.sh/resource-policy: keep
 spec:
   group: clickhouse-keeper.altinity.com
   scope: Namespaced
@@ -242,6 +244,11 @@ spec:
                 normalizedCompleted:
                   type: object
                   description: "Normalized resource completed"
+                  nullable: true
+                  x-kubernetes-preserve-unknown-fields: true
+                actionPlan:
+                  type: object
+                  description: "Action Plan"
                   nullable: true
                   x-kubernetes-preserve-unknown-fields: true
                 hostsWithTablesCreated:
