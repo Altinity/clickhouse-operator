@@ -25,6 +25,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"maps"
 	"sort"
 
@@ -159,15 +160,25 @@ func (c *Controller) resolveKeeperByReplicas(ctx context.Context, namespace, nam
 	return nodes, nil
 }
 
+// keeperConfigs yields the ZooKeeper configs of the CR that refer to a keeper: the installation-level one under the
+// empty cluster name, then the one of each cluster under the name of the cluster.
+func keeperConfigs(cr *api.ClickHouseInstallation) iter.Seq2[string, *api.ZookeeperConfig] {
+	return func(yield func(string, *api.ZookeeperConfig) bool) {
+		if zkc := cr.Spec.GetConfiguration().GetZookeeper(); zkc.HasKeeper() && !yield("", zkc) {
+			return
+		}
+		for _, cluster := range cr.Spec.GetConfiguration().GetClusters() {
+			if zkc := cluster.GetZookeeper(); zkc.HasKeeper() && !yield(cluster.GetName(), zkc) {
+				return
+			}
+		}
+	}
+}
+
 // keeperRefs lists the keeper references of the CR, installation-level and per cluster.
 func keeperRefs(cr *api.ClickHouseInstallation) (refs []*api.KeeperRef) {
-	if keeper := cr.Spec.GetConfiguration().GetZookeeper().GetKeeper(); keeper.HasName() {
-		refs = append(refs, keeper)
-	}
-	for _, cluster := range cr.Spec.GetConfiguration().GetClusters() {
-		if keeper := cluster.GetZookeeper().GetKeeper(); keeper.HasName() {
-			refs = append(refs, keeper)
-		}
+	for _, zkc := range keeperConfigs(cr) {
+		refs = append(refs, zkc.Keeper)
 	}
 	return refs
 }
@@ -176,13 +187,8 @@ func keeperRefs(cr *api.ClickHouseInstallation) (refs []*api.KeeperRef) {
 func sameKeeperNodes(a, b *api.ClickHouseInstallation) bool {
 	nodes := func(cr *api.ClickHouseInstallation) map[string]api.ZookeeperNodes {
 		res := map[string]api.ZookeeperNodes{}
-		if zkc := cr.Spec.GetConfiguration().GetZookeeper(); zkc.HasKeeper() {
-			res[""] = zkc.Nodes
-		}
-		for _, cluster := range cr.Spec.GetConfiguration().GetClusters() {
-			if zkc := cluster.GetZookeeper(); zkc.HasKeeper() {
-				res[cluster.GetName()] = zkc.Nodes
-			}
+		for cluster, zkc := range keeperConfigs(cr) {
+			res[cluster] = zkc.Nodes
 		}
 		return res
 	}
@@ -197,7 +203,7 @@ func (c *Controller) keeperHasMissingHosts(ctx context.Context, cr *api.ClickHou
 		if keeper.GetServiceType() != api.KeeperServiceTypeReplicas {
 			continue
 		}
-		hosts, err := c.getKeeperHostsCount(ctx, keeper.GetNamespace(cr.GetNamespace()), keeper.Name)
+		hosts, _, err := c.getKeeperHosts(ctx, keeper.GetNamespace(cr.GetNamespace()), keeper.Name)
 		if err != nil {
 			return true
 		}
@@ -209,29 +215,21 @@ func (c *Controller) keeperHasMissingHosts(ctx context.Context, cr *api.ClickHou
 	return false
 }
 
-// getKeeperHostsCount returns the number of hosts the CHK has reported in its status, 0 when it is not known.
-func (c *Controller) getKeeperHostsCount(ctx context.Context, namespace, name string) (int, error) {
+// getKeeperHosts reads the CHK. exists is false when there is no such CHK, hosts is the number of hosts it has
+// reported in its status, 0 when it is not known.
+func (c *Controller) getKeeperHosts(ctx context.Context, namespace, name string) (hosts int, exists bool, err error) {
 	if c.dynamicClient == nil {
-		return 0, nil
+		return 0, true, nil
 	}
 	chk, err := c.dynamicClient.Resource(chkGVR).Namespace(namespace).Get(ctx, name, controller.NewGetOptions())
 	switch {
 	case apiErrors.IsNotFound(err):
-		return 0, nil
+		return 0, false, nil
 	case err != nil:
-		return 0, err
+		return 0, true, err
 	}
-	hosts, _, err := unstructured.NestedInt64(chk.Object, "status", "hosts")
-	return int(hosts), err
-}
-
-// isKeeperMissing reports whether the CHK does not exist. A failed read is not an answer, so it is not missing then.
-func (c *Controller) isKeeperMissing(ctx context.Context, namespace, name string) bool {
-	if c.dynamicClient == nil {
-		return false
-	}
-	_, err := c.dynamicClient.Resource(chkGVR).Namespace(namespace).Get(ctx, name, controller.NewGetOptions())
-	return apiErrors.IsNotFound(err)
+	n, _, err := unstructured.NestedInt64(chk.Object, "status", "hosts")
+	return int(n), true, err
 }
 
 // chkListOptions builds meta.ListOptions to select all resources belonging to a CHK by name.

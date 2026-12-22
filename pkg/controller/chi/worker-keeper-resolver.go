@@ -60,19 +60,11 @@ import (
 func (w *worker) resolveAllKeeperReferences(ctx context.Context, cr *api.ClickHouseInstallation) (*api.ClickHouseInstallation, error) {
 	cr = cr.DeepCopy()
 
-	// Pass CR's namespace domain pattern to the resolver.
-	// resolveKeeperReference is nil-safe (HasKeeper handles nil ZookeeperConfig),
-	// so we can pass the chained getter output directly without a pre-check.
 	domainPattern := cr.Spec.GetNamespaceDomainPattern()
 
-	// Resolve top-level zookeeper keeper ref into top-level nodes
-	if err := w.resolveKeeperReference(ctx, cr.GetNamespace(), domainPattern, cr.Spec.GetConfiguration().GetZookeeper()); err != nil {
-		return cr, err
-	}
-
-	// Resolve each cluster's zookeeper keeper ref into that cluster's own nodes
-	for _, cluster := range cr.Spec.GetConfiguration().GetClusters() {
-		if err := w.resolveKeeperReference(ctx, cr.GetNamespace(), domainPattern, cluster.GetZookeeper()); err != nil {
+	// The installation-level reference resolves into the top-level nodes, the one of a cluster into its own nodes
+	for _, zkc := range keeperConfigs(cr) {
+		if err := w.resolveKeeperReference(ctx, cr.GetNamespace(), domainPattern, zkc); err != nil {
 			return cr, err
 		}
 	}
@@ -94,7 +86,8 @@ func (w *worker) resolveKeeperReference(ctx context.Context, chiNamespace string
 
 	nodes, err := w.c.resolveKeeperNodes(ctx, keeper, chiNamespace, domainPattern)
 	if err != nil {
-		if w.c.isKeeperMissing(ctx, ns, name) {
+		// A failed read is not an answer: the CHK is then not reported as missing
+		if _, exists, getErr := w.c.getKeeperHosts(ctx, ns, name); getErr == nil && !exists {
 			return fmt.Errorf("%w %s/%s: %w", ErrKeeperNotFound, ns, name, err)
 		}
 		return err
@@ -114,12 +107,13 @@ var errKeeperRefNotResolved = errors.New("keeper reference left unresolved (refe
 
 // unresolvedKeeperError reports a keeper reference that is left without nodes in the normalized CR.
 func unresolvedKeeperError(cr *api.ClickHouseInstallation) error {
-	if zkc := cr.Spec.GetConfiguration().GetZookeeper(); zkc.HasKeeper() && len(zkc.Nodes) == 0 {
-		return fmt.Errorf("%w: keeper %q of the CR", errKeeperRefNotResolved, zkc.Keeper.Name)
-	}
-	for _, cluster := range cr.Spec.GetConfiguration().GetClusters() {
-		if zkc := cluster.GetZookeeper(); zkc.HasKeeper() && len(zkc.Nodes) == 0 {
-			return fmt.Errorf("%w: keeper %q of cluster %q", errKeeperRefNotResolved, zkc.Keeper.Name, cluster.GetName())
+	for cluster, zkc := range keeperConfigs(cr) {
+		switch {
+		case len(zkc.Nodes) > 0:
+		case cluster == "":
+			return fmt.Errorf("%w: keeper %q of the CR", errKeeperRefNotResolved, zkc.Keeper.Name)
+		default:
+			return fmt.Errorf("%w: keeper %q of cluster %q", errKeeperRefNotResolved, zkc.Keeper.Name, cluster)
 		}
 	}
 	return nil

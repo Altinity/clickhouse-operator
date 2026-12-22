@@ -97,6 +97,8 @@ set automatically. No manual configuration needed.
 
 Before resolving endpoints, the operator waits for the referenced CHK's pods to be in
 `Running` phase. This handles the case where CHK and CHI are created simultaneously.
+The wait does not hold the reconcile worker: the CHI reconcile is put off and resumes when the pods are
+`Running` or when the timeout is over, and other CHIs are reconciled meanwhile.
 
 The timeout is configurable via the operator config:
 
@@ -113,10 +115,9 @@ If the keeper pods don't all become ready within the timeout, the operator still
 from its Services and goes on with a warning: the keeper may have quorum with one pod down. If the reference
 cannot be resolved either, the CHI reconcile is aborted with status `Aborted` and a `[KeeperUnresolved]` error, and a Kubernetes
 Event is emitted on the CHI resource. No host configuration is applied, so the hosts keep their last good ZooKeeper
-configuration. The operator retries the reconcile by itself until the keeper resolves, each retry about two
-`readyTimeout` periods after the previous one (one spent waiting for the keeper, one before the retry), and any spec edit
-or pod turning Ready retries it at once. A CHK that does not exist is reported as `no such ClickHouseKeeperInstallation`.
-Other CHIs are reconciled while one waits for its keeper.
+configuration. The operator retries the reconcile by itself every `readyTimeout` until the keeper resolves, and any spec
+edit or pod turning Ready retries it at once. A CHK that does not exist is reported as
+`no such ClickHouseKeeperInstallation`.
 
 A new keeper, or one being scaled up, gets the Services of its hosts one by one. A CHI that finds only a part of them uses
 that part, and the operator checks the keeper every `readyTimeout` and reconciles the CHI when more hosts appear, whatever
