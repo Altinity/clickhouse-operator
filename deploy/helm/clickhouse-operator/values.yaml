@@ -208,6 +208,9 @@ rbac:
   create: true
   # rbac.namespaceScoped -- specifies whether to create roles and rolebindings at the cluster level or namespace level
   namespaceScoped: false
+  aggregate:
+    # rbac.aggregate.enabled -- opt-in: create ClusterRoles aggregated into the builtin `view`, `edit` and `admin` roles for the operator CRDs (requires rbac.create, skipped when rbac.namespaceScoped). `view` gets read on ClickHouseKeeperInstallation only; `edit`/`admin` read ClickHouseInstallation, ClickHouseInstallationTemplate and ClickHouseOperatorConfiguration and write all but ClickHouseOperatorConfiguration
+    enabled: false
 secret:
   # secret.create -- create a secret with operator credentials
   create: true
