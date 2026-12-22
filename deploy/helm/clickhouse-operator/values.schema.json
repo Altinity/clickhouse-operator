@@ -946,7 +946,7 @@
                     "type": "object",
                     "properties": {
                         "enabled": {
-                            "description": "create ClusterRoles aggregated into the builtin `view`, `edit` and `admin` roles for the operator CRDs (requires rbac.create). ClickHouseInstallation is only aggregated into `edit` and `admin`: the operator writes password hashes into its status",
+                            "description": "opt-in: create ClusterRoles aggregated into the builtin `view`, `edit` and `admin` roles for the operator CRDs (requires rbac.create, skipped when rbac.namespaceScoped). `view` gets read on ClickHouseKeeperInstallation only; `edit`/`admin` read ClickHouseInstallation, ClickHouseInstallationTemplate and ClickHouseOperatorConfiguration and write all but ClickHouseOperatorConfiguration",
                             "type": "boolean"
                         }
                     }
