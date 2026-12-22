@@ -30,7 +30,6 @@ import (
 
 	core "k8s.io/api/core/v1"
 	apiErrors "k8s.io/apimachinery/pkg/api/errors"
-	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	log "github.com/altinity/clickhouse-operator/pkg/announcer"
 	api "github.com/altinity/clickhouse-operator/pkg/apis/clickhouse.altinity.com/v1"
@@ -38,6 +37,7 @@ import (
 	"github.com/altinity/clickhouse-operator/pkg/chop"
 	"github.com/altinity/clickhouse-operator/pkg/controller/chi/cmd_queue"
 	a "github.com/altinity/clickhouse-operator/pkg/controller/common/announcer"
+	"github.com/altinity/clickhouse-operator/pkg/util"
 )
 
 // resolveAllKeeperReferences resolves all keeper references in the CHI spec to ZooKeeper nodes.
@@ -136,8 +136,7 @@ func (w *worker) retryUnresolvedKeeper(cr *api.ClickHouseInstallation, keeperErr
 // each extra one would keep a chain of its own going.
 func (w *worker) scheduleKeeperRetry(cr *api.ClickHouseInstallation, force bool) {
 	delay := time.Duration(chop.Config().Reconcile.Coordination.Keeper.ReadyTimeout) * time.Second
-	namespace, name := cr.GetNamespace(), cr.GetName()
-	key := namespace + "/" + name
+	key := util.NamespaceNameString(cr)
 	for {
 		if _, pending := w.c.keeperRetries.LoadOrStore(key, force); !pending {
 			break
@@ -151,7 +150,7 @@ func (w *worker) scheduleKeeperRetry(cr *api.ClickHouseInstallation, force bool)
 		// Before the enqueue: the pass it starts schedules the next retry
 		value, _ := w.c.keeperRetries.LoadAndDelete(key)
 		force, _ := value.(bool)
-		fresh, err := w.c.GetCR(&api.ClickHouseInstallation{ObjectMeta: meta.ObjectMeta{Namespace: namespace, Name: name}})
+		fresh, err := w.c.GetCR(cr)
 		if err != nil {
 			// A failed read must not end the chain, only a CR that is gone does
 			if !apiErrors.IsNotFound(err) {
@@ -170,7 +169,7 @@ func (w *worker) scheduleKeeperRetry(cr *api.ClickHouseInstallation, force bool)
 		case enqueue:
 			w.a.V(1).M(fresh).F().
 				WithEvent(fresh, a.EventActionReconcile, a.EventReasonAutoRecoveryTriggered).
-				Info("Keeper retry: re-enqueuing reconcile of CHI %s/%s", namespace, name)
+				Info("Keeper retry: re-enqueuing reconcile of CHI %s", key)
 			w.c.enqueueObject(cmd_queue.NewReconcileCHI(cmd_queue.ReconcileAdd, nil, fresh))
 		case again:
 			w.scheduleKeeperRetry(fresh, false)
@@ -231,7 +230,7 @@ type keeperWait struct {
 // A stopped or suspended CR does not need the keeper.
 // Returns the old CR for a pass that goes on: it spans the changes put off too, or the gate would not see them.
 func (w *worker) putOffUntilKeepersReady(ctx context.Context, old, new *api.ClickHouseInstallation) (_ *api.ClickHouseInstallation, putOff bool) {
-	key := new.GetNamespace() + "/" + new.GetName()
+	key := util.NamespaceNameString(new)
 	ready := new.IsStopped() || new.Spec.Suspend.Value() || w.c.keepersReady(ctx, new)
 
 	w.c.keeperWaitsMutex.Lock()
@@ -272,7 +271,7 @@ func (w *worker) putOffUntilKeepersReady(ctx context.Context, old, new *api.Clic
 func (c *Controller) dropKeeperWait(cr *api.ClickHouseInstallation) {
 	c.keeperWaitsMutex.Lock()
 	defer c.keeperWaitsMutex.Unlock()
-	delete(c.keeperWaits, cr.GetNamespace()+"/"+cr.GetName())
+	delete(c.keeperWaits, util.NamespaceNameString(cr))
 }
 
 // waitForKeepers enqueues the CHI put off once its keepers are ready or the deadline is reached.
@@ -284,25 +283,21 @@ func (c *Controller) waitForKeepers(key string, wait *keeperWait, deadline time.
 		cr := wait.new
 		c.keeperWaitsMutex.Unlock()
 		ready := c.keepersReady(context.Background(), cr)
-		if !ready && time.Now().Before(deadline) {
-			continue
-		}
 
 		c.keeperWaitsMutex.Lock()
-		if c.keeperWaits[key] != wait {
-			// Another pass has gone on in the meantime, or the CHI is being deleted
-			c.keeperWaitsMutex.Unlock()
-			return
-		}
-		if wait.new != cr && time.Now().Before(deadline) {
-			// The CR has changed during the check, its keepers may be other ones
-			c.keeperWaitsMutex.Unlock()
-			continue
-		}
-		wait.over = true
-		new, passwordSecret := wait.new, wait.passwordSecret
+		// Another pass may have gone on in the meantime, or the CHI is being deleted
+		dropped := c.keeperWaits[key] != wait
+		// Ready does not count when the CR has changed during the check, its keepers may be other ones
+		wait.over = (ready && wait.new == cr) || !time.Now().Before(deadline)
+		over, new, passwordSecret := wait.over, wait.new, wait.passwordSecret
 		c.keeperWaitsMutex.Unlock()
 
+		switch {
+		case dropped:
+			return
+		case !over:
+			continue
+		}
 		if !ready {
 			log.V(1).M(new).F().Warning("Keeper of the CHI %s is not ready in time, go on with it as it is", key)
 		}

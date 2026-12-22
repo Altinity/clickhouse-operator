@@ -67,18 +67,14 @@ type keeperRefFakeKube struct {
 
 func (k *keeperRefFakeKube) Service() interfaces.IKubeService { return &keeperRefFakeService{} }
 
-// newKeeperRefWorker wires a worker whose referenced CHK has one pod, in the phase given
-func newKeeperRefWorker(t *testing.T, namespace, chkName string, phase core.PodPhase) *worker {
+// newKeeperPod builds the pod of a CHK that has one host
+func newKeeperPod(t *testing.T, namespace, chkName string, phase core.PodPhase) *core.Pod {
 	t.Helper()
 	podLabels, err := labels.ConvertSelectorToLabelsMap(chkListOptions(chkName, namespace).LabelSelector)
 	require.NoError(t, err)
-	pod := &core.Pod{
+	return &core.Pod{
 		ObjectMeta: meta.ObjectMeta{Namespace: namespace, Name: chkName + "-0", Labels: podLabels},
 		Status:     core.PodStatus{Phase: phase},
-	}
-	return &worker{
-		c: &Controller{kube: &keeperRefFakeKube{}, kubeClient: kubeFake.NewSimpleClientset(pod)},
-		a: a.NewAnnouncer(nil, nil),
 	}
 }
 
@@ -101,7 +97,10 @@ func TestResolveAllKeeperReferencesKeepsInput(t *testing.T) {
 		Clusters: []*api.Cluster{{Name: "c"}},
 	}
 	pristine := raw.DeepCopy()
-	w := newKeeperRefWorker(t, namespace, chkName, core.PodRunning)
+	w := &worker{
+		c: &Controller{kube: &keeperRefFakeKube{}, kubeClient: kubeFake.NewSimpleClientset()},
+		a: a.NewAnnouncer(nil, nil),
+	}
 
 	wantFQDN := chkNamer.New().Name(interfaces.NameCRServiceFQDN, chkApi.NewClickHouseKeeperInstallation(chkName, namespace), raw.Spec.GetNamespaceDomainPattern())
 	for build := 1; build <= 2; build++ {
@@ -121,7 +120,7 @@ func TestPutOffUntilKeepersReady(t *testing.T) {
 	ctx := context.Background()
 	newWorker := func(phase core.PodPhase) (*worker, chan queue.PriorityQueueItem) {
 		w, _, items := newKeeperRetryWorker(newKeeperCHI(""))
-		w.c.kubeClient = newKeeperRefWorker(t, "ns", "keeper", phase).c.kubeClient
+		w.c.kubeClient = kubeFake.NewSimpleClientset(newKeeperPod(t, "ns", "keeper", phase))
 		return w, items
 	}
 	newCR := func(generation int64) *api.ClickHouseInstallation {
@@ -165,7 +164,7 @@ func TestPutOffUntilKeepersReady(t *testing.T) {
 	// The keeper gets ready and an event without a spec change comes ahead of the poll: its pass covers the edit put off
 	_, off = w.putOffUntilKeepersReady(ctx, newCR(3), newCR(4))
 	require.True(t, off)
-	w.c.kubeClient = newKeeperRefWorker(t, "ns", "keeper", core.PodRunning).c.kubeClient
+	w.c.kubeClient = kubeFake.NewSimpleClientset(newKeeperPod(t, "ns", "keeper", core.PodRunning))
 	old, off = w.putOffUntilKeepersReady(ctx, newCR(4), newCR(4))
 	require.False(t, off)
 	require.EqualValues(t, 3, old.Generation)
@@ -176,13 +175,13 @@ func TestPutOffUntilKeepersReady(t *testing.T) {
 	require.True(t, off)
 	w.c.dropKeeperWait(newCR(1))
 	require.Empty(t, w.c.keeperWaits)
-	time.Sleep(1500 * time.Millisecond)
+	w.c.waitForKeepers("ns/chi", &keeperWait{new: newCR(1)}, time.Now())
 	require.Empty(t, items)
 }
 
 // Edits that cancel each other out must still resume the reconcile: the queue drops an update without a difference
 func TestKeeperWaitOverOfRevertedEdit(t *testing.T) {
-	setKeeperReadyTimeout(t, 1)
+	setKeeperReadyTimeout(t, 0)
 	w, _, items := newKeeperRetryWorker(newKeeperCHI(""))
 	_, off := w.putOffUntilKeepersReady(context.Background(), newKeeperCHI(""), newKeeperCHI(""))
 	require.True(t, off)
@@ -236,15 +235,8 @@ func TestBuildCRKeepsResolvedKeeper(t *testing.T) {
 	cr := chi()
 	cr.Spec.Configuration.Zookeeper = &api.ZookeeperConfig{Keeper: &api.KeeperRef{Name: chkName, ServiceType: api.KeeperServiceTypeService}}
 
-	podLabels, err := labels.ConvertSelectorToLabelsMap(chkListOptions(chkName, cr.Namespace).LabelSelector)
-	require.NoError(t, err)
-	_, err = client.CoreV1().Pods(cr.Namespace).Create(context.Background(), &core.Pod{
-		ObjectMeta: meta.ObjectMeta{Namespace: cr.Namespace, Name: chkName + "-0", Labels: podLabels},
-		Status:     core.PodStatus{Phase: core.PodRunning},
-	}, meta.CreateOptions{})
-	require.NoError(t, err)
 	svcName := chkNamer.New().Name(interfaces.NameCRService, chkApi.NewClickHouseKeeperInstallation(chkName, cr.Namespace))
-	_, err = client.CoreV1().Services(cr.Namespace).Create(context.Background(), &core.Service{
+	_, err := client.CoreV1().Services(cr.Namespace).Create(context.Background(), &core.Service{
 		ObjectMeta: meta.ObjectMeta{Namespace: cr.Namespace, Name: svcName},
 		Spec:       core.ServiceSpec{Ports: []core.ServicePort{{Name: api.KpDefaultZKPortName, Port: api.KpDefaultZKPortNumber}}},
 	}, meta.CreateOptions{})
@@ -505,8 +497,8 @@ func TestAbortForUnresolvedKeeper(t *testing.T) {
 	require.False(t, w.abortForUnresolvedKeeper(cr, ErrKeeperRefNoNodes))
 }
 
-// While a retry is pending, an update event of the same generation must not start a pass: the pass would wait out
-// the keeper timeout and abort again.
+// While a retry is pending, an update event of the same generation must not start a pass: the pass would only
+// abort again.
 func TestReconcileCRSkipsStatusUpdateOfCRAbortedForKeeper(t *testing.T) {
 	w := &worker{c: &Controller{}, a: a.NewAnnouncer(nil, nil)}
 	w.c.keeperRetries.Store("ns/chi", false)

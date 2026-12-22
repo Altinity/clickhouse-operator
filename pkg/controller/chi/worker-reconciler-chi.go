@@ -63,7 +63,7 @@ func (w *worker) reconcileCR(ctx context.Context, old, new *api.ClickHouseInstal
 
 	// Nothing but the retry timer reacts to a CR that is already aborted for its keeper: a pass here would only
 	// abort again. Only while the timer is pending: without it nothing would reconcile the CR.
-	_, retryPending := w.c.keeperRetries.Load(new.GetNamespace() + "/" + new.GetName())
+	_, retryPending := w.c.keeperRetries.Load(util.NamespaceNameString(new))
 	if retryPending && old != nil && !afterFinalizerInstalled && old.GetGeneration() == new.GetGeneration() && hasAbortReason(new, api.StatusReasonKeeperUnresolved) {
 		w.a.V(1).M(new).F().Info("CR is aborted for an unresolved keeper, waiting for the retry")
 		return nil

@@ -16,6 +16,7 @@ package chi
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"time"
 
@@ -130,14 +131,9 @@ func shouldTriggerAutoRecovery(cr *api.ClickHouseInstallation) bool {
 	// Scan the full bounded Errors list (capped at maxErrors=10) rather than just
 	// the latest — a follow-up untagged error (e.g. a reconcile-step warning) can
 	// be prepended after the tagged abort, shifting it out of position [0].
-	for _, err := range status.GetErrors() {
-		for _, reason := range normalizeTimeAbortReasons {
-			if strings.HasPrefix(err, "["+reason+"]") {
-				return false
-			}
-		}
-	}
-	return true
+	return !slices.ContainsFunc(normalizeTimeAbortReasons, func(reason string) bool {
+		return hasAbortReason(cr, reason)
+	})
 }
 
 // isPodNotReadyToReadyTransition reports whether the pod transitioned from "some container
