@@ -480,6 +480,10 @@ func (w *worker) finalizeCR(
 	} else if f != nil {
 		f(chi)
 	}
+	if aborted {
+		// A refused spec is a finished verdict for its generation, as in the abort of the main reconcile.
+		chi.EnsureStatus().SetObservedGeneration(obj.GetGeneration())
+	}
 	saveErr := w.c.updateCRObjectStatus(ctx, chi, updateStatusOpts)
 	if keeperAborted {
 		w.retryUnresolvedKeeper(chi, keeperErr, saveErr)

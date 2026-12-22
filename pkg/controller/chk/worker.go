@@ -246,6 +246,8 @@ func (w *worker) finalizeCR(
 		// which would publish Completed for a spec the operator rejected and leave the next
 		// action plan diffing against a spec that was never applied.
 		w.a.V(1).M(cr).F().Info("CR normalize aborted - persist the abort, skip completion bookkeeping")
+		// A refused spec is a finished verdict for its generation, as in the abort of the main reconcile.
+		cr.EnsureStatus().SetObservedGeneration(obj.GetGeneration())
 		return true, w.c.updateCRObjectStatus(ctx, cr, updateStatusOpts)
 	}
 
