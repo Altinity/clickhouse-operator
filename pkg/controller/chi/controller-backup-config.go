@@ -113,7 +113,7 @@ func (c *Controller) reconcileBackupConfigSecrets(
 	// The credentials of a backup user ClickHouse has already are taken at once, see reconcileBackupConfigSecret for
 	// the others
 	managed := (credentials.ClickHouseUsername != "") && (credentials.ClickHousePassword != "")
-	if keepClickHouseCredentials && managed && c.clickHouseHasBackupCredentials(ctx, cr, credentials) {
+	if keepClickHouseCredentials && managed && c.clickHouseHasBackupCredentials(ctx, normalized, credentials) {
 		keepClickHouseCredentials = false
 	}
 	creator := buildCreator(cr)
@@ -247,23 +247,29 @@ func (c *Controller) getBackupCredentials(ctx context.Context, cr api.ICustomRes
 	return credentials, nil
 }
 
-// clickHouseHasBackupCredentials tells whether the users configuration of ClickHouse the last reconcile of the
-// installation wrote gives the backup user the ClickHouse credentials. A users configuration that cannot be read
-// does not.
+// clickHouseHasBackupCredentials tells whether a users configuration of ClickHouse the last reconcile of the
+// installation wrote gives the backup user the ClickHouse credentials. Both users ConfigMaps are checked: cr may be
+// the last completed spec, while an aborted switch to or from hotReload already wrote the new credentials to the
+// other ConfigMap, which the rolled Pods mount. A users configuration that cannot be read does not.
 func (c *Controller) clickHouseHasBackupCredentials(
 	ctx context.Context,
 	cr *api.ClickHouseInstallation,
 	credentials backupconfig.Credentials,
 ) bool {
-	users, err := c.kube.ConfigMap().Get(ctx, cr.GetNamespace(), c.namer.Name(interfaces.NameConfigMapCommonUsers, cr))
-	if err != nil {
-		return false
+	for _, kind := range []interfaces.NameType{interfaces.NameConfigMapCommonUsers, interfaces.NameConfigMapHotUsers} {
+		users, err := c.kube.ConfigMap().Get(ctx, cr.GetNamespace(), c.namer.Name(kind, cr))
+		if err != nil {
+			continue
+		}
+		if backupconfig.UsersFileHasPassword(
+			[]byte(users.Data[config.ChopGeneratedUsersConfigFilename()]),
+			credentials.ClickHouseUsername,
+			credentials.ClickHousePassword,
+		) {
+			return true
+		}
 	}
-	return backupconfig.UsersFileHasPassword(
-		[]byte(users.Data[config.ChopGeneratedUsersConfigFilename()]),
-		credentials.ClickHouseUsername,
-		credentials.ClickHousePassword,
-	)
+	return false
 }
 
 // getBackupConfigSecret returns the configuration file Secret of the name, nil when there is none
