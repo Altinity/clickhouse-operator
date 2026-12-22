@@ -27,7 +27,9 @@ import (
 	"fmt"
 	"sort"
 
+	apiErrors "k8s.io/apimachinery/pkg/api/errors"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	log "github.com/altinity/clickhouse-operator/pkg/announcer"
 	chkApi "github.com/altinity/clickhouse-operator/pkg/apis/clickhouse-keeper.altinity.com/v1"
@@ -77,9 +79,10 @@ func (c *Controller) resolveKeeperNodes(
 		nodes, err = c.resolveKeeperByService(ctx, ns, name, domainPattern)
 	case api.KeeperServiceTypeReplicas:
 		nodes, err = c.resolveKeeperByReplicas(ctx, ns, name, domainPattern)
-		if err != nil || len(nodes) == 0 {
-			// Fallback to CR-level service if replica discovery fails
-			log.V(1).Info("Keeper replica discovery failed or returned 0 nodes, falling back to CR service: %v", err)
+		if errors.Is(err, ErrKeeperRefNoNodes) {
+			// Fallback to CR-level service if there are no replica services. Not for any other error: a failed
+			// request would replace the working per-replica endpoints with the single CR-level one
+			log.V(1).Info("Keeper replica discovery returned 0 nodes, falling back to CR service: %v", err)
 			nodes, err = c.resolveKeeperByService(ctx, ns, name, domainPattern)
 		}
 	default:
@@ -153,6 +156,46 @@ func (c *Controller) resolveKeeperByReplicas(ctx context.Context, namespace, nam
 	}
 
 	return nodes, nil
+}
+
+// keeperHasMissingHosts reports whether a keeper the CR refers to by replicas resolves to fewer nodes than it has
+// hosts: the CHK creates the Services of its hosts one by one, so a new keeper is resolved partially for a while.
+// A failed read counts as missing hosts, the caller checks again later.
+func (c *Controller) keeperHasMissingHosts(ctx context.Context, cr *api.ClickHouseInstallation) bool {
+	keepers := []*api.KeeperRef{cr.Spec.GetConfiguration().GetZookeeper().GetKeeper()}
+	for _, cluster := range cr.Spec.GetConfiguration().GetClusters() {
+		keepers = append(keepers, cluster.GetZookeeper().GetKeeper())
+	}
+	for _, keeper := range keepers {
+		if !keeper.HasName() || keeper.GetServiceType() != api.KeeperServiceTypeReplicas {
+			continue
+		}
+		hosts, err := c.getKeeperHostsCount(ctx, keeper.GetNamespace(cr.GetNamespace()), keeper.Name)
+		if err != nil {
+			return true
+		}
+		nodes, err := c.resolveKeeperNodes(ctx, keeper, cr.GetNamespace(), cr.Spec.GetNamespaceDomainPattern())
+		if err != nil || len(nodes) < hosts {
+			return true
+		}
+	}
+	return false
+}
+
+// getKeeperHostsCount returns the number of hosts the CHK has reported in its status, 0 when it is not known.
+func (c *Controller) getKeeperHostsCount(ctx context.Context, namespace, name string) (int, error) {
+	if c.dynamicClient == nil {
+		return 0, nil
+	}
+	chk, err := c.dynamicClient.Resource(chkGVR).Namespace(namespace).Get(ctx, name, controller.NewGetOptions())
+	switch {
+	case apiErrors.IsNotFound(err):
+		return 0, nil
+	case err != nil:
+		return 0, err
+	}
+	hosts, _, err := unstructured.NestedInt64(chk.Object, "status", "hosts")
+	return int(hosts), err
 }
 
 // chkListOptions builds meta.ListOptions to select all resources belonging to a CHK by name.

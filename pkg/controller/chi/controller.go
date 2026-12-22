@@ -89,7 +89,8 @@ type Controller struct {
 	// backupConfigProblems is what is wrong with the backup configuration Secrets as last warned about
 	backupConfigProblems backupConfigProblems
 
-	// keeperRetries holds namespace/name of every CHI that has a keeper retry pending
+	// keeperRetries holds namespace/name of every CHI that has a keeper retry pending, and whether the retry has to
+	// re-enqueue the CHI whatever its status is
 	keeperRetries sync.Map
 
 	// chiLister lists ClickHouseInstallations so a source Secret change can

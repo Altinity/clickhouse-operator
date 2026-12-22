@@ -61,9 +61,10 @@ func (w *worker) reconcileCR(ctx context.Context, old, new *api.ClickHouseInstal
 		w.a.M(new).F().Info("isAfterFinalizerInstalled - continue reconcile-1")
 	}
 
-	// The abort writes the status, and that update comes back as an event. Nothing but the retry timer reacts to
-	// a CR that is already aborted for its keeper: a pass here would wait out the keeper timeout and abort again.
-	if old != nil && !afterFinalizerInstalled && old.GetGeneration() == new.GetGeneration() && hasAbortReason(new, api.StatusReasonKeeperUnresolved) {
+	// Nothing but the retry timer reacts to a CR that is already aborted for its keeper: a pass here would wait out
+	// the keeper timeout and abort again. Only while the timer is pending: without it nothing would reconcile the CR.
+	_, retryPending := w.c.keeperRetries.Load(new.GetNamespace() + "/" + new.GetName())
+	if retryPending && old != nil && !afterFinalizerInstalled && old.GetGeneration() == new.GetGeneration() && hasAbortReason(new, api.StatusReasonKeeperUnresolved) {
 		w.a.V(1).M(new).F().Info("CR is aborted for an unresolved keeper, waiting for the retry")
 		return nil
 	}
@@ -85,18 +86,19 @@ func (w *worker) reconcileCR(ctx context.Context, old, new *api.ClickHouseInstal
 
 	raw := new
 	// Captured before buildCR: the normalized CR does not carry the previous abort.
-	keeperRetry := old == nil && hasAbortReason(raw, api.StatusReasonKeeperUnresolved)
+	keeperRetry := hasAbortReason(raw, api.StatusReasonKeeperUnresolved)
 	new, keeperErr := w.buildCR(ctx, raw)
 	backupSecretChanged := false
 	// An aborted CR is not rebuilt: with the keeper down each build waits out the keeper timeout
-	if !w.abortForUnresolvedKeeper(new, keeperErr) {
+	keeperAborted := w.abortForUnresolvedKeeper(new, keeperErr)
+	if !keeperAborted {
 		new, backupSecretChanged = w.prepareBackupSecret(ctx, new, func() *api.ClickHouseInstallation {
 			// The rebuilt CR is the one reconciled, so its keeper resolution is the one that counts
 			var cr *api.ClickHouseInstallation
 			cr, keeperErr = w.buildCR(ctx, raw)
 			return cr
 		})
-		w.abortForUnresolvedKeeper(new, keeperErr)
+		keeperAborted = w.abortForUnresolvedKeeper(new, keeperErr)
 	}
 
 	// If buildCR's normalize already aborted the CR (e.g. FIPS strict rejected
@@ -118,14 +120,18 @@ func (w *worker) reconcileCR(ctx context.Context, old, new *api.ClickHouseInstal
 			WithAction(new).
 			M(new).F().
 			Warning("Normalize marked CR Aborted — skipping reconcile (recovery via spec edit or auto-recovery): %s", abortErr)
-		if err := w.c.updateCRObjectStatus(ctx, new, types.UpdateStatusOptions{
+		saveErr := w.c.updateCRObjectStatus(ctx, new, types.UpdateStatusOptions{
 			CopyStatusOptions: types.CopyStatusOptions{
 				CopyStatusFieldGroup: types.CopyStatusFieldGroup{
 					FieldGroupMain: true,
 				},
 			},
-		}); err != nil {
-			w.a.M(new).F().Error("Unable to save the abort status of the CR: %v", err)
+		})
+		if saveErr != nil {
+			w.a.M(new).F().Error("Unable to save the abort status of the CR: %v", saveErr)
+		}
+		if keeperAborted {
+			w.retryUnresolvedKeeper(new, keeperErr, saveErr)
 		}
 		metrics.CRReconcilesAborted(ctx, new)
 		return nil
@@ -159,6 +165,13 @@ func (w *worker) reconcileCR(ctx context.Context, old, new *api.ClickHouseInstal
 			metrics.CRReconcilesCompleted(ctx, new)
 		}
 		return nil
+	}
+
+	// The nodes found are used, the timer picks up the rest: an abort would block the CR for as long as a scale-up
+	// of the keeper takes. Ahead of the gate, so that a restarted operator resumes the checks.
+	if !new.IsStopped() && w.c.keeperHasMissingHosts(ctx, new) {
+		w.a.V(1).M(new).F().Warning("Not all hosts of the keeper are resolved yet, will check it again")
+		w.scheduleKeeperRetry(new, false)
 	}
 
 	// The ordering of the remaining checks lives in decideReconcileGate so it can be tested
@@ -309,17 +322,13 @@ func (w *worker) buildCR(ctx context.Context, _cr *api.ClickHouseInstallation) (
 // abortForUnresolvedKeeper aborts the reconcile of a CR whose keeper reference could not be resolved, and reports
 // whether it did. The ZooKeeper config of such a CR is empty or partial: publishing it would leave replicated
 // tables readonly, and saving it as the ancestor would make it the baseline of the next action plan.
-// Recovery: scheduleKeeperUnresolvedRetry, except for a reference from a template (errKeeperRefNotResolved):
-// no retry fixes it, only a spec edit.
+// Recovery: the caller saves the status and calls retryUnresolvedKeeper.
 // Not for a stopped or suspended CR: stopping must not depend on the keeper.
 func (w *worker) abortForUnresolvedKeeper(cr *api.ClickHouseInstallation, keeperErr error) bool {
 	if keeperErr == nil || cr.IsStopped() || cr.Spec.Suspend.Value() {
 		return false
 	}
 	cr.EnsureStatus().ReconcileAbortWithReason(api.StatusReasonKeeperUnresolved, keeperErr.Error())
-	if !errors.Is(keeperErr, errKeeperRefNotResolved) {
-		w.scheduleKeeperUnresolvedRetry(cr)
-	}
 	return true
 }
 

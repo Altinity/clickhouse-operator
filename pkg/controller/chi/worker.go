@@ -449,9 +449,8 @@ func (w *worker) finalizeCR(
 
 	// The keeper can become unresolved between the main reconcile and this re-derive. Completing then would save
 	// an ancestor with no keeper nodes. An endpoint update (nil f) completes nothing, so it does not abort.
-	if !aborted && f != nil && w.abortForUnresolvedKeeper(chi, keeperErr) {
-		aborted = true
-	}
+	keeperAborted := !aborted && f != nil && w.abortForUnresolvedKeeper(chi, keeperErr)
+	aborted = aborted || keeperAborted
 
 	if aborted {
 		// Skip f as well as the config map. finalizeReconcileAndMarkCompleted's f calls
@@ -481,7 +480,10 @@ func (w *worker) finalizeCR(
 	} else if f != nil {
 		f(chi)
 	}
-	_ = w.c.updateCRObjectStatus(ctx, chi, updateStatusOpts)
+	saveErr := w.c.updateCRObjectStatus(ctx, chi, updateStatusOpts)
+	if keeperAborted {
+		w.retryUnresolvedKeeper(chi, keeperErr, saveErr)
+	}
 
 	return aborted, err
 }

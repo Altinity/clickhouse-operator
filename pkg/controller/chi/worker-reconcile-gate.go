@@ -74,8 +74,8 @@ type reconcileGateInputs struct {
 	passwordSecretChanged bool
 	// backupSecretChanged is set when the backup Secret was created or completed ahead of the gate.
 	backupSecretChanged bool
-	// keeperRetry: an add without an old CR of a CR Aborted with KeeperUnresolved. Status-update events carry
-	// the old CR, so the abort cannot loop on its own status write.
+	// keeperRetry: the CR is Aborted with KeeperUnresolved. The abort cannot loop on its own status write: an update
+	// event without a spec or metadata change is not enqueued (prepareCHIUpdate).
 	keeperRetry bool
 	// hasHostNeedingStuckRecovery is lazy: it costs live pod reads, so it is only consulted once
 	// the cheaper reasons have been ruled out.

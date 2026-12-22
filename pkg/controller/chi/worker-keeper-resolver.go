@@ -134,39 +134,86 @@ func unresolvedKeeperError(cr *api.ClickHouseInstallation) error {
 	return nil
 }
 
-// scheduleKeeperUnresolvedRetry re-enqueues a CHI aborted for an unresolved keeper after readyTimeout. Nothing else
-// would: the CHI pods may stay Ready, and the CHK watcher skips a keeper whose endpoints did not change.
-// The CHI is read again first, so a completed reconcile (a spec edit that fixed the keeper, say) or a deletion ends
-// the retries. It is enqueued as an add without an old CR, which is how the gate recognises it (gateKeeperRetry).
-// Every aborted pass comes here, including the ones started by other events, so a CR gets one pending retry at most:
+// retryUnresolvedKeeper schedules a retry of a CR aborted for an unresolved keeper. saveErr is the outcome of saving
+// the abort status: call it after the save, as the retry relies on that status.
+// No retry fixes a reference from a template, only a spec edit does.
+func (w *worker) retryUnresolvedKeeper(cr *api.ClickHouseInstallation, keeperErr, saveErr error) {
+	if !errors.Is(keeperErr, errKeeperRefNotResolved) {
+		w.scheduleKeeperRetry(cr, saveErr != nil)
+	}
+}
+
+// scheduleKeeperRetry checks the CHI again after readyTimeout and re-enqueues it if its keeper calls for it, see
+// needsKeeperRetry. Nothing else would: the CHI pods may stay Ready, the CHK watcher is off by default and skips a
+// keeper whose endpoints did not change. force re-enqueues the CHI whatever its status is: the abort was not saved.
+// It is enqueued as an add without an old CR, as an update without a spec change is dropped.
+// Every pass can come here, including the ones started by other events, so a CR gets one pending retry at most:
 // each extra one would keep a chain of its own going.
-func (w *worker) scheduleKeeperUnresolvedRetry(cr *api.ClickHouseInstallation) {
+func (w *worker) scheduleKeeperRetry(cr *api.ClickHouseInstallation, force bool) {
 	delay := time.Duration(chop.Config().Reconcile.Coordination.Keeper.ReadyTimeout) * time.Second
 	namespace, name := cr.GetNamespace(), cr.GetName()
 	key := namespace + "/" + name
-	if _, pending := w.c.keeperRetries.LoadOrStore(key, struct{}{}); pending {
-		return
+	for {
+		if _, pending := w.c.keeperRetries.LoadOrStore(key, force); !pending {
+			break
+		}
+		// Pass force on to the pending retry. If it has fired meanwhile, schedule a new one
+		if !force || w.c.keeperRetries.CompareAndSwap(key, false, true) || w.c.keeperRetries.CompareAndSwap(key, true, true) {
+			return
+		}
 	}
 	time.AfterFunc(delay, func() {
 		// Before the enqueue: the pass it starts schedules the next retry
-		w.c.keeperRetries.Delete(key)
+		value, _ := w.c.keeperRetries.LoadAndDelete(key)
+		force, _ := value.(bool)
 		fresh, err := w.c.GetCR(&api.ClickHouseInstallation{ObjectMeta: meta.ObjectMeta{Namespace: namespace, Name: name}})
 		if err != nil {
 			// A failed read must not end the chain, only a CR that is gone does
 			if !apiErrors.IsNotFound(err) {
-				w.scheduleKeeperUnresolvedRetry(cr)
+				w.scheduleKeeperRetry(cr, force)
 			}
 			return
 		}
-		// Not shouldTriggerAutoRecovery: it refuses a CR with a stale normalize-time tag among its errors
-		if !fresh.GetDeletionTimestamp().IsZero() || !hasAbortReason(fresh, api.StatusReasonKeeperUnresolved) {
+		if !fresh.GetDeletionTimestamp().IsZero() {
 			return
 		}
-		w.a.V(1).M(fresh).F().
-			WithEvent(fresh, a.EventActionReconcile, a.EventReasonAutoRecoveryTriggered).
-			Info("Keeper retry: CHI %s/%s is Aborted for an unresolved keeper - re-enqueuing reconcile", namespace, name)
-		w.c.enqueueObject(cmd_queue.NewReconcileCHI(cmd_queue.ReconcileAdd, nil, fresh))
+		enqueue, again := force, false
+		if !force {
+			enqueue, again = w.needsKeeperRetry(context.Background(), fresh)
+		}
+		switch {
+		case enqueue:
+			w.a.V(1).M(fresh).F().
+				WithEvent(fresh, a.EventActionReconcile, a.EventReasonAutoRecoveryTriggered).
+				Info("Keeper retry: re-enqueuing reconcile of CHI %s/%s", namespace, name)
+			w.c.enqueueObject(cmd_queue.NewReconcileCHI(cmd_queue.ReconcileAdd, nil, fresh))
+		case again:
+			w.scheduleKeeperRetry(fresh, false)
+		}
 	})
+}
+
+// needsKeeperRetry decides what a fired retry does: re-enqueue the CR, check it again later, or neither.
+func (w *worker) needsKeeperRetry(ctx context.Context, cr *api.ClickHouseInstallation) (enqueue, again bool) {
+	switch {
+	case cr.IsStopped() || cr.Spec.Suspend.Value():
+		// Starting or resuming it is a spec edit, which reconciles it
+		return false, false
+	case hasAbortReason(cr, api.StatusReasonKeeperUnresolved):
+		// Not shouldTriggerAutoRecovery: it refuses a CR with a stale normalize-time tag among its errors
+		return true, false
+	case cr.EnsureStatus().GetStatus() == api.StatusInProgress:
+		// An enqueue would cancel the reconcile that is running
+		return false, true
+	case cr.EnsureStatus().GetStatus() == api.StatusCompleted:
+		// Completed with a part of the keeper nodes: reconcile once there are other nodes to publish
+		if w.c.keeperNodesChanged(ctx, cr) {
+			return true, false
+		}
+		return false, w.c.keeperHasMissingHosts(ctx, cr)
+	default:
+		return false, false
+	}
 }
 
 const (

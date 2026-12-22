@@ -16,14 +16,21 @@ package chi
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 	core "k8s.io/api/core/v1"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	dynamicFake "k8s.io/client-go/dynamic/fake"
+	kube "k8s.io/client-go/kubernetes"
 	kubeFake "k8s.io/client-go/kubernetes/fake"
+	k8sTesting "k8s.io/client-go/testing"
 
 	chkApi "github.com/altinity/clickhouse-operator/pkg/apis/clickhouse-keeper.altinity.com/v1"
 	api "github.com/altinity/clickhouse-operator/pkg/apis/clickhouse.altinity.com/v1"
@@ -35,6 +42,7 @@ import (
 	"github.com/altinity/clickhouse-operator/pkg/interfaces"
 	chkNamer "github.com/altinity/clickhouse-operator/pkg/model/chk/namer"
 	"github.com/altinity/clickhouse-operator/pkg/model/managers"
+	"github.com/altinity/queue"
 )
 
 // keeperRefFakeService serves the CR-level Service of every CHK it is asked for
@@ -202,19 +210,76 @@ func TestKeeperUnresolvedAbort(t *testing.T) {
 	require.False(t, hasAbortReason(cr, api.StatusReasonKeeperUnresolved))
 }
 
+// setKeeperReadyTimeout sets the keeper timeout, which is also the delay of a keeper retry, for the test
+func setKeeperReadyTimeout(t *testing.T, seconds int) {
+	t.Helper()
+	keeper := &chop.Config().Reconcile.Coordination.Keeper
+	prev := keeper.ReadyTimeout
+	t.Cleanup(func() { keeper.ReadyTimeout = prev })
+	keeper.ReadyTimeout = seconds
+}
+
+// keeperRetryQueue records the objects enqueued
+type keeperRetryQueue struct {
+	queue.PriorityQueue
+	items chan queue.PriorityQueueItem
+}
+
+func (q *keeperRetryQueue) Insert(item queue.PriorityQueueItem) { q.items <- item }
+
+// newKeeperRetryWorker wires a worker with the CHI in the API server and queues that record what a retry enqueues
+func newKeeperRetryWorker(cr *api.ClickHouseInstallation) (*worker, *chopFake.Clientset, chan queue.PriorityQueueItem) {
+	items := make(chan queue.PriorityQueueItem, 10)
+	kubeClient, chopClient := kubeFake.NewSimpleClientset(), chopFake.NewSimpleClientset(cr)
+	c := &Controller{
+		kubeClient: kubeClient,
+		kube:       chiKube.NewAdapter(kubeClient, chopClient, managers.NewNameManager(managers.NameManagerTypeClickHouse)),
+	}
+	for i := 0; i <= api.DefaultReconcileSystemThreadsNumber; i++ {
+		c.queues = append(c.queues, &keeperRetryQueue{items: items})
+	}
+	return &worker{c: c, a: a.NewAnnouncer(nil, nil)}, chopClient, items
+}
+
+func newKeeperCHI(status string) *api.ClickHouseInstallation {
+	cr := &api.ClickHouseInstallation{ObjectMeta: meta.ObjectMeta{Name: "chi", Namespace: "ns"}}
+	cr.Spec.Configuration = &api.Configuration{Zookeeper: &api.ZookeeperConfig{Keeper: &api.KeeperRef{Name: "keeper"}}}
+	cr.EnsureStatus().Status = status
+	return cr
+}
+
+// createKeeperHostService creates the client Service of a keeper host
+func createKeeperHostService(t *testing.T, client kube.Interface, name string) {
+	t.Helper()
+	svcLabels, err := labels.ConvertSelectorToLabelsMap(chkClientServiceListOptions("keeper", "ns").LabelSelector)
+	require.NoError(t, err)
+	_, err = client.CoreV1().Services("ns").Create(context.Background(), &core.Service{
+		ObjectMeta: meta.ObjectMeta{Namespace: "ns", Name: name, Labels: svcLabels},
+		Spec:       core.ServiceSpec{Ports: []core.ServicePort{{Name: api.KpDefaultZKPortName, Port: api.KpDefaultZKPortNumber}}},
+	}, meta.CreateOptions{})
+	require.NoError(t, err)
+}
+
+// newKeeperDynamicClient serves the CHK with the number of hosts given in its status
+func newKeeperDynamicClient(hosts int64) *dynamicFake.FakeDynamicClient {
+	return dynamicFake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{chkGVR: "ClickHouseKeeperInstallationList"},
+		&unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "clickhouse-keeper.altinity.com/v1",
+			"kind":       "ClickHouseKeeperInstallation",
+			"metadata":   map[string]any{"namespace": "ns", "name": "keeper"},
+			"status":     map[string]any{"hosts": hosts},
+		}},
+	)
+}
+
 // Every aborted pass schedules a retry, including the ones started by other events: a CR must get one at most,
 // or each extra retry keeps a chain of its own going
-func TestScheduleKeeperUnresolvedRetryOnePending(t *testing.T) {
-	cfg := chop.Config()
-	prev := cfg.Reconcile.Coordination.Keeper.ReadyTimeout
-	t.Cleanup(func() { cfg.Reconcile.Coordination.Keeper.ReadyTimeout = prev })
-	cfg.Reconcile.Coordination.Keeper.ReadyTimeout = 1
-
-	// The CR is not Aborted, so a fired retry reads it and stops: the reads count the retries that fired
-	cr := &api.ClickHouseInstallation{ObjectMeta: meta.ObjectMeta{Name: "chi", Namespace: "ns"}}
-	chopClient := chopFake.NewSimpleClientset(cr)
-	namer := managers.NewNameManager(managers.NameManagerTypeClickHouse)
-	w := &worker{c: &Controller{kube: chiKube.NewAdapter(kubeFake.NewSimpleClientset(), chopClient, namer)}}
+func TestScheduleKeeperRetryOnePending(t *testing.T) {
+	setKeeperReadyTimeout(t, 1)
+	// The CR is neither Aborted nor Completed, so a fired retry reads it and stops: the reads count the retries that fired
+	cr := newKeeperCHI("")
+	w, chopClient, items := newKeeperRetryWorker(cr)
 	reads := func() (n int) {
 		for _, action := range chopClient.Actions() {
 			if action.GetVerb() == "get" && action.GetResource().Resource == "clickhouseinstallations" {
@@ -224,24 +289,98 @@ func TestScheduleKeeperUnresolvedRetryOnePending(t *testing.T) {
 		return n
 	}
 
-	w.scheduleKeeperUnresolvedRetry(cr)
-	w.scheduleKeeperUnresolvedRetry(cr)
+	w.scheduleKeeperRetry(cr, false)
+	w.scheduleKeeperRetry(cr, false)
 	require.Eventually(t, func() bool { return reads() > 0 }, 5*time.Second, 20*time.Millisecond)
 	time.Sleep(200 * time.Millisecond)
 	require.Equal(t, 1, reads(), "the second pass found a retry pending")
 
 	// The retry has fired, so the pass it starts can schedule the next one
-	w.scheduleKeeperUnresolvedRetry(cr)
+	w.scheduleKeeperRetry(cr, false)
 	require.Eventually(t, func() bool { return reads() == 2 }, 5*time.Second, 20*time.Millisecond)
+	require.Empty(t, items)
+}
+
+// The abort status was not saved, so the CHI still has its previous status. The retry must go on regardless,
+// also when it joins a retry that is already pending.
+func TestKeeperRetryOfAbortNotSaved(t *testing.T) {
+	setKeeperReadyTimeout(t, 1)
+	cr := newKeeperCHI("")
+	w, _, items := newKeeperRetryWorker(cr)
+
+	w.scheduleKeeperRetry(cr, false)
+	w.retryUnresolvedKeeper(cr, ErrKeeperNotReady, errors.New("status write failed"))
+	require.Eventually(t, func() bool { return len(items) == 1 }, 5*time.Second, 20*time.Millisecond)
+}
+
+// A new keeper gets the Services of its hosts one by one, so a CHI can complete with a part of the nodes.
+// It must be reconciled once the rest is there.
+func TestKeeperRetryPicksUpMissingHosts(t *testing.T) {
+	ctx := context.Background()
+	cr := newKeeperCHI(api.StatusCompleted)
+	w, _, _ := newKeeperRetryWorker(cr)
+	w.c.dynamicClient = newKeeperDynamicClient(3)
+	createKeeperHostService(t, w.c.kubeClient, "host-0")
+
+	completed := newKeeperCHI("")
+	nodes, err := w.c.resolveKeeperNodes(ctx, cr.Spec.Configuration.Zookeeper.Keeper, "ns", nil)
+	require.NoError(t, err)
+	require.Len(t, nodes, 1)
+	completed.Spec.Configuration.Zookeeper.Nodes = nodes
+	cr.SetAncestor(completed)
+
+	enqueue, again := w.needsKeeperRetry(ctx, cr)
+	require.False(t, enqueue, "nothing new to publish")
+	require.True(t, again, "2 hosts are missing")
+
+	createKeeperHostService(t, w.c.kubeClient, "host-1")
+	cr.EnsureStatus().Status = api.StatusInProgress
+	enqueue, again = w.needsKeeperRetry(ctx, cr)
+	require.False(t, enqueue, "a running reconcile must not be cancelled")
+	require.True(t, again)
+
+	cr.EnsureStatus().Status = api.StatusCompleted
+	enqueue, _ = w.needsKeeperRetry(ctx, cr)
+	require.True(t, enqueue, "there is a new node to publish")
+
+	cr.Spec.Suspend = types.NewStringBool(true)
+	enqueue, again = w.needsKeeperRetry(ctx, cr)
+	require.False(t, enqueue, "a suspended CR is left alone")
+	require.False(t, again)
+	cr.Spec.Suspend = nil
+
+	// All nodes are there and published: the checks end
+	createKeeperHostService(t, w.c.kubeClient, "host-2")
+	require.False(t, w.c.keeperHasMissingHosts(ctx, cr))
+	completed.Spec.Configuration.Zookeeper.Nodes, err = w.c.resolveKeeperNodes(ctx, cr.Spec.Configuration.Zookeeper.Keeper, "ns", nil)
+	require.NoError(t, err)
+	require.Len(t, completed.Spec.Configuration.Zookeeper.Nodes, 3)
+	enqueue, again = w.needsKeeperRetry(ctx, cr)
+	require.False(t, enqueue)
+	require.False(t, again)
+}
+
+// A failed request for the host Services must not replace the per-replica endpoints with the CR-level one
+func TestResolveKeeperNodesFailedListIsAnError(t *testing.T) {
+	client := kubeFake.NewSimpleClientset()
+	c := &Controller{kube: &keeperRefFakeKube{}, kubeClient: client}
+	keeper := &api.KeeperRef{Name: "keeper"}
+
+	nodes, err := c.resolveKeeperNodes(context.Background(), keeper, "ns", nil)
+	require.NoError(t, err, "no host Services: the CR-level one is used")
+	require.Len(t, nodes, 1)
+
+	client.PrependReactor("list", "services", func(k8sTesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("api server timeout")
+	})
+	_, err = c.resolveKeeperNodes(context.Background(), keeper, "ns", nil)
+	require.ErrorIs(t, err, ErrKeeperRefResolve)
 }
 
 // The main reconcile and finalizeCR abort alike for an unresolved keeper, unless the CR is stopped or suspended
 func TestAbortForUnresolvedKeeper(t *testing.T) {
-	cfg := chop.Config()
-	prev := cfg.Reconcile.Coordination.Keeper.ReadyTimeout
-	t.Cleanup(func() { cfg.Reconcile.Coordination.Keeper.ReadyTimeout = prev })
 	// The retry it schedules must not fire during the test
-	cfg.Reconcile.Coordination.Keeper.ReadyTimeout = 3600
+	setKeeperReadyTimeout(t, 3600)
 
 	w := &worker{c: &Controller{}, a: a.NewAnnouncer(nil, nil)}
 	newCR := func(name string) *api.ClickHouseInstallation {
@@ -255,14 +394,15 @@ func TestAbortForUnresolvedKeeper(t *testing.T) {
 	cr = newCR("unresolved")
 	require.True(t, w.abortForUnresolvedKeeper(cr, ErrKeeperNotReady))
 	require.True(t, hasAbortReason(cr, api.StatusReasonKeeperUnresolved))
+	w.retryUnresolvedKeeper(cr, ErrKeeperNotReady, nil)
 	_, pending := w.c.keeperRetries.Load("ns/unresolved")
 	require.True(t, pending, "a retry is scheduled")
 
 	// A reference from a template is never resolved, so no retry is scheduled for it
 	cr = newCR("from-template")
-	require.True(t, w.abortForUnresolvedKeeper(cr, unresolvedKeeperError(&api.ClickHouseInstallation{Spec: api.ChiSpec{
-		Configuration: &api.Configuration{Zookeeper: &api.ZookeeperConfig{Keeper: &api.KeeperRef{Name: "keeper"}}},
-	}})))
+	templateErr := unresolvedKeeperError(newKeeperCHI(""))
+	require.True(t, w.abortForUnresolvedKeeper(cr, templateErr))
+	w.retryUnresolvedKeeper(cr, templateErr, nil)
 	require.True(t, hasAbortReason(cr, api.StatusReasonKeeperUnresolved))
 	_, pending = w.c.keeperRetries.Load("ns/from-template")
 	require.False(t, pending, "no retry is scheduled")
@@ -276,10 +416,11 @@ func TestAbortForUnresolvedKeeper(t *testing.T) {
 	require.False(t, w.abortForUnresolvedKeeper(cr, ErrKeeperNotReady))
 }
 
-// The status the abort writes comes back as an update event of the same generation. It must not start a pass:
-// the pass would wait out the keeper timeout and abort again, for good.
+// While a retry is pending, an update event of the same generation must not start a pass: the pass would wait out
+// the keeper timeout and abort again.
 func TestReconcileCRSkipsStatusUpdateOfCRAbortedForKeeper(t *testing.T) {
 	w := &worker{c: &Controller{}, a: a.NewAnnouncer(nil, nil)}
+	w.c.keeperRetries.Store("ns/chi", false)
 	newCR := func(generation int64) *api.ClickHouseInstallation {
 		cr := &api.ClickHouseInstallation{ObjectMeta: meta.ObjectMeta{Name: "chi", Namespace: "ns", Generation: generation}}
 		cr.EnsureStatus().ReconcileAbortWithReason(api.StatusReasonKeeperUnresolved, "keeper not ready")
@@ -287,4 +428,8 @@ func TestReconcileCRSkipsStatusUpdateOfCRAbortedForKeeper(t *testing.T) {
 	}
 	// buildCR would fail on the nil kube client of this worker, if it were reached
 	require.NoError(t, w.reconcileCR(context.Background(), newCR(1), newCR(1)))
+
+	// No retry is pending - the tag may be a stale one of an earlier abort - so the event is not skipped
+	w.c.keeperRetries.Delete("ns/chi")
+	require.Panics(t, func() { _ = w.reconcileCR(context.Background(), newCR(1), newCR(1)) })
 }

@@ -7,6 +7,7 @@ import hashlib
 import base64
 import json
 import shlex
+import tempfile
 
 from e2e.retry_sleep import retry_for, retry_sleep
 
@@ -7294,7 +7295,7 @@ def test_010063_1(self):
 
     with Then("Both hosts still have the Keeper nodes in their config"):
         for configmap in zk_configmaps:
-            assert zk_nodes(configmap) > 0, error(f"{configmap} lost its Keeper nodes")
+            assert zk_nodes(configmap) == 3, error(f"{configmap} lost its Keeper nodes")
 
     with When("The Keeper pod can be scheduled again"):
         set_keeper_node_selector("null")
@@ -7304,6 +7305,35 @@ def test_010063_1(self):
         for pod_name in kubectl.get_pod_names(chi):
             out = clickhouse.query(chi, "SELECT path FROM system.zookeeper WHERE path = '/' limit 1", pod=pod_name)
             assert out == "/", error(f"ZooKeeper should be accessible from {pod_name}")
+
+    with When("The Service of one Keeper host does not exist yet"):
+        # A new CHK creates the Services of its hosts one by one, so a CHI can find only a part of them
+        service = kubectl.get("service", f"{keeper_sts}-client")
+        for field in ("resourceVersion", "uid", "creationTimestamp", "managedFields"):
+            service["metadata"].pop(field, None)
+        service.pop("status", None)
+        kubectl.launch(f"delete service {keeper_sts}-client")
+
+    with And("CHI is reconciled without it"):
+        kubectl.force_chi_reconcile(chi, "keeper-service-missing")
+
+    with Then("Both hosts use the 2 Keeper nodes that exist"):
+        for configmap in zk_configmaps:
+            assert zk_nodes(configmap) == 2, error(f"{configmap} should list 2 Keeper nodes")
+
+    with When("The Service appears"):
+        with tempfile.NamedTemporaryFile("w", suffix=".json") as manifest:
+            json.dump(service, manifest)
+            manifest.flush()
+            kubectl.launch(f"create -f {manifest.name}")
+
+    with Then("The operator adds the node to both hosts by itself"):
+        for configmap in zk_configmaps:
+            for _ in range(30):
+                if zk_nodes(configmap) == 3:
+                    break
+                time.sleep(5)
+            assert zk_nodes(configmap) == 3, error(f"{configmap} should list 3 Keeper nodes")
 
     with Finally("I clean up"):
         delete_test_namespace()

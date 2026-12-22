@@ -115,7 +115,11 @@ cannot be resolved either, the CHI reconcile is aborted with status `Aborted` an
 Event is emitted on the CHI resource. No host configuration is applied, so the hosts keep their last good ZooKeeper
 configuration. The operator retries the reconcile by itself until the keeper resolves, each retry about two
 `readyTimeout` periods after the previous one (one spent waiting for the keeper, one before the retry), and any spec edit
-or pod turning Ready retries it at once. A stopped or suspended CHI is not aborted for an unresolved keeper.
+or pod turning Ready retries it at once.
+
+A new keeper, or one being scaled up, gets the Services of its hosts one by one. A CHI that finds only a part of them uses
+that part, and the operator checks the keeper every `readyTimeout` and reconciles the CHI when more hosts appear, whatever
+`onKeeperResourceUpdate` is. A stopped or suspended CHI is not aborted for an unresolved keeper.
 
 The keeper reference must be set in the CHI itself: one that comes from a template (`useTemplates`) is not resolved,
 and a CHI that ends up with such a reference and no nodes is aborted in the same way, without retries:
