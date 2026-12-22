@@ -1,7 +1,7 @@
 apiVersion: "clickhouse.altinity.com/v1"
 kind: "ClickHouseOperatorConfiguration"
 metadata:
-  name: "test-010089-remote-servers-fragmentation"
+  name: "test-010073-remote-servers-fragmentation"
 spec:
   clickhouse:
     configuration:

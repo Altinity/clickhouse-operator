@@ -433,6 +433,12 @@
                                 "pod": {
                                     "type": "object",
                                     "properties": {
+                                        "localhostHostAlias": {
+                                            "type": "string"
+                                        },
+                                        "localhostHostAliasIPv6": {
+                                            "type": "string"
+                                        },
                                         "terminationGracePeriod": {
                                             "type": "integer"
                                         }
@@ -841,6 +847,12 @@
                         }
                     }
                 },
+                "portName": {
+                    "description": "name of the metrics-exporter port (8888), using a unique IANA service name",
+                    "type": "string",
+                    "maxLength": 15,
+                    "pattern": "^([0-9]+-)*[0-9]*[a-z][a-z0-9]*(-[a-z0-9]+)*$"
+                },
                 "resources": {
                     "description": "custom resource configuration",
                     "type": "object"
@@ -893,6 +905,12 @@
                         }
                     }
                 },
+                "metricsPortName": {
+                    "description": "name of the operator metrics port (9999), using a unique IANA service name",
+                    "type": "string",
+                    "maxLength": 15,
+                    "pattern": "^([0-9]+-)*[0-9]*[a-z][a-z0-9]*(-[a-z0-9]+)*$"
+                },
                 "priorityClassName": {
                     "description": "priority class name for the clickhouse-operator deployment, check `kubectl explain pod.spec.priorityClassName` for details",
                     "type": "string"
@@ -935,6 +953,15 @@
         "rbac": {
             "type": "object",
             "properties": {
+                "aggregate": {
+                    "type": "object",
+                    "properties": {
+                        "enabled": {
+                            "description": "opt-in: create ClusterRoles aggregated into the builtin `view`, `edit` and `admin` roles for the operator CRDs (requires rbac.create, skipped when rbac.namespaceScoped). `view` gets read on ClickHouseKeeperInstallation only; `edit`/`admin` read ClickHouseInstallation, ClickHouseInstallationTemplate and ClickHouseOperatorConfiguration and write all but ClickHouseOperatorConfiguration",
+                            "type": "boolean"
+                        }
+                    }
+                },
                 "create": {
                     "description": "specifies whether rbac resources should be created",
                     "type": "boolean"
@@ -1004,7 +1031,7 @@
                     }
                 },
                 "enabled": {
-                    "description": "ServiceMonitor Custom resource is created for a [prometheus-operator](https://github.com/prometheus-operator/prometheus-operator) In serviceMonitor will be created two endpoints ch-metrics on port 8888 and op-metrics # 9999, plus a separate keeper-metrics ServiceMonitor when `serviceMonitor.keeperMetrics.enabled` is also set. You can specify interval, scrapeTimeout, relabelings, metricRelabelings for each endpoint below",
+                    "description": "ServiceMonitor Custom resource is created for a [prometheus-operator](https://github.com/prometheus-operator/prometheus-operator). Endpoints use `operator.metricsPortName` (9999) and, when the exporter is enabled, `metrics.portName` (8888). A separate Keeper ServiceMonitor is created when `serviceMonitor.keeperMetrics.enabled` is also set. You can specify interval, scrapeTimeout, relabelings, and metricRelabelings for each endpoint below.",
                     "type": "boolean"
                 },
                 "keeperMetrics": {
