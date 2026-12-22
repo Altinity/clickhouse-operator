@@ -17,12 +17,11 @@ package interfaces
 type NameType string
 
 const (
-	NameConfigMapHost          NameType = "ConfigMapHost"
-	NameConfigMapCommon        NameType = "ConfigMapCommon"
-	NameConfigMapCommonUsers   NameType = "NameConfigMapCommonUsers"
-	NameConfigMapHotUsers      NameType = "NameConfigMapHotUsers"
-	NameConfigMapRemoteServers NameType = "NameConfigMapRemoteServers"
-	NameSecretCommonUsers      NameType = "NameSecretCommonUsers"
+	NameConfigMapHost        NameType = "ConfigMapHost"
+	NameConfigMapCommon      NameType = "ConfigMapCommon"
+	NameConfigMapCommonUsers NameType = "NameConfigMapCommonUsers"
+	NameConfigMapHotUsers    NameType = "NameConfigMapHotUsers"
+	NameSecretCommonUsers    NameType = "NameSecretCommonUsers"
 )
 const (
 	NameCRService                    NameType = "NameCRService"

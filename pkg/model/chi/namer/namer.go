@@ -66,11 +66,6 @@ func (n *Namer) Name(what interfaces.NameType, params ...any) string {
 	case interfaces.NameConfigMapHotUsers:
 		cr := params[0].(api.ICustomResource)
 		return n.macro.Scope(cr).Line(patterns.Get(patternConfigMapHotUsersName))
-	case interfaces.NameConfigMapRemoteServers:
-		cr := params[0].(api.ICustomResource)
-		clusterName := params[1].(string)
-		shardStart := params[2].(int)
-		return n.createConfigMapNameRemoteServers(cr, clusterName, shardStart)
 	case interfaces.NameSecretCommonUsers:
 		cr := params[0].(api.ICustomResource)
 		return n.createSecretNameCommonUsers(cr)

@@ -205,11 +205,11 @@
                                                 "remoteServers": {
                                                     "type": "object",
                                                     "properties": {
-                                                        "maxRemoteServersFragments": {
-                                                            "type": "integer"
+                                                        "autoClusters": {
+                                                            "type": "string"
                                                         },
-                                                        "remoteServersSplitThresholdBytes": {
-                                                            "type": "integer"
+                                                        "compact": {
+                                                            "type": "string"
                                                         }
                                                     }
                                                 },
