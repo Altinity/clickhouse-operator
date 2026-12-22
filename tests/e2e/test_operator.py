@@ -8903,12 +8903,31 @@ def test_010090(self):
         clickhouse.query(chi, "CREATE TABLE test_distr AS system.one ENGINE = Distributed('default', system, one)")
         start_time = kubectl.get_field("pod", first_pod, ".status.startTime")
 
-    with When("compact is on, autoClusters is off, and a shard is added"):
+    with When("compact is on, autoClusters is off, and the CHI is reconciled"):
         util.apply_operator_config("manifests/chopconf/test-010090-remote-servers-options.yaml")
+        kubectl.force_chi_reconcile(chi, "remote-servers-options")
+        operator_ns = current().context.operator_namespace
+
+    # The restarted operator has a new IP, and ClickHouse rejects it until the new users configuration reaches the Pod.
+    # A shard added before that gets no schema, so the operator defers it and leaves it out of remote_servers.
+    with Then("The existing host loads the new settings and accepts the IP of the restarted operator"):
+        operator_ip = kubectl.get_field(
+            "pod", kubectl.get_operator_pod(ns=operator_ns), ".status.podIP", ns=operator_ns)
+        for attempt in retries(timeout=300, delay=5):
+            with attempt:
+                out = clickhouse.query(chi, clusters_sql)
+                assert out == '"default",1', error(out)
+                out = clickhouse.query(
+                    chi, f"SELECT has(host_ip, '{operator_ip}') FROM system.users WHERE name = 'clickhouse_operator'")
+                assert out == "1", error(f"clickhouse_operator is not allowed from {operator_ip}")
+
+    with When("A shard is added"):
         kubectl.create_and_check(manifest="manifests/chi/test-010090-remote-servers-options-2.yaml", check={
-            "pod_count": 2,
+            "chi_status": "InProgress",
             "do_not_delete": 1,
         })
+        kubectl.wait_chi_status(chi, "Completed")
+        kubectl.wait_objects(chi, {"statefulset": 2, "pod": 2, "service": 3})
 
     with Then("remote_servers is one line without the all-* clusters"):
         remote_servers = get_remote_servers()
