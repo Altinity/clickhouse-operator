@@ -55,7 +55,7 @@ spec:
                 - clickhouse-server
                 - --config-file=/etc/clickhouse-server/config.xml
             - name: clickhouse-backup
-              image: altinity/clickhouse-backup:latest
+              image: altinity/clickhouse-backup:stable
               imagePullPolicy: Always
               command:
                 - /bin/bash
