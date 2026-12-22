@@ -534,6 +534,7 @@ func (w *worker) updateCHI(ctx context.Context, old, new *api.ClickHouseInstalla
 
 	if w.deleteCHI(ctx, old, new) {
 		// CHI is being deleted
+		w.c.dropKeeperWait(new)
 		metrics.CRUnregister(ctx, new)
 		return nil
 	}
@@ -580,6 +581,7 @@ func (w *worker) finalizeReconcileAndMarkCompleted(ctx context.Context, _cr *api
 	w.a.V(1).M(_cr).F().S().Info("finalize reconcile")
 
 	// Update CR object
+	keeperNodesPublished := true
 	aborted, _ := w.finalizeCR(
 		ctx,
 		_cr,
@@ -591,6 +593,7 @@ func (w *worker) finalizeReconcileAndMarkCompleted(ctx context.Context, _cr *api
 			},
 		},
 		func(c *api.ClickHouseInstallation) {
+			keeperNodesPublished = sameKeeperNodes(_cr, c)
 			c.SetAncestor(c.GetTarget())
 			c.SetTarget(nil)
 			c.EnsureStatus().ReconcileComplete()
@@ -607,6 +610,12 @@ func (w *worker) finalizeReconcileAndMarkCompleted(ctx context.Context, _cr *api
 			M(_cr).F().
 			Warning("reconcile not marked completed - spec refused on finalize, task id: %s", _cr.GetSpecT().GetTaskID())
 		return
+	}
+
+	if !keeperNodesPublished {
+		// More keeper hosts have appeared since the host configs were written. The ancestor has them already, so a
+		// comparison with it finds nothing to do
+		w.scheduleKeeperRetry(_cr, true)
 	}
 
 	w.a.V(1).

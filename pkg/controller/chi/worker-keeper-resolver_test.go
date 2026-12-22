@@ -131,35 +131,77 @@ func TestPutOffUntilKeepersReady(t *testing.T) {
 		return cr
 	}
 
+	resumed := context.WithValue(ctx, keeperWaitOverKey{}, true)
+
 	w, _ := newWorker(core.PodRunning)
-	require.False(t, w.putOffUntilKeepersReady(ctx, nil, newCR(1)), "the keeper is ready")
+	_, off := w.putOffUntilKeepersReady(ctx, nil, newCR(1))
+	require.False(t, off, "the keeper is ready")
 
 	w, items := newWorker(core.PodPending)
 	stopped := newCR(1)
 	stopped.Spec.Stop = types.NewStringBool(true)
-	require.False(t, w.putOffUntilKeepersReady(ctx, nil, stopped), "a stopped CR does not need the keeper")
+	_, off = w.putOffUntilKeepersReady(ctx, nil, stopped)
+	require.False(t, off, "a stopped CR does not need the keeper")
 
-	// Two spec edits while the keeper is not ready end up in one update that spans both
+	// Two spec edits while the keeper is not ready end up in one pass that spans both
 	start := time.Now()
-	require.True(t, w.putOffUntilKeepersReady(ctx, newCR(1), newCR(2)))
-	require.True(t, w.putOffUntilKeepersReady(ctx, newCR(2), newCR(3)))
+	_, off = w.putOffUntilKeepersReady(ctx, newCR(1), newCR(2))
+	require.True(t, off)
+	_, off = w.putOffUntilKeepersReady(ctx, newCR(2), newCR(3))
+	require.True(t, off)
 	require.Less(t, time.Since(start), 500*time.Millisecond, "the worker is not held")
 	select {
 	case item := <-items:
 		cmd := item.(*cmd_queue.ReconcileCHI)
-		require.Equal(t, cmd_queue.ReconcileUpdate, cmd.Cmd)
-		require.EqualValues(t, 1, cmd.Old.Generation)
+		require.Equal(t, cmd_queue.ReconcileKeeperWaitOver, cmd.Cmd)
 		require.EqualValues(t, 3, cmd.New.Generation)
 	case <-time.After(5 * time.Second):
 		t.Fatal("the CHI is not enqueued again")
 	}
-	require.False(t, w.putOffUntilKeepersReady(ctx, newCR(1), newCR(3)), "the timeout is over: go on")
-	require.True(t, w.putOffUntilKeepersReady(ctx, nil, newCR(3)), "the next pass waits anew")
+	old, off := w.putOffUntilKeepersReady(resumed, nil, newCR(3))
+	require.False(t, off, "the timeout is over: go on")
+	require.EqualValues(t, 1, old.Generation)
 
-	// Stopping the CHI ends the wait: the pass put off must not come on top of it
-	require.False(t, w.putOffUntilKeepersReady(ctx, newCR(3), stopped))
+	// The keeper gets ready and an event without a spec change comes ahead of the poll: its pass covers the edit put off
+	_, off = w.putOffUntilKeepersReady(ctx, newCR(3), newCR(4))
+	require.True(t, off)
+	w.c.kubeClient = newKeeperRefWorker(t, "ns", "keeper", core.PodRunning).c.kubeClient
+	old, off = w.putOffUntilKeepersReady(ctx, newCR(4), newCR(4))
+	require.False(t, off)
+	require.EqualValues(t, 3, old.Generation)
+
+	// A deleted CHI leaves no wait behind
+	w, items = newWorker(core.PodPending)
+	_, off = w.putOffUntilKeepersReady(ctx, nil, newCR(1))
+	require.True(t, off)
+	w.c.dropKeeperWait(newCR(1))
+	require.Empty(t, w.c.keeperWaits)
 	time.Sleep(1500 * time.Millisecond)
 	require.Empty(t, items)
+}
+
+// Edits that cancel each other out must still resume the reconcile: the queue drops an update without a difference
+func TestKeeperWaitOverOfRevertedEdit(t *testing.T) {
+	setKeeperReadyTimeout(t, 1)
+	w, _, items := newKeeperRetryWorker(newKeeperCHI(""))
+	_, off := w.putOffUntilKeepersReady(context.Background(), newKeeperCHI(""), newKeeperCHI(""))
+	require.True(t, off)
+	require.Eventually(t, func() bool { return len(items) == 1 }, 5*time.Second, 20*time.Millisecond)
+}
+
+// A keeper host that appears between the main build and finalizeCR is in the ancestor, but not in the host configs
+func TestSameKeeperNodes(t *testing.T) {
+	cr := func(hosts ...string) *api.ClickHouseInstallation {
+		cr := newKeeperCHI("")
+		cr.Spec.Configuration.Clusters = []*api.Cluster{{Name: "c", Zookeeper: &api.ZookeeperConfig{Keeper: &api.KeeperRef{Name: "keeper"}}}}
+		for _, host := range hosts {
+			zkc := cr.Spec.Configuration.Clusters[0].Zookeeper
+			zkc.Nodes = zkc.Nodes.Append(api.ZookeeperNode{Host: host})
+		}
+		return cr
+	}
+	require.True(t, sameKeeperNodes(cr("a", "b"), cr("b", "a")))
+	require.False(t, sameKeeperNodes(cr("a"), cr("a", "b")))
 }
 
 // A missing CHK is told apart from one that has no Services yet
@@ -374,6 +416,11 @@ func TestKeeperRetryPicksUpMissingHosts(t *testing.T) {
 	enqueue, again := w.needsKeeperRetry(ctx, cr)
 	require.False(t, enqueue, "nothing new to publish")
 	require.True(t, again, "2 hosts are missing")
+
+	cr.EnsureStatus().Status = api.StatusAborted
+	enqueue, again = w.needsKeeperRetry(ctx, cr)
+	require.False(t, enqueue)
+	require.True(t, again, "an abort for another reason does not end the checks")
 
 	createKeeperHostService(t, w.c.kubeClient, "host-1")
 	cr.EnsureStatus().Status = api.StatusInProgress

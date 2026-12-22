@@ -202,6 +202,12 @@ func (w *worker) needsKeeperRetry(ctx context.Context, cr *api.ClickHouseInstall
 			return true, false
 		}
 		return false, w.c.keeperHasMissingHosts(ctx, cr)
+	case cr.EnsureStatus().GetStatus() == api.StatusAborted:
+		// Aborted for another reason with a part of the keeper nodes: one reconcile once all the hosts are there
+		if w.c.keeperHasMissingHosts(ctx, cr) {
+			return false, true
+		}
+		return w.c.keeperNodesChanged(ctx, cr), false
 	default:
 		return false, false
 	}
@@ -211,6 +217,9 @@ const (
 	// keeperReadyPollInterval is how often to re-check CHK pod readiness.
 	keeperReadyPollInterval = 5 * time.Second
 )
+
+// keeperWaitOverKey marks the context of the pass that resumes a CHI put off until its keepers are ready.
+type keeperWaitOverKey struct{}
 
 // keeperWait is a CHI whose reconcile is put off until its keepers are ready. Guarded by Controller.keeperWaitsMutex.
 type keeperWait struct {
@@ -226,26 +235,33 @@ type keeperWait struct {
 // then enqueued again once all its keepers are ready, or after readyTimeout: a keeper may have quorum with one pod
 // down, so the pass goes on without it. The wait does not hold the worker, which has other CHIs to reconcile.
 // A stopped or suspended CR does not need the keeper.
-func (w *worker) putOffUntilKeepersReady(ctx context.Context, old, new *api.ClickHouseInstallation) bool {
+// Returns the old CR for a pass that goes on: it spans the changes put off too, or the gate would not see them.
+func (w *worker) putOffUntilKeepersReady(ctx context.Context, old, new *api.ClickHouseInstallation) (_ *api.ClickHouseInstallation, putOff bool) {
 	key := new.GetNamespace() + "/" + new.GetName()
 	ready := new.IsStopped() || new.Spec.Suspend.Value() || w.c.keepersReady(ctx, new)
 
 	w.c.keeperWaitsMutex.Lock()
 	defer w.c.keeperWaitsMutex.Unlock()
 	wait := w.c.keeperWaits[key]
-	switch {
-	case ready, wait != nil && wait.over:
-		// Also ends a wait that is still going, there is nothing left to put off
-		delete(w.c.keeperWaits, key)
-		return false
-	case wait != nil:
-		// The oldest old spans all the changes put off. None at all means the CR has to be reconciled anyway
-		if old == nil || wait.old == nil {
-			wait.old = nil
+	if wait != nil {
+		resumed, _ := ctx.Value(keeperWaitOverKey{}).(bool)
+		if !resumed {
+			// The oldest old spans all the changes. None at all means the CR has to be reconciled anyway
+			if old == nil {
+				wait.old = nil
+			}
+			wait.passwordSecret = wait.passwordSecret && passwordSecretReconcile(ctx)
 		}
 		wait.new = new
-		wait.passwordSecret = wait.passwordSecret && passwordSecretReconcile(ctx)
-		return true
+		old = wait.old
+	}
+	switch {
+	case ready, wait != nil && wait.over:
+		// Also ends a wait that is still going, this pass covers what was put off
+		delete(w.c.keeperWaits, key)
+		return old, false
+	case wait != nil:
+		return old, true
 	}
 
 	wait = &keeperWait{old: old, new: new, passwordSecret: passwordSecretReconcile(ctx)}
@@ -255,7 +271,14 @@ func (w *worker) putOffUntilKeepersReady(ctx context.Context, old, new *api.Clic
 	w.c.keeperWaits[key] = wait
 	timeout := time.Duration(chop.Config().Reconcile.Coordination.Keeper.ReadyTimeout) * time.Second
 	go w.c.waitForKeepers(key, wait, time.Now().Add(timeout))
-	return true
+	return old, true
+}
+
+// dropKeeperWait ends the wait of a CHI that is being deleted, so that a new CHI of the same name does not inherit it.
+func (c *Controller) dropKeeperWait(cr *api.ClickHouseInstallation) {
+	c.keeperWaitsMutex.Lock()
+	defer c.keeperWaitsMutex.Unlock()
+	delete(c.keeperWaits, cr.GetNamespace()+"/"+cr.GetName())
 }
 
 // waitForKeepers enqueues the CHI put off once its keepers are ready or the deadline is reached.
@@ -273,25 +296,28 @@ func (c *Controller) waitForKeepers(key string, wait *keeperWait, deadline time.
 
 		c.keeperWaitsMutex.Lock()
 		if c.keeperWaits[key] != wait {
-			// Another pass has gone on in the meantime
+			// Another pass has gone on in the meantime, or the CHI is being deleted
 			c.keeperWaitsMutex.Unlock()
 			return
 		}
+		if wait.new != cr && time.Now().Before(deadline) {
+			// The CR has changed during the check, its keepers may be other ones
+			c.keeperWaitsMutex.Unlock()
+			continue
+		}
 		wait.over = true
-		old, new, passwordSecret := wait.old, wait.new, wait.passwordSecret
+		new, passwordSecret := wait.new, wait.passwordSecret
 		c.keeperWaitsMutex.Unlock()
 
 		if !ready {
 			log.V(1).M(new).F().Warning("Keeper of the CHI %s is not ready in time, go on with it as it is", key)
 		}
-		switch {
-		case passwordSecret:
-			c.enqueueObject(cmd_queue.NewReconcileCHI(cmd_queue.ReconcilePasswordSecret, nil, new))
-		case old == nil:
-			c.enqueueObject(cmd_queue.NewReconcileCHI(cmd_queue.ReconcileAdd, nil, new))
-		default:
-			c.enqueueObject(cmd_queue.NewReconcileCHI(cmd_queue.ReconcileUpdate, old, new))
+		// Not as an update: that is dropped when the edits put off cancel each other out
+		cmd := cmd_queue.ReconcileKeeperWaitOver
+		if passwordSecret {
+			cmd = cmd_queue.ReconcilePasswordSecret
 		}
+		c.enqueueObject(cmd_queue.NewReconcileCHI(cmd, nil, new))
 		return
 	}
 }

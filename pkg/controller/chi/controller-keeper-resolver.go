@@ -25,6 +25,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"sort"
 
 	apiErrors "k8s.io/apimachinery/pkg/api/errors"
@@ -169,6 +170,23 @@ func keeperRefs(cr *api.ClickHouseInstallation) (refs []*api.KeeperRef) {
 		}
 	}
 	return refs
+}
+
+// sameKeeperNodes reports whether two builds of a CR have the same nodes for each of its keeper references.
+func sameKeeperNodes(a, b *api.ClickHouseInstallation) bool {
+	nodes := func(cr *api.ClickHouseInstallation) map[string]api.ZookeeperNodes {
+		res := map[string]api.ZookeeperNodes{}
+		if zkc := cr.Spec.GetConfiguration().GetZookeeper(); zkc.HasKeeper() {
+			res[""] = zkc.Nodes
+		}
+		for _, cluster := range cr.Spec.GetConfiguration().GetClusters() {
+			if zkc := cluster.GetZookeeper(); zkc.HasKeeper() {
+				res[cluster.GetName()] = zkc.Nodes
+			}
+		}
+		return res
+	}
+	return maps.EqualFunc(nodes(a), nodes(b), api.ZookeeperNodes.Equals)
 }
 
 // keeperHasMissingHosts reports whether a keeper the CR refers to by replicas resolves to fewer nodes than it has

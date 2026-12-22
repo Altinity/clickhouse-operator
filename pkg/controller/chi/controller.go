@@ -772,7 +772,7 @@ func (c *Controller) enqueueObject(obj queue.PriorityQueueItem) {
 		variants := len(c.queues) - api.DefaultReconcileSystemThreadsNumber
 		index = api.DefaultReconcileSystemThreadsNumber + util.HashIntoIntTopped(handle, variants)
 		switch command.Cmd {
-		case cmd_queue.ReconcileAdd, cmd_queue.ReconcilePasswordSecret:
+		case cmd_queue.ReconcileAdd, cmd_queue.ReconcilePasswordSecret, cmd_queue.ReconcileKeeperWaitOver:
 			enqueue = prepareCHIAdd(command)
 		case cmd_queue.ReconcileUpdate:
 			enqueue = prepareCHIUpdate(command)

@@ -68,10 +68,12 @@ func (w *worker) reconcileCR(ctx context.Context, old, new *api.ClickHouseInstal
 		w.a.V(1).M(new).F().Info("CR is aborted for an unresolved keeper, waiting for the retry")
 		return nil
 	}
-	if w.putOffUntilKeepersReady(ctx, old, new) {
+	old, putOff := w.putOffUntilKeepersReady(ctx, old, new)
+	if putOff {
 		w.a.V(1).M(new).F().Info("Keeper of the CR is not ready, the reconcile is put off")
 		return nil
 	}
+	afterFinalizerInstalled = w.isAfterFinalizerInstalled(old, new)
 
 	w.a.M(new).S().P()
 	defer w.a.M(new).E().P()
