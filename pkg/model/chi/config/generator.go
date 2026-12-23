@@ -52,15 +52,21 @@ type Generator struct {
 	cr    chi.ICustomResource
 	namer interfaces.INameManager
 	opts  *GeneratorOptions
+
+	commonPorts chi.ListenerPorts
 }
 
 // NewGenerator returns new Generator struct
 func NewGenerator(cr chi.ICustomResource, namer interfaces.INameManager, opts *GeneratorOptions) *Generator {
-	return &Generator{
+	g := &Generator{
 		cr:    cr,
 		namer: namer,
 		opts:  opts,
 	}
+	if opts != nil {
+		g.commonPorts = opts.Settings.GetListenerPorts()
+	}
+	return g
 }
 
 // GetGlobalSettings creates data for global section of "settings.xml"
@@ -534,18 +540,21 @@ func (c *Generator) getHostHostnameAndPorts(host *chi.Host) string {
 	// <yandex>
 	util.Iline(b, 0, "<"+xmlTagYandex+">")
 
-	if host.TCPPort.Value() != chi.ChDefaultTCPPortNumber {
-		util.Iline(b, 4, "<tcp_port>%d</tcp_port>", host.TCPPort.Value())
+	ports := c.commonPorts.ForHost(host.GetSettings())
+	writePort := func(name string, value, defaultPort int32) {
+		if ports.Binds(name, value) {
+			// Remove the listener inherited from the server's base config.
+			util.Iline(b, 4, `<%s remove="1"/>`, name)
+			return
+		}
+		if value != defaultPort {
+			util.Iline(b, 4, "<%s>%d</%s>", name, value, name)
+		}
 	}
-	if host.TLSPort.Value() != chi.ChDefaultTLSPortNumber {
-		util.Iline(b, 4, "<tcp_port_secure>%d</tcp_port_secure>", host.TLSPort.Value())
-	}
-	if host.HTTPPort.Value() != chi.ChDefaultHTTPPortNumber {
-		util.Iline(b, 4, "<http_port>%d</http_port>", host.HTTPPort.Value())
-	}
-	if host.HTTPSPort.Value() != chi.ChDefaultHTTPSPortNumber {
-		util.Iline(b, 4, "<https_port>%d</https_port>", host.HTTPSPort.Value())
-	}
+	writePort("tcp_port", host.TCPPort.Value(), chi.ChDefaultTCPPortNumber)
+	writePort("tcp_port_secure", host.TLSPort.Value(), chi.ChDefaultTLSPortNumber)
+	writePort("http_port", host.HTTPPort.Value(), chi.ChDefaultHTTPPortNumber)
+	writePort("https_port", host.HTTPSPort.Value(), chi.ChDefaultHTTPSPortNumber)
 
 	// Interserver host and port
 	util.Iline(b, 4, "<interserver_http_host>%s</interserver_http_host>", c.getRemoteServersReplicaHostname(host))
