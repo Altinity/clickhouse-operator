@@ -43,55 +43,50 @@ Create chart name and version as used by the chart label.
 {{- end -}}
 
 {{/*
-Common labels
+Merge into a fresh map on every call. Keep selector and Helm ownership keys fixed.
 */}}
 {{- define "altinity-clickhouse-operator.labels" -}}
-helm.sh/chart: {{ include "altinity-clickhouse-operator.chart" . }}
-{{ include "altinity-clickhouse-operator.selectorLabels" . }}
-{{- if .Chart.AppVersion }}
-app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
-{{- end }}
-{{- if .Values.commonLabels }}
-{{ toYaml .Values.commonLabels }}
-{{- end }}
-app.kubernetes.io/managed-by: {{ .Release.Service }}
+{{- include "altinity-clickhouse-operator.objectLabels" (dict "ctx" .) -}}
 {{- end -}}
 
-{{/*
-Pod template labels
-
-The common labels minus helm.sh/chart and app.kubernetes.io/version. Both of those
-change on a version bump, and anything inside the pod template feeds
-pod-template-hash, so leaving them there rolls the Deployment on a chart bump even
-when the image and the configuration are identical. They stay on the objects
-themselves. commonLabels and managed-by are kept, since a user who sets
-commonLabels reasonably expects them on the pods.
-*/}}
-{{- define "altinity-clickhouse-operator.podTemplateLabels" -}}
-{{ include "altinity-clickhouse-operator.selectorLabels" . }}
-{{- if .Values.commonLabels }}
-{{ toYaml .Values.commonLabels }}
-{{- end }}
-app.kubernetes.io/managed-by: {{ .Release.Service }}
+{{- define "altinity-clickhouse-operator.crdHookLabels" -}}
+{{- include "altinity-clickhouse-operator.objectLabels" (dict "ctx" . "extra" (dict "app.kubernetes.io/component" "crd-install-hook")) -}}
 {{- end -}}
 
-{{/*
-Selector labels
-*/}}
+{{- define "altinity-clickhouse-operator.objectLabels" -}}
+{{- $ctx := .ctx -}}
+{{- $fixed := include "altinity-clickhouse-operator.selectorLabels" $ctx | fromYaml -}}
+{{- $_ := set $fixed "app.kubernetes.io/managed-by" $ctx.Release.Service -}}
+{{- /* Version-derived labels on the pod would roll it on every chart upgrade. */ -}}
+{{- if not .pod -}}
+  {{- $_ := set $fixed "helm.sh/chart" (include "altinity-clickhouse-operator.chart" $ctx) -}}
+  {{- with $ctx.Chart.AppVersion -}}
+    {{- $_ := set $fixed "app.kubernetes.io/version" . -}}
+  {{- end -}}
+{{- end -}}
+{{- mustMergeOverwrite (dict) ($ctx.Values.commonLabels | default dict) (.extra | default dict) $fixed | toYaml -}}
+{{- end -}}
+
 {{- define "altinity-clickhouse-operator.selectorLabels" -}}
-app.kubernetes.io/name: {{ include "altinity-clickhouse-operator.name" . }}
-app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/name: {{ include "altinity-clickhouse-operator.name" . | quote }}
+app.kubernetes.io/instance: {{ .Release.Name | quote }}
 {{- end -}}
 
-{{/*
-Common annotations
-*/}}
 {{- define "altinity-clickhouse-operator.annotations" -}}
-meta.helm.sh/release-name: {{ .Release.Name }}
-meta.helm.sh/release-namespace: {{ .Release.Namespace }}
-{{- if .Values.commonAnnotations }}
-{{ toYaml .Values.commonAnnotations }}
+{{- include "altinity-clickhouse-operator.objectAnnotations" (dict "ctx" .) -}}
 {{- end -}}
+
+{{- define "altinity-clickhouse-operator.objectAnnotations" -}}
+{{- $fixed := dict "meta.helm.sh/release-name" .ctx.Release.Name "meta.helm.sh/release-namespace" .ctx.Release.Namespace -}}
+{{- mustMergeOverwrite (dict) (.ctx.Values.commonAnnotations | default dict) (.extra | default dict) $fixed | toYaml -}}
+{{- end -}}
+
+{{- define "altinity-clickhouse-operator.podAnnotations" -}}
+{{- $annotations := mustMergeOverwrite (dict) (.ctx.Values.commonAnnotations | default dict) (.ctx.Values.podAnnotations | default dict) -}}
+{{- range $key, $name := .checksums -}}
+  {{- $_ := set $annotations $key (include "altinity-clickhouse-operator.configMapContentHash" (dict "ctx" $.ctx "name" $name)) -}}
+{{- end -}}
+{{- toYaml $annotations -}}
 {{- end -}}
 
 {{/*

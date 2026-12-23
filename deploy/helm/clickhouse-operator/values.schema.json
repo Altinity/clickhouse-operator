@@ -11,7 +11,7 @@
             "type": "object"
         },
         "commonAnnotations": {
-            "description": "set of annotations that will be applied to all the resources for the operator",
+            "description": "shared annotations for operator resources, including the operator pod",
             "type": "object"
         },
         "commonLabels": {
@@ -22,6 +22,20 @@
             "description": "clickhouse operator configs",
             "type": "object",
             "properties": {
+                "labels": {
+                    "description": "labels for the operator and Keeper configuration ConfigMaps",
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "string"
+                    }
+                },
+                "annotations": {
+                    "description": "annotations for the operator and Keeper configuration ConfigMaps",
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "string"
+                    }
+                },
                 "confdFiles": {
                     "type": ["string", "null"]
                 },
@@ -776,6 +790,20 @@
         "deployment": {
             "type": "object",
             "properties": {
+                "labels": {
+                    "description": "labels for the operator Deployment",
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "string"
+                    }
+                },
+                "annotations": {
+                    "description": "annotations for the operator Deployment",
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "string"
+                    }
+                },
                 "strategy": {
                     "type": "object",
                     "properties": {
@@ -797,6 +825,25 @@
         "metrics": {
             "type": "object",
             "properties": {
+                "service": {
+                    "type": "object",
+                    "properties": {
+                        "labels": {
+                            "description": "labels for the metrics Service",
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        },
+                        "annotations": {
+                            "description": "annotations for the metrics Service",
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    }
+                },
                 "containerSecurityContext": {
                     "type": "object"
                 },
@@ -964,6 +1011,20 @@
         "secret": {
             "type": "object",
             "properties": {
+                "labels": {
+                    "description": "labels for the credentials Secret",
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "string"
+                    }
+                },
+                "annotations": {
+                    "description": "annotations for the credentials Secret",
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "string"
+                    }
+                },
                 "create": {
                     "description": "create a secret with operator credentials",
                     "type": "boolean"
@@ -981,6 +1042,13 @@
         "serviceAccount": {
             "type": ["object", "null"],
             "properties": {
+                "labels": {
+                    "description": "labels for the operator ServiceAccount",
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "string"
+                    }
+                },
                 "annotations": {
                     "description": "annotations to add to the service account",
                     "type": "object"

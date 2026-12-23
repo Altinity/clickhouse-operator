@@ -1,9 +1,13 @@
 namespaceOverride: ""
 # commonLabels -- set of labels that will be applied to all the resources for the operator
 commonLabels: {}
-# commonAnnotations -- set of annotations that will be applied to all the resources for the operator
+# commonAnnotations -- shared annotations for operator resources, including the operator pod
 commonAnnotations: {}
 deployment:
+  # deployment.labels -- labels for the operator Deployment
+  labels: {}
+  # deployment.annotations -- annotations for the operator Deployment
+  annotations: {}
   # look details in `kubectl explain deployment.spec.strategy`
   strategy:
     type: Recreate
@@ -119,6 +123,11 @@ operator:
   #   periodSeconds: 5
   readinessProbe: null
 metrics:
+  service:
+    # metrics.service.labels -- labels for the metrics Service
+    labels: {}
+    # metrics.service.annotations -- annotations for the metrics Service
+    annotations: {}
   enabled: true
   # metrics.portName -- name of the metrics-exporter port (8888). Use a unique IANA service name and update references in custom probes and monitors when renaming it.
   portName: ch-metrics
@@ -197,6 +206,8 @@ nameOverride: ""
 # fullnameOverride -- full name of the chart.
 fullnameOverride: ""
 serviceAccount:
+  # serviceAccount.labels -- labels for the operator ServiceAccount
+  labels: {}
   # serviceAccount.create -- specifies whether a service account should be created
   create: true
   # serviceAccount.annotations -- annotations to add to the service account
@@ -212,6 +223,10 @@ rbac:
     # rbac.aggregate.enabled -- opt-in: create ClusterRoles aggregated into the builtin `view`, `edit` and `admin` roles for the operator CRDs (requires rbac.create, skipped when rbac.namespaceScoped). `view` gets read on ClickHouseKeeperInstallation only; `edit`/`admin` read ClickHouseInstallation, ClickHouseInstallationTemplate and ClickHouseOperatorConfiguration and write all but ClickHouseOperatorConfiguration
     enabled: false
 secret:
+  # secret.labels -- labels for the credentials Secret
+  labels: {}
+  # secret.annotations -- annotations for the credentials Secret
+  annotations: {}
   # secret.create -- create a secret with operator credentials
   create: true
   # secret.username -- operator credentials username
@@ -284,6 +299,10 @@ serviceMonitor:
 # configs -- clickhouse operator configs
 # @default -- check the `values.yaml` file for the config content (auto-generated from latest operator release)
 configs:
+  # configs.labels -- labels for the operator and Keeper configuration ConfigMaps
+  labels: {}
+  # configs.annotations -- annotations for the operator and Keeper configuration ConfigMaps
+  annotations: {}
   confdFiles: null
   configdFiles:
     01-clickhouse-01-listen.xml: |
