@@ -113,8 +113,6 @@ func (c *Controller) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return ctrl.Result{}, nil
 	}
 
-	// Suspend is handled by reconcileCR, as in CHI: it aborts a reconcile that was in flight and
-	// records status.observedGeneration, so a suspended CR does not leave generation waiters hanging.
 	return c.reconcileResult(new, w.reconcileCR(ctx, nil, new))
 }
 

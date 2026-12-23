@@ -482,8 +482,6 @@ func (w *worker) finalizeCR(
 	}
 	if aborted {
 		// A refused spec is a finished verdict for its generation, as in the abort of the main reconcile.
-		// The verdict comes from the re-read CR, which may be newer than obj; obj may also be an Endpoints
-		// object (updateEndpoints), whose generation is not the CR's.
 		chi.EnsureStatus().SetObservedGeneration(chi.GetGeneration())
 	}
 	saveErr := w.c.updateCRObjectStatus(ctx, chi, updateStatusOpts)
