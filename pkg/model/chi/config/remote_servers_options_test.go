@@ -51,7 +51,7 @@ func newManyShardsTestCR(name string, shards int) *chi.ClickHouseInstallation {
 	return cr
 }
 
-func renderRemoteServers(t *testing.T, cr *chi.ClickHouseInstallation, compact, autoClusters types.StringBool) string {
+func renderRemoteServers(t *testing.T, cr *chi.ClickHouseInstallation, autoClusters types.StringBool) string {
 	t.Helper()
 	if chop.Get() == nil {
 		chop.New(nil, nil, "")
@@ -59,7 +59,7 @@ func renderRemoteServers(t *testing.T, cr *chi.ClickHouseInstallation, compact, 
 	options := &chop.Config().ClickHouse.Config.RemoteServers
 	saved := *options
 	defer func() { *options = saved }()
-	options.Compact, options.AutoClusters = compact, autoClusters
+	options.AutoClusters = autoClusters
 	return NewGenerator(cr, namer.New(), &GeneratorOptions{}).getRemoteServers(nil)
 }
 
@@ -94,49 +94,61 @@ func clusterNames(servers parsedRemoteServers) (names []string) {
 	return names
 }
 
-// TestRemoteServersCompact checks that compact changes the size of remote_servers and not its meaning.
+// TestRemoteServersCompact checks that remote_servers has one shard per line, no indentation and no default values, and
+// that a secure host in a cluster that is not secure keeps its port and flag.
 func TestRemoteServersCompact(t *testing.T) {
 	cr := newManyShardsTestCR("test", 3)
+	cr.Spec.Configuration.Clusters[0].Secret = &chi.ClusterSecret{Value: " a><b & c "}
 	cr.Spec.Configuration.Clusters[0].Layout.Shards[1].Hosts[0].Secure = types.NewStringBool(true)
 	cr.Spec.Configuration.Clusters[0].Layout.Shards[1].Hosts[0].TLSPort = types.NewInt32(9440)
 
-	plain := renderRemoteServers(t, cr, "", "")
-	compact := renderRemoteServers(t, cr, "yes", "")
+	content := renderRemoteServers(t, cr, "")
+	require.NotContains(t, content, "<secure>0</secure>")
 
-	require.Contains(t, plain, "\n        <main>\n", "the default output stays indented")
-	require.Contains(t, plain, "<secure>0</secure>")
-	require.NotContains(t, compact, "<secure>0</secure>")
-	require.Contains(t, compact, "<secure>1</secure>")
-	require.NotContains(t, strings.TrimSpace(compact), "\n")
-	require.Equal(t, parseRemoteServers(t, plain), parseRemoteServers(t, compact))
-	require.Equal(t, " a>\n  <b & c ", parseRemoteServers(t, compact).Clusters[0].Secret)
+	_, lines, found := strings.Cut(content, "<main>")
+	require.True(t, found, content)
+	lines, _, _ = strings.Cut(lines, "</main>")
+	shards := strings.Split(strings.TrimSuffix(lines, "\n"), "\n")[1:]
+	require.Len(t, shards, 3, lines)
+	for _, shard := range shards {
+		require.Regexp(t, `^<shard><internal_replication>\S+</replica></shard>$`, shard)
+	}
+
+	main := parseRemoteServers(t, content).Clusters[0]
+	require.Equal(t, " a><b & c ", main.Secret)
+	require.Len(t, main.Shards, 3)
+	for i, shard := range main.Shards {
+		require.Len(t, shard.Replicas, 1)
+		if i == 1 {
+			require.Equal(t, 9440, shard.Replicas[0].Port)
+			require.Equal(t, 1, shard.Replicas[0].Secure)
+		} else {
+			require.Equal(t, 9000, shard.Replicas[0].Port)
+			require.Zero(t, shard.Replicas[0].Secure)
+		}
+	}
 }
 
 func TestRemoteServersAutoClusters(t *testing.T) {
 	cr := newManyShardsTestCR("test", 3)
-	withAuto := parseRemoteServers(t, renderRemoteServers(t, cr, "", ""))
-	withoutAuto := parseRemoteServers(t, renderRemoteServers(t, cr, "", "no"))
+	withAuto := parseRemoteServers(t, renderRemoteServers(t, cr, ""))
+	withoutAuto := parseRemoteServers(t, renderRemoteServers(t, cr, "no"))
 
 	require.Equal(t, []string{"main", "all-replicated", "all-sharded", "all-clusters"}, clusterNames(withAuto))
 	require.Equal(t, []string{"main"}, clusterNames(withoutAuto))
 	require.Equal(t, withAuto.Clusters[0], withoutAuto.Clusters[0])
 }
 
-// TestRemoteServersThousandShardsFitConfigMap is the case of issue #1874: with a CHI name that takes the default
-// output over 1 MiB at about 800 shards, 1000 shards fit with compact on.
+// TestRemoteServersThousandShardsFitConfigMap is the case of issue #1874: 1000 shards fit, even with a long CHI name.
 func TestRemoteServersThousandShardsFitConfigMap(t *testing.T) {
 	const shards = 1000
 	for _, name := range []string{"prod", "clickhouse-prod", "a-long-clickhouse-installation-name-for-1874-with-many-shards"} {
 		cr := newManyShardsTestCR(name, shards)
 		for _, autoClusters := range []types.StringBool{"yes", "no"} {
-			for _, compact := range []types.StringBool{"no", "yes"} {
-				size := len(renderRemoteServers(t, cr, compact, autoClusters))
-				t.Logf("CHI name of %d chars, autoClusters=%s compact=%s: %d bytes, about %d hosts in 1 MiB",
-					len(name), autoClusters, compact, size, configMapSizeLimit*shards/size)
-				if compact == "yes" {
-					require.Less(t, size, configMapSizeLimit)
-				}
-			}
+			size := len(renderRemoteServers(t, cr, autoClusters))
+			t.Logf("CHI name of %d chars, autoClusters=%s: %d bytes, about %d hosts in 1 MiB",
+				len(name), autoClusters, size, configMapSizeLimit*shards/size)
+			require.Less(t, size, configMapSizeLimit)
 		}
 	}
 }

@@ -7,29 +7,26 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-func TestRemoteServersOptions(t *testing.T) {
+func TestRemoteServersAutoClustersOption(t *testing.T) {
 	tests := []struct {
-		name         string
-		yaml         string
-		compact      bool
-		autoClusters bool
+		name     string
+		yaml     string
+		expected bool
 	}{
-		{"absent", "clickhouse: {}\n", false, true},
-		{"unrecognized values keep the defaults", "clickhouse: {configuration: {remoteServers: {compact: maybe, autoClusters: maybe}}}\n", false, true},
-		{"defaults", "clickhouse: {configuration: {remoteServers: {compact: \"no\", autoClusters: \"yes\"}}}\n", false, true},
-		{"smallest output", "clickhouse: {configuration: {remoteServers: {compact: \"yes\", autoClusters: \"no\"}}}\n", true, false},
-		{"native bools", "clickhouse: {configuration: {remoteServers: {compact: true, autoClusters: false}}}\n", true, false},
+		{"absent", "clickhouse: {}\n", true},
+		{"unrecognized value keeps the default", "clickhouse: {configuration: {remoteServers: {autoClusters: maybe}}}\n", true},
+		{"yes", "clickhouse: {configuration: {remoteServers: {autoClusters: \"yes\"}}}\n", true},
+		{"no", "clickhouse: {configuration: {remoteServers: {autoClusters: \"no\"}}}\n", false},
+		{"native bool", "clickhouse: {configuration: {remoteServers: {autoClusters: false}}}\n", false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			c := &OperatorConfig{}
 			require.NoError(t, yaml.Unmarshal([]byte(tc.yaml), c))
-			require.Equal(t, tc.compact, c.IsRemoteServersCompact())
-			require.Equal(t, tc.autoClusters, c.IsRemoteServersAutoClustersEnabled())
+			require.Equal(t, tc.expected, c.IsRemoteServersAutoClustersEnabled())
 		})
 	}
 
 	var absent *OperatorConfig
-	require.False(t, absent.IsRemoteServersCompact())
 	require.True(t, absent.IsRemoteServersAutoClustersEnabled())
 }

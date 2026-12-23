@@ -207,9 +207,6 @@
                                                     "properties": {
                                                         "autoClusters": {
                                                             "type": "string"
-                                                        },
-                                                        "compact": {
-                                                            "type": "string"
                                                         }
                                                     }
                                                 },
