@@ -1,0 +1,10 @@
+apiVersion: "clickhouse.altinity.com/v1"
+kind: "ClickHouseOperatorConfiguration"
+metadata:
+  name: "test-010090-remote-servers-options"
+spec:
+  clickhouse:
+    configuration:
+      remoteServers:
+        compact: "yes"
+        autoClusters: "no"
