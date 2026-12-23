@@ -231,6 +231,10 @@ spec:
               type: integer
               minimum: 0
               description: "Generation"
+            observedGeneration:
+              type: integer
+              minimum: 0
+              description: "metadata.generation of the last finished reconcile. When it equals metadata.generation, status.status describes the current spec"
             normalized:
               type: object
               description: "Normalized resource requested"
@@ -2178,6 +2182,10 @@ spec:
               type: integer
               minimum: 0
               description: "Generation"
+            observedGeneration:
+              type: integer
+              minimum: 0
+              description: "metadata.generation of the last finished reconcile. When it equals metadata.generation, status.status describes the current spec"
             normalized:
               type: object
               description: "Normalized resource requested"
@@ -4995,6 +5003,10 @@ spec:
                   type: integer
                   minimum: 0
                   description: "Generation"
+                observedGeneration:
+                  type: integer
+                  minimum: 0
+                  description: "metadata.generation of the last finished reconcile. When it equals metadata.generation, status.status describes the current spec"
                 normalized:
                   type: object
                   description: "Normalized resource requested"
