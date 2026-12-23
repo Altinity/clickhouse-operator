@@ -202,17 +202,6 @@
                                                         }
                                                     }
                                                 },
-                                                "remoteServers": {
-                                                    "type": "object",
-                                                    "properties": {
-                                                        "autoClusters": {
-                                                            "type": "string"
-                                                        },
-                                                        "compact": {
-                                                            "type": "string"
-                                                        }
-                                                    }
-                                                },
                                                 "user": {
                                                     "type": "object",
                                                     "properties": {
