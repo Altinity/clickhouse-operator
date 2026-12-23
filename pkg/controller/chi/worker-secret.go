@@ -16,6 +16,7 @@ package chi
 
 import (
 	"context"
+	"fmt"
 
 	core "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
@@ -28,6 +29,7 @@ import (
 	"github.com/altinity/clickhouse-operator/pkg/model/chi/config"
 	"github.com/altinity/clickhouse-operator/pkg/model/chi/namer"
 	"github.com/altinity/clickhouse-operator/pkg/model/chi/normalizer"
+	chiLabeler "github.com/altinity/clickhouse-operator/pkg/model/chi/tags/labeler"
 	"github.com/altinity/clickhouse-operator/pkg/util"
 )
 
@@ -209,7 +211,8 @@ func (w *worker) reconcileHotReloadUsersSecret(ctx context.Context, cr *api.Clic
 
 // reconcileHotReloadSecretData creates the managed Secret, or updates it when
 // its data changed. An unchanged Secret is left alone so a resync does not
-// write and re-enqueue itself.
+// write and re-enqueue itself. A Secret of the same name that is not this CR's
+// is never overwritten: its data could not be recovered.
 func (w *worker) reconcileHotReloadSecretData(ctx context.Context, cr api.ICustomResource, desired *core.Secret) error {
 	cur, err := w.c.getSecret(ctx, desired)
 	if apiErrors.IsNotFound(err) {
@@ -222,6 +225,16 @@ func (w *worker) reconcileHotReloadSecretData(ctx context.Context, cr api.ICusto
 		return err
 	}
 	if err != nil {
+		w.task.RegistryFailed().RegisterSecret(desired.GetObjectMeta())
+		return err
+	}
+	if !isManagedUsersSecret(cur, cr) {
+		err := fmt.Errorf("secret %s/%s exists and is not managed by this installation, rename or delete it to use hotReload", cur.Namespace, cur.Name)
+		w.a.WithEvent(cr, a.EventActionReconcile, a.EventReasonReconcileFailed).
+			WithAction(cr).
+			WithError(cr).
+			M(cr).F().
+			Error("FAILED to reconcile hot-reload users Secret: %v", err)
 		w.task.RegistryFailed().RegisterSecret(desired.GetObjectMeta())
 		return err
 	}
@@ -247,6 +260,18 @@ func (w *worker) reconcileHotReloadSecretData(ctx context.Context, cr api.ICusto
 		Info("Update Secret %s/%s", desired.Namespace, desired.Name)
 	w.task.RegistryReconciled().RegisterSecret(updated.GetObjectMeta())
 	return nil
+}
+
+// isManagedUsersSecret reports whether the operator generated secret for this CR.
+// Labels count as well as the owner reference: a CR may be set to skip owner
+// references, and one deleted and created anew has another UID.
+func isManagedUsersSecret(secret *core.Secret, cr meta.Object) bool {
+	if cr.GetUID() != "" && meta.IsControlledBy(secret, cr) {
+		return true
+	}
+	labeler := chiLabeler.New(nil)
+	name, err := labeler.GetCRNameFromObjectMeta(secret)
+	return err == nil && name == cr.GetName() && labeler.IsCHOPGeneratedObject(secret)
 }
 
 // deleteObsoleteHotReloadUsersSecret removes chi-<chi>-users after hotReload

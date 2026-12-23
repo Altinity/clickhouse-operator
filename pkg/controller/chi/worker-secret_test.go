@@ -86,6 +86,49 @@ func TestShouldDeleteUnreferencedSecret(t *testing.T) {
 	require.False(t, shouldDeleteUnreferencedSecret(notController, owner, nil))
 }
 
+// A Secret that happens to have the generated name is not the operator's to overwrite.
+func TestReconcileHotReloadSecretDataOwnership(t *testing.T) {
+	cr := newBackupSecretCR(t, nil)
+	cr.UID = "chi-uid"
+	generated := func() *core.Secret {
+		w := newBackupSecretWorker(&backupSecretFakeSecret{}, cr)
+		return w.task.Creator().CreateHotReloadUsersSecret("users.xml", "old")
+	}
+	for name, tc := range map[string]struct {
+		modify  func(*core.Secret)
+		managed bool
+	}{
+		"generated":                               {func(*core.Secret) {}, true},
+		"generated without owner references":      {func(s *core.Secret) { s.OwnerReferences = nil }, true},
+		"generated for a deleted CR of that name": {func(s *core.Secret) { s.OwnerReferences[0].UID = "old-uid" }, true},
+		"generated without labels":                {func(s *core.Secret) { s.Labels = nil }, true},
+		"created by the user":                     {func(s *core.Secret) { s.Labels, s.OwnerReferences = nil, nil }, false},
+		"created by the user, labelled for the CR": {func(s *core.Secret) {
+			s.Labels = map[string]string{"clickhouse.altinity.com/chi": cr.Name}
+			s.OwnerReferences = nil
+		}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			existing := generated()
+			tc.modify(existing)
+			fake := &backupSecretFakeSecret{secrets: map[string]*core.Secret{existing.Name: existing}}
+			w := newBackupSecretWorker(fake, cr)
+			desired := w.task.Creator().CreateHotReloadUsersSecret("users.xml", "new")
+
+			err := w.reconcileHotReloadSecretData(context.Background(), cr, desired)
+			if tc.managed {
+				require.NoError(t, err)
+				require.Equal(t, "new", string(fake.secrets[existing.Name].Data["users.xml"]))
+				return
+			}
+			require.ErrorContains(t, err, "not managed by this installation")
+			require.Zero(t, fake.updates)
+			require.Equal(t, "old", string(fake.secrets[existing.Name].Data["users.xml"]))
+			require.Equal(t, 1, w.task.RegistryFailed().NumSecret())
+		})
+	}
+}
+
 func controlledSecret(name, ownerName string, uid k8stypes.UID) *core.Secret {
 	controller := true
 	return &core.Secret{
