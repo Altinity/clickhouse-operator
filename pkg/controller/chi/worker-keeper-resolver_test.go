@@ -441,6 +441,31 @@ func TestKeeperRetryPicksUpMissingHosts(t *testing.T) {
 	require.False(t, again)
 }
 
+// Clusters inherit the keeper reference of the CHI. The keeper must be read once, not once per cluster.
+func TestInheritedKeeperIsReadOnce(t *testing.T) {
+	cr := newKeeperCHI("")
+	for i := range 10 {
+		cluster := &api.Cluster{Name: fmt.Sprintf("c%d", i)}
+		cluster.InheritZookeeperFrom(cr)
+		cr.Spec.Configuration.Clusters = append(cr.Spec.Configuration.Clusters, cluster)
+	}
+	// References that differ are all kept
+	cr.Spec.Configuration.Clusters = append(cr.Spec.Configuration.Clusters,
+		&api.Cluster{Name: "service", Zookeeper: &api.ZookeeperConfig{Keeper: &api.KeeperRef{Name: "keeper", ServiceType: api.KeeperServiceTypeService}}},
+	)
+	require.Len(t, keeperRefs(cr), 2)
+
+	w, _, _ := newKeeperRetryWorker(cr)
+	chkClient, kubeClient := newKeeperDynamicClient(1), kubeFake.NewSimpleClientset()
+	w.c.dynamicClient, w.c.kubeClient = chkClient, kubeClient
+	createKeeperHostService(t, kubeClient, "host-0")
+	kubeClient.ClearActions()
+
+	require.False(t, w.c.keeperHasMissingHosts(context.Background(), cr))
+	require.Len(t, chkClient.Actions(), 1)
+	require.Len(t, kubeClient.Actions(), 1)
+}
+
 // A failed request for the host Services must not replace the per-replica endpoints with the CR-level one
 func TestResolveKeeperNodesFailedListIsAnError(t *testing.T) {
 	client := kubeFake.NewSimpleClientset()
