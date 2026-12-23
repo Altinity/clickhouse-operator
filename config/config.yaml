@@ -683,6 +683,16 @@ pod:
   # SIGTERM and SIGKILL during Pod termination process.
   # Increase this number is case of slow shutdown.
   terminationGracePeriod: 30
+  # Whether to add "127.0.0.1 <host service name>" to hostAliases of every ClickHouse and Keeper pod.
+  # Keep "yes" unless an admission policy forbids hostAliases (e.g. Gatekeeper podsecurity).
+  # With "no" ClickHouse may treat its own replica as remote: prefer_localhost_replica stops working
+  # and parallel replicas queries fail. Keeper does not need it. Changing it restarts all pods.
+  # See docs/operator_configuration.md#pod
+  localhostHostAlias: "yes"
+  # Whether to add "::1 <host service name>" after the 127.0.0.1 alias, when localhostHostAlias is on.
+  # Needed on IPv6-only clusters, where ClickHouse skips the 127.0.0.1 alias.
+  # Pods with an IPv6 address pick ::1, so ClickHouse must listen on ::. Changing it restarts all pods.
+  localhostHostAliasIPv6: "no"
 
 ################################################
 ##
