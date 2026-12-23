@@ -126,6 +126,7 @@ func (w *worker) reconcileCR(ctx context.Context, old, new *api.ClickHouseInstal
 			WithAction(new).
 			M(new).F().
 			Warning("Normalize marked CR Aborted — skipping reconcile (recovery via spec edit or auto-recovery): %s", abortErr)
+		new.EnsureStatus().SetObservedGeneration(new.GetGeneration())
 		saveErr := w.c.updateCRObjectStatus(ctx, new, types.UpdateStatusOptions{
 			CopyStatusOptions: types.CopyStatusOptions{
 				CopyStatusFieldGroup: types.CopyStatusFieldGroup{
@@ -154,6 +155,7 @@ func (w *worker) reconcileCR(ctx context.Context, old, new *api.ClickHouseInstal
 		if new.EnsureStatus().GetStatus() == api.StatusInProgress || new.EnsureRuntime().ActionPlan.HasActionsToDo() {
 			// Either was mid-reconcile when suspended, or has pending changes suppressed by suspend — mark as Aborted
 			new.EnsureStatus().ReconcileAbort()
+			new.EnsureStatus().SetObservedGeneration(new.GetGeneration())
 			_ = w.c.updateCRObjectStatus(ctx, new, types.UpdateStatusOptions{
 				CopyStatusOptions: types.CopyStatusOptions{
 					CopyStatusFieldGroup: types.CopyStatusFieldGroup{
@@ -168,6 +170,7 @@ func (w *worker) reconcileCR(ctx context.Context, old, new *api.ClickHouseInstal
 				Warning("reconcile aborted due to suspend")
 			metrics.CRReconcilesAborted(ctx, new)
 		} else {
+			w.markGenerationObserved(ctx, raw)
 			metrics.CRReconcilesCompleted(ctx, new)
 		}
 		return nil
@@ -212,6 +215,7 @@ func (w *worker) reconcileCR(ctx context.Context, old, new *api.ClickHouseInstal
 		w.a.M(new).F().Warning("Unhealthy hosts detected - continue reconcile for recovery")
 	case gateNothingToDo:
 		w.a.M(new).F().Info("No reconcile work - abort reconcile. Decision: %s", decision)
+		w.markGenerationObserved(ctx, raw)
 		metrics.CRReconcilesCompleted(ctx, new)
 		return nil
 	default:

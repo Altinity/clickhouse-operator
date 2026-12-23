@@ -480,6 +480,10 @@ func (w *worker) finalizeCR(
 	} else if f != nil {
 		f(chi)
 	}
+	if aborted {
+		// A refused spec is a finished verdict for its generation, as in the abort of the main reconcile.
+		chi.EnsureStatus().SetObservedGeneration(obj.GetGeneration())
+	}
 	saveErr := w.c.updateCRObjectStatus(ctx, chi, updateStatusOpts)
 	if keeperAborted {
 		w.retryUnresolvedKeeper(chi, keeperErr, saveErr)
@@ -597,6 +601,8 @@ func (w *worker) finalizeReconcileAndMarkCompleted(ctx context.Context, _cr *api
 			c.SetAncestor(c.GetTarget())
 			c.SetTarget(nil)
 			c.EnsureStatus().ReconcileComplete()
+			// c is re-read from the cluster and may carry a newer generation than the one rolled out.
+			c.EnsureStatus().SetObservedGeneration(_cr.GetGeneration())
 		},
 	)
 
@@ -638,6 +644,7 @@ func (w *worker) markReconcileCompletedUnsuccessfully(ctx context.Context, cr *a
 	case errors.Is(err, common.ErrCRUDAbort):
 		cr.EnsureStatus().ReconcileAbort()
 	}
+	cr.EnsureStatus().SetObservedGeneration(cr.GetGeneration())
 	w.c.updateCRObjectStatus(ctx, cr, types.UpdateStatusOptions{
 		CopyStatusOptions: types.CopyStatusOptions{
 			CopyStatusFieldGroup: types.CopyStatusFieldGroup{

@@ -75,7 +75,7 @@ func TestPersistReconcileCompleted(t *testing.T) {
 	statusWriter := &fakeCRStatusWriter{}
 	w := newStatusTestWorker(statusWriter)
 
-	if err := w.persistReconcileCompleted(context.Background(), cr); err != nil {
+	if err := w.persistReconcileCompleted(context.Background(), cr, cr.GetGeneration()); err != nil {
 		t.Fatalf("persistReconcileCompleted() error = %v", err)
 	}
 
@@ -106,7 +106,7 @@ func TestPersistReconcileCompletedReturnsStatusUpdateError(t *testing.T) {
 	w := newStatusTestWorker(statusWriter)
 	cr := &apiChk.ClickHouseKeeperInstallation{Status: &apiChk.Status{TaskID: "task-1"}}
 
-	if err := w.persistReconcileCompleted(context.Background(), cr); !errors.Is(err, wantErr) {
+	if err := w.persistReconcileCompleted(context.Background(), cr, cr.GetGeneration()); !errors.Is(err, wantErr) {
 		t.Fatalf("persistReconcileCompleted() error = %v, want %v", err, wantErr)
 	}
 }
