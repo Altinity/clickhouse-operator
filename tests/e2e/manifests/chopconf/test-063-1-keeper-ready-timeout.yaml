@@ -1,0 +1,9 @@
+apiVersion: "clickhouse.altinity.com/v1"
+kind: "ClickHouseOperatorConfiguration"
+metadata:
+  name: "test-063-1-keeper-ready-timeout"
+spec:
+  reconcile:
+    coordination:
+      keeper:
+        readyTimeout: 15

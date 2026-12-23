@@ -206,8 +206,8 @@ spec:
         spec:
           containers:
             - name: clickhouse-backup
-              image: altinity/clickhouse-backup:2.8.1
-              imagePullPolicy: IfNotPresent
+              image: altinity/clickhouse-backup:stable
+              imagePullPolicy: Always
               resources:
                 requests:
                   cpu: 100m
@@ -220,7 +220,7 @@ names, to give every installation that uses it the same sidecar.
 * **You set:**
   * `image`. Default: `altinity/clickhouse-backup:stable`.
   * `imagePullPolicy`. Default: `Always`, so a moved `stable` tag is pulled at the next Pod start.
-    For reproducible Pods, pin a version and use `IfNotPresent`, as above.
+    For reproducible Pods, pin a version and use `IfNotPresent`.
   * `env`, over the configuration file and the operator defaults.
   * `envFrom`. It sets what no `env` entry sets, over the configuration file.
   * `resources`. Without it the sidecar has none, see [What the operator runs](#what-the-operator-runs).

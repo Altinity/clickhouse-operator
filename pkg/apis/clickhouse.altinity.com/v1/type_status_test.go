@@ -80,6 +80,16 @@ var copyTestStatusFrom = &Status{
 	HostsWithTablesCreated: []string{"host-a-1", "host-a-2"},
 }
 
+func TestCHKStatusActionPlanMatchesCHI(t *testing.T) {
+	const chkCRDTemplatePath = "../../../../deploy/builder/templates-install-bundle/clickhouse-operator-install-yaml-template-01-section-crd-03-chk.yaml"
+	chi := loadCRDSchema(t, chiCRDTemplatePath, "${PLURAL}.clickhouse.altinity.com")
+	chk := loadCRDSchema(t, chkCRDTemplatePath, "clickhousekeeperinstallations.clickhouse-keeper.altinity.com")
+
+	want := schemaProperty(chi, "status.actionPlan")
+	require.NotNil(t, want)
+	require.Equal(t, want, schemaProperty(chk, "status.actionPlan"))
+}
+
 func TestCopyFromUsedTemplates(t *testing.T) {
 	t.Run("does not copy through inheritable status", func(t *testing.T) {
 		opts := prepareOptions(types.CopyStatusOptions{
@@ -300,4 +310,19 @@ func Test_ChiStatus_BasicOperations_SingleStatus_ConcurrencyTest(t *testing.T) {
 			tc.postConditionsVerification(tt, status)
 		})
 	}
+}
+
+func TestPopHostTablesCreated(t *testing.T) {
+	s := &Status{HostsWithTablesCreated: []string{"host-a-1.ns.svc", "host-a-2.ns.svc."}}
+
+	s.PopHostTablesCreated("host-a-2.ns.svc")
+	require.Equal(t, []string{"host-a-1.ns.svc"}, s.GetHostsWithTablesCreated())
+
+	// Not listed: nothing changes
+	s.PopHostTablesCreated("host-b-1.ns.svc")
+	require.Equal(t, []string{"host-a-1.ns.svc"}, s.GetHostsWithTablesCreated())
+
+	// Listed again once the migration succeeded
+	s.PushHostTablesCreated("host-a-2.ns.svc.")
+	require.ElementsMatch(t, []string{"host-a-1.ns.svc", "host-a-2.ns.svc"}, s.GetHostsWithTablesCreated())
 }

@@ -21,6 +21,9 @@ const (
 	// patternConfigMapCommonUsersName is a template of common users settings for the CHI ConfigMap. "chi-{chi}-common-usersd"
 	patternConfigMapCommonUsersName = "chi- + macro.List.Get(macroCommon.MacrosCRName) + -common-usersd"
 
+	// Separate users.d for Pods that also project the hot-reload Secret.
+	patternConfigMapHotUsersName = "chi- + macro.List.Get(macroCommon.MacrosCRName) + -hot-usersd"
+
 	// patternSecretCommonUsersName is the CHI-owned Secret that holds chop-generated-hot-reload-users.xml. "chi-{chi}-users"
 	patternSecretCommonUsersName = "chi- + macro.List.Get(macroCommon.MacrosCRName) + -users"
 

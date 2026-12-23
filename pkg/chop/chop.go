@@ -120,3 +120,29 @@ func (c *CHOp) SetupLog() {
 func (c *CHOp) logUpdate(name, value string) {
 	log.V(1).Info("Log option '%s' change value from '%s' to '%s'", name, flag.Lookup(name).Value, value)
 }
+
+// WarnIfLocalhostHostAliasDisabled warns when pod.localhostHostAlias is off, so the operator no longer
+// adds "127.0.0.1 <host service name>" to the hostAliases of ClickHouse and Keeper pods, or when its value
+// or the value of pod.localhostHostAliasIPv6 is not recognized. Returns whether it warned.
+func WarnIfLocalhostHostAliasDisabled(config *api.OperatorConfig) bool {
+	if config.IsLocalhostHostAliasValueUnrecognized() {
+		log.Warning("pod.localhostHostAlias has unrecognized value %q, the operator keeps adding the "+
+			"\"127.0.0.1 <host service name>\" hostAlias. Use \"no\" to turn it off", config.Pod.LocalhostHostAlias)
+		return true
+	}
+	if config.IsLocalhostHostAliasIPv6ValueUnrecognized() {
+		log.Warning("pod.localhostHostAliasIPv6 has unrecognized value %q, the operator adds no "+
+			"\"::1 <host service name>\" hostAlias. Use \"yes\" to turn it on", config.Pod.LocalhostHostAliasIPv6)
+		return true
+	}
+	if config.IsLocalhostHostAliasEnabled() {
+		return false
+	}
+	log.Warning("pod.localhostHostAlias is off: pods get no \"127.0.0.1 <host service name>\" hostAlias. " +
+		"ClickHouse then finds its own replica in remote_servers through DNS when it loads remote_servers. " +
+		"If the name does not resolve to the pod address at that moment, the replica counts as remote until remote_servers " +
+		"is reloaded: prefer_localhost_replica stops working, parallel replicas queries fail with INCONSISTENT_CLUSTER_DEFINITION. " +
+		"SYSTEM DROP DNS CACHE reloads remote_servers. Keeper does not need the alias. " +
+		"Changing this setting restarts every ClickHouse and Keeper pod. See docs/operator_configuration.md#pod")
+	return true
+}

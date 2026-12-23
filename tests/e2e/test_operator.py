@@ -7,6 +7,7 @@ import hashlib
 import base64
 import json
 import shlex
+import tempfile
 
 from e2e.retry_sleep import retry_for, retry_sleep
 
@@ -874,26 +875,79 @@ def test_010011_6(self):
             retry_sleep(attempt, 3, f"{user} previous password is still accepted on a replica")
         assert False, error(f"{user} previous password was not rejected on every replica: {last}")
 
-    with Given("test-011-hot-reload.yaml"):
+    def ready_pods():
+        pods = kubectl.get("pods", "", label=f"-l clickhouse.altinity.com/chi={chi}")["items"]
+        return {
+            pod["metadata"]["name"]: pod["metadata"]["uid"]
+            for pod in pods
+            if not pod["metadata"].get("deletionTimestamp")
+            and any(c["type"] == "Ready" and c["status"] == "True" for c in pod["status"].get("conditions", []))
+        }
+
+    with Given("Two replicas with regular Secret-backed users"):
         kubectl.apply(util.get_full_path("manifests/secret/test-011-hot-reload-secret.yaml"))
         kubectl.create_and_check(
-            manifest="manifests/chi/test-011-hot-reload.yaml",
-            check={
-                "pod_count": 2,
-                "do_not_delete": 1,
-            },
+            manifest="manifests/chi/test-011-hot-reload-before.yaml",
+            check={"pod_count": 2, "do_not_delete": 1},
         )
         wait_login("alice", "secret-value-1")
         wait_login("bob", "bob-secret")
+        original = ready_pods()
+        assert len(original) == 2, error("Expected two ready replicas before migration")
+
+    with When("Alice and Bob opt into hot reload without changing passwords"):
+        kubectl.apply_chi(util.get_full_path("manifests/chi/test-011-hot-reload.yaml"))
+
+        # StatefulSet Pod names are reused. Probe the original UIDs while the
+        # other replica rolls, before waiting for Completed can hide an outage.
+        checked_waiting_replica = False
+        deadline = time.monotonic() + 600
+        while time.monotonic() < deadline:
+            ready = ready_pods()
+            waiting = [pod for pod, uid in original.items() if ready.get(pod) == uid]
+            if not waiting and ready.keys() == original.keys():
+                break
+            for pod in waiting:
+                for user, pwd in (("bob", "bob-secret"), ("alice", "secret-value-1")):
+                    out = clickhouse.query_with_error(chi, "select 'OK'", user=user, pwd=pwd, pod=pod)
+                    if out != "OK":
+                        # A Pod can start terminating between the list and exec.
+                        assert "AUTHENTICATION_FAILED" not in out and "Code: 516" not in out, error(
+                            f"{pod} rejected {user} during migration: {out}"
+                        )
+                        assert ready_pods().get(pod) != original[pod], error(f"{pod} failed for {user}: {out}")
+                        break
+                else:
+                    if len(waiting) == 1 and not checked_waiting_replica:
+                        # Catch a premature write even if kubelet has not synced it yet.
+                        cm = kubectl.get("configmap", f"chi-{chi}-common-usersd", ok_to_fail=True)
+                        if ready_pods().get(pod) == original[pod]:
+                            xml = (cm or {}).get("data", {}).get("chop-generated-users.xml", "")
+                            assert "<alice>" in xml and "<bob>" in xml, error(
+                                f"Users disappeared from the ConfigMap still mounted by {pod}"
+                            )
+                            checked_waiting_replica = True
+            time.sleep(2)
+        else:
+            assert False, error("Timed out waiting for both original replicas to roll")
+        assert checked_waiting_replica, error("Did not verify logins on a waiting replica during rollout")
+
+        kubectl.wait_chi_status(chi, "Completed")
+        current_pods = ready_pods()
+        assert original.keys() == current_pods.keys() and all(
+            current_pods[pod] != uid for pod, uid in original.items()
+        ), error("Expected both replicas to be replaced and ready")
+        wait_login("alice", "secret-value-1")
+        wait_login("bob", "bob-secret")
         wait_login("carol", "carol-secret-1")
-        cm = kubectl.get("configmap", f"chi-{chi}-common-usersd")
+        cm = kubectl.get("configmap", f"chi-{chi}-hot-usersd")
         users_xml = (cm.get("data") or {}).get("chop-generated-users.xml", "")
         with Then("Only normal users must stay in chop-generated-users.xml"):
             assert "<carol>" in users_xml, error("normal users must stay in chop-generated-users.xml")
             assert "<alice>" not in users_xml and "<bob>" not in users_xml, error(
                 "hot-reload users must be published separately from chop-generated-users.xml"
             )
-        with And("Hot-reload users must be in hop-generated-hot-reload-users.xml"):
+        with And("Hot-reload users must be in chop-generated-hot-reload-users.xml"):
             secret = kubectl.get("secret", f"chi-{chi}-users")
             assert "chop-generated-hot-reload-users.xml" in (secret.get("data") or {}), error(
                 "hot-reload users file is missing from the CHI Secret"
@@ -4501,6 +4555,14 @@ def test_010036(self):
 
         wait_for_cluster(chi, cluster, 1, 2)
 
+        # The same recovery is checked for every database engine. A Replicated database registers its replica in
+        # Keeper itself, and unlike a table the failed CREATE is not turned into ATTACH, so a stale replica must be
+        # dropped on a peer: https://github.com/Altinity/clickhouse-operator/issues/2096
+        databases = {"Atomic": "test_036"}
+        version = clickhouse.query(chi, "SELECT value FROM system.build_options WHERE name='VERSION_INTEGER'")
+        if int(version) > 23000000:
+            databases["Replicated"] = "test_036_replicated"
+
         with And("I create replicated table with some data"):
             clickhouse.query(chi, "CREATE DATABASE IF NOT EXISTS test_036 ON CLUSTER '{cluster}'")
             create_table = """
@@ -4514,6 +4576,25 @@ def test_010036(self):
 
             clickhouse.query(chi, "CREATE DATABASE IF NOT EXISTS test_036_mem ON CLUSTER '{cluster}' Engine = Memory")
             clickhouse.query(chi, "CREATE VIEW IF NOT EXISTS test_036_mem.test_view ON CLUSTER '{cluster}' AS SELECT * from system.tables")
+
+            if "Replicated" in databases:
+                db = databases["Replicated"]
+                clickhouse.query(
+                    chi,
+                    f"CREATE DATABASE IF NOT EXISTS {db} ON CLUSTER '{{cluster}}' "
+                    f"Engine = Replicated('/clickhouse/{{installation}}/databases/{db}', '{{shard}}', '{{replica}}')",
+                )
+                # DDL of a Replicated database is replicated by the database itself, no ON CLUSTER
+                clickhouse.query(
+                    chi,
+                    f"CREATE TABLE IF NOT EXISTS {db}.test_local_036 (a UInt32) Engine = ReplicatedMergeTree PARTITION BY tuple() ORDER BY a",
+                    pod="chi-test-036-volume-re-provisioning-simple-0-1-0",
+                )
+                clickhouse.query(
+                    chi,
+                    f"INSERT INTO {db}.test_local_036 select * from numbers(10000)",
+                    pod="chi-test-036-volume-re-provisioning-simple-0-1-0",
+                )
 
         def delete_pv(volume):
             with When("Delete PV", description="delete PV on replica 0"):
@@ -4625,25 +4706,27 @@ def test_010036(self):
                     size = kubectl.get_pv_size(f"{volume}-chi-test-036-volume-re-provisioning-simple-0-0-0")
                     assert size == "1Gi", error()
 
-        def check_data_is_recovered():
-            with And("I check data on each replica"):
+        def check_database_is_recovered(db_engine):
+            db = databases[db_engine]
+            with And(f"I check {db_engine} database {db} on each replica"):
                 for replica in (0,1):
+                    pod = f"chi-test-036-volume-re-provisioning-simple-0-{replica}-0"
                     # Schema propagation from ZooKeeper after volume recovery is staged:
                     # databases come back first, then table metadata via ReplicatedMergeTree
                     # attach, then the actual data via interserver fetch from the peer.
                     # Each step needs its own poll. Budgets are linear-cap 30s × N iters.
-                    with By(f"Check that databases exist on replica {replica}"):
+                    with By(f"Check that the database exists on replica {replica}"):
                         r = "0"
                         for i in range(1, 15):
                             r = clickhouse.query(
                                 chi,
-                                pod=f"chi-test-036-volume-re-provisioning-simple-0-{replica}-0",
-                                sql="SELECT count(*) FROM system.databases where name like 'test_036%'",
+                                pod=pod,
+                                sql=f"SELECT count(*) FROM system.databases where name = '{db}' AND engine = '{db_engine}'",
                                 )
-                            if r == "2":
+                            if r == "1":
                                 break
                             retry_sleep(i, 5, f"Not ready")
-                        assert r == "2", error()
+                        assert r == "1", error()
                     with And(f"Wait for table to be registered on replica {replica}"):
                         # Gate the row-count check on system.tables visibility first:
                         # the UNKNOWN_TABLE error from clickhouse-server is structurally
@@ -4654,8 +4737,8 @@ def test_010036(self):
                         for i in range(1, 30):
                             r = clickhouse.query(
                                 chi,
-                                pod=f"chi-test-036-volume-re-provisioning-simple-0-{replica}-0",
-                                sql="SELECT count(*) FROM system.tables WHERE database='test_036' AND name='test_local_036'",
+                                pod=pod,
+                                sql=f"SELECT count(*) FROM system.tables WHERE database='{db}' AND name='test_local_036'",
                                 )
                             if r == "1":
                                 break
@@ -4666,25 +4749,67 @@ def test_010036(self):
                         for i in range(1, 30):
                             r = clickhouse.query_with_error(
                                 chi,
-                                pod=f"chi-test-036-volume-re-provisioning-simple-0-{replica}-0",
-                                sql="SELECT count(*) FROM test_036.test_local_036",
+                                pod=pod,
+                                sql=f"SELECT count(*) FROM {db}.test_local_036",
                                 )
                             if r == "10000":
                                 break
                             retry_sleep(i, 5, f"Not ready ({r})")
                         assert r == "10000", error()
-                    with And("checking view in Memory engine exists"):
-                        r = "0"
-                        for i in range(1, 15):
-                            r = clickhouse.query_with_error(
+                    if db_engine == "Replicated":
+                        with And(f"replica {replica} is registered in Keeper by the database it runs now"):
+                            # Keeper keeps host_id = <host>:<port>:<database uuid>. A stale entry carries the old UUID.
+                            uuid = clickhouse.query(chi, pod=pod, sql=f"SELECT uuid FROM system.databases WHERE name = '{db}'")
+                            host_id = clickhouse.query(
                                 chi,
-                                pod="chi-test-036-volume-re-provisioning-simple-0-0-0",
-                                sql="SELECT count(*) FROM system.tables where name = 'test_view'",
+                                pod="chi-test-036-volume-re-provisioning-simple-0-1-0",
+                                sql=f"SELECT value FROM system.zookeeper WHERE path = '/clickhouse/{chi}/databases/{db}/replicas' "
+                                    f"AND name = '0|chi-test-036-volume-re-provisioning-simple-0-{replica}'",
                                 )
-                            if r == "1":
-                                break
-                            retry_sleep(i, 5, f"Not ready ({r})")
-                        assert r == "1", error()
+                            assert uuid in host_id, error(f"host_id: {host_id}, uuid: {uuid}")
+
+        def check_data_is_recovered():
+            for db_engine in databases:
+                check_database_is_recovered(db_engine)
+            with And("checking view in Memory engine exists"):
+                for replica in (0,1):
+                    r = "0"
+                    for i in range(1, 15):
+                        r = clickhouse.query_with_error(
+                            chi,
+                            pod=f"chi-test-036-volume-re-provisioning-simple-0-{replica}-0",
+                            sql="SELECT count(*) FROM system.tables where name = 'test_view'",
+                            )
+                        if r == "1":
+                            break
+                        retry_sleep(i, 5, f"Not ready ({r})")
+                    assert r == "1", error()
+
+        def check_stale_replica_dropped_on_peer(since):
+            with Then("Stale Keeper replica of the first replica is dropped on its peer, not on the empty host"):
+                clickhouse.query(chi, "SYSTEM FLUSH LOGS ON CLUSTER 'all-sharded'")
+                out = clickhouse.query(
+                    chi,
+                    "SELECT substring(hostname, 1, locate('.', hostname)-1), query "
+                    "FROM cluster('all-sharded', system.query_log) "
+                    f"WHERE user = 'clickhouse_operator' AND event_time >= '{since}' AND type = 'QueryFinish' "
+                    "AND query LIKE 'SYSTEM DROP%REPLICA%'",
+                )
+                note(out)
+                assert any(
+                    line.startswith("chi-test-036-volume-re-provisioning-simple-0-1-0")
+                    and "chi-test-036-volume-re-provisioning-simple-0-0" in line
+                    for line in out.splitlines()
+                ), error(out)
+                assert not any(
+                    line.startswith("chi-test-036-volume-re-provisioning-simple-0-0-0") for line in out.splitlines()
+                ), error(out)
+                errors = clickhouse.query(
+                    chi,
+                    "SELECT count() FROM cluster('all-sharded', system.query_log) "
+                    f"WHERE event_time >= '{since}' AND exception_code = 253",
+                )
+                assert errors == "0", error("REPLICA_ALREADY_EXISTS during recovery")
 
         delete_sts_and_pvc("default")
         recover_volume("default", "reconcile-after-STS-and-PVC-deleted")
@@ -4695,6 +4820,7 @@ def test_010036(self):
         recover_volume("default", "reconcile-after-PVC-deleted")
         check_data_is_recovered()
         util.check_query_log(chi, ['SYSTEM DROP REPLICA'], [], since = query_log_start)
+        check_stale_replica_dropped_on_peer(query_log_start)
 
         delete_pv("default")
         recover_volume("default", "reconcile-after-PV-deleted")
@@ -4842,6 +4968,99 @@ def test_010036_1(self):
     finally:
         with Finally("I clean up"):
             delete_test_namespace()
+
+
+@TestScenario
+@Requirements(RQ_SRS_026_ClickHouseOperator_Managing_ReprovisioningVolume("1.0"))
+@Name("test_010036_2. Schema of a replica with a lost volume is not skipped when its peer rejects the operator")
+def test_010036_2(self):
+    """The schema of a rebuilt replica is read from its peers. When they reject the operator, it must not
+    record the host as migrated with no tables: the next reconcile has to create them.
+    https://github.com/Altinity/clickhouse-operator/issues/2129
+
+    1. 1 shard x 2 replicas with a replicated table and data
+    2. The peer (replica 1) rejects the queries of the operator user
+    3. Lose the volume of replica 0 and reconcile: it comes back empty, cannot read the schema from its peer
+       and must not be served by the Services
+    4. The peer accepts the operator again and reconcile again: replica 0 must get the table and the data
+    """
+    create_shell_namespace_clickhouse_template()
+
+    manifest = "manifests/chi/test-036-volume-re-provisioning-1.yaml"
+    chi = yaml_manifest.get_name(util.get_full_path(manifest))
+    cluster = "simple"
+    sts0 = f"chi-{chi}-{cluster}-0-0"
+    pvc0 = f"default-{sts0}-0"
+    pod0 = f"{sts0}-0"
+    pod1 = f"chi-{chi}-{cluster}-0-1-0"
+
+    util.require_keeper(keeper_type=self.context.keeper_type)
+
+    with Given("CHI with two replicas is created"):
+        kubectl.create_and_check(
+            manifest=manifest,
+            check={
+                "apply_templates": {current().context.clickhouse_template},
+                "pod_count": 2,
+                "do_not_delete": 1,
+            },
+        )
+        wait_for_cluster(chi, cluster, 1, 2)
+
+    with And("I create a replicated table with some data"):
+        clickhouse.query(chi, "CREATE DATABASE IF NOT EXISTS test_036 ON CLUSTER '{cluster}'")
+        create_table = """
+            CREATE TABLE IF NOT EXISTS test_036.test_local_036 ON CLUSTER '{cluster}' (a UInt32)
+            Engine = ReplicatedMergeTree('/clickhouse/{installation}/tables/{shard}/{database}/{table}', '{replica}')
+            PARTITION BY tuple()
+            ORDER BY a
+            """.replace("\r", "").replace("\n", "")
+        clickhouse.query(chi, create_table)
+        clickhouse.query(chi, "INSERT INTO test_036.test_local_036 SELECT * FROM numbers(10000)")
+
+    with When("The peer rejects the queries of the operator"):
+        # Only SELECTs are limited, so the schema cannot be read while DDL on the peer still goes through
+        # The quota lives on the peer's own volume, so replica 0 does not get it back
+        clickhouse.query(
+            chi,
+            "CREATE QUOTA IF NOT EXISTS reject_operator KEYED BY user_name "
+            "FOR INTERVAL 1 YEAR MAX query_selects = 1 TO clickhouse_operator",
+            pod=pod1,
+        )
+
+    with And("The StatefulSet and PVC of replica 0 are deleted"):
+        kubectl.launch(f"delete sts {sts0}")
+        kubectl.launch(f"delete pvc {pvc0}")
+        for i in range(1, 10):
+            if kubectl.get_count("sts", sts0) == 0 and kubectl.get_count("pvc", pvc0) == 0:
+                break
+            retry_sleep(i, 5, "StatefulSet or PVC is not deleted")
+        assert kubectl.get_count("sts", sts0) == 0, error("StatefulSet is not deleted")
+        assert kubectl.get_count("pvc", pvc0) == 0, error("PVC is not deleted")
+
+    with And("Reconcile runs while the peer rejects the operator"):
+        # Completed, or Aborted when the schema could not be read
+        kubectl.force_chi_reconcile(chi, "reconcile-peer-rejects", status=["Completed", "Aborted"])
+
+    with Then("The empty replica 0 is not served by the Services"):
+        labels = kubectl.launch(f"get pod {pod0} --show-labels", ok_to_fail=True)
+        assert "/ready=yes" not in labels, error("Empty replica is back in the Service")
+
+    with And("The peer accepts the operator again"):
+        clickhouse.query(chi, "DROP QUOTA IF EXISTS reject_operator", pod=pod1)
+
+    with And("Reconcile runs again"):
+        kubectl.force_chi_reconcile(chi, "reconcile-peer-accepts")
+        wait_for_cluster(chi, cluster, 1, 2, force_wait=True)
+
+    with Then("Replica 0 has the table and the data and is served again"):
+        r = clickhouse.query_with_error(chi, pod=pod0, sql="SELECT count(*) FROM test_036.test_local_036")
+        assert r == "10000", error()
+        labels = kubectl.launch(f"get pod {pod0} --show-labels")
+        assert "/ready=yes" in labels, error("Restored replica is not in the Service")
+
+    with Finally("I clean up"):
+        delete_test_namespace()
 
 
 @TestScenario
@@ -7018,6 +7237,109 @@ def test_010064(self):
 
 
 @TestScenario
+@Name("test_010063_1. A Keeper pod that is not Running does not empty the ZooKeeper config of the CHI")
+@Requirements(RQ_SRS_026_ClickHouseOperator_Create("1.0"))
+def test_010063_1(self):
+    """https://github.com/Altinity/clickhouse-operator/issues/2164
+    A CHI reconcile that finds one of three Keeper pods not Running (a node reboot) must keep the Keeper
+    endpoints in the host configs. An empty <zookeeper> section leaves the replicated tables readonly with
+    "No hosts passed to ZooKeeper constructor", while the CHI is Completed."""
+    create_shell_namespace_clickhouse_template()
+
+    chk = "test-063-chk"
+    chi = "test-063-keeper-ref"
+    # The last of the three Keeper pods; the other two keep the quorum
+    keeper_sts = f"chk-{chk}-keeper-0-2"
+    keeper_pod = f"{keeper_sts}-0"
+    zk_configmaps = [f"chi-{chi}-deploy-confd-default-0-{replica}" for replica in range(2)]
+
+    def zk_nodes(configmap):
+        data = kubectl.get("configmap", configmap).get("data") or {}
+        return data.get("chop-generated-zookeeper.xml", "").count("<node>")
+
+    def set_keeper_node_selector(selector):
+        kubectl.launch(f"patch statefulset {keeper_sts} --type=merge -p '{{\"spec\":{{\"template\":{{\"spec\":{{\"nodeSelector\":{selector}}}}}}}}}'")
+        # The pod keeps the spec it was created with, so it has to be recreated
+        kubectl.launch(f"delete pod {keeper_pod} --wait=false")
+
+    with Given("Operator waits a short time for the Keeper"):
+        util.apply_operator_config("manifests/chopconf/test-063-1-keeper-ready-timeout.yaml")
+
+    with And("CHK with 3 nodes is installed"):
+        kubectl.create_and_check(
+            manifest="manifests/chk/test-063-keeper-ref-chk-2.yaml",
+            kind="chk",
+            check={"pod_count": 3, "do_not_delete": 1},
+        )
+
+    with And("CHI referencing the CHK is installed"):
+        kubectl.create_and_check(
+            manifest="manifests/chi/test-063-keeper-ref.yaml",
+            check={
+                "apply_templates": {current().context.clickhouse_template},
+                "object_counts": {"statefulset": 2, "pod": 2, "service": 3},
+                "do_not_delete": 1,
+            },
+        )
+
+    with Then("Both hosts have the 3 Keeper nodes in their config"):
+        for configmap in zk_configmaps:
+            assert zk_nodes(configmap) == 3, error(f"{configmap} should list 3 Keeper nodes")
+
+    with When("One Keeper pod cannot be scheduled"):
+        set_keeper_node_selector('{"e2e-unschedulable":"true"}')
+        kubectl.wait_pod_status(keeper_pod, "Pending")
+
+    with And("CHI is reconciled while the Keeper pod is not Running"):
+        kubectl.force_chi_reconcile(chi, "keeper-pod-pending")
+
+    with Then("Both hosts still have the Keeper nodes in their config"):
+        for configmap in zk_configmaps:
+            assert zk_nodes(configmap) == 3, error(f"{configmap} lost its Keeper nodes")
+
+    with When("The Keeper pod can be scheduled again"):
+        set_keeper_node_selector("null")
+        kubectl.wait_pod_status(keeper_pod, "Running")
+
+    with Then("ClickHouse reaches Keeper from every host"):
+        for pod_name in kubectl.get_pod_names(chi):
+            out = clickhouse.query(chi, "SELECT path FROM system.zookeeper WHERE path = '/' limit 1", pod=pod_name)
+            assert out == "/", error(f"ZooKeeper should be accessible from {pod_name}")
+
+    with When("The Service of one Keeper host does not exist yet"):
+        # A new CHK creates the Services of its hosts one by one, so a CHI can find only a part of them
+        service = kubectl.get("service", f"{keeper_sts}-client")
+        for field in ("resourceVersion", "uid", "creationTimestamp", "managedFields"):
+            service["metadata"].pop(field, None)
+        service.pop("status", None)
+        kubectl.launch(f"delete service {keeper_sts}-client")
+
+    with And("CHI is reconciled without it"):
+        kubectl.force_chi_reconcile(chi, "keeper-service-missing")
+
+    with Then("Both hosts use the 2 Keeper nodes that exist"):
+        for configmap in zk_configmaps:
+            assert zk_nodes(configmap) == 2, error(f"{configmap} should list 2 Keeper nodes")
+
+    with When("The Service appears"):
+        with tempfile.NamedTemporaryFile("w", suffix=".json") as manifest:
+            json.dump(service, manifest)
+            manifest.flush()
+            kubectl.launch(f"create -f {manifest.name}")
+
+    with Then("The operator adds the node to both hosts by itself"):
+        for configmap in zk_configmaps:
+            for _ in range(30):
+                if zk_nodes(configmap) == 3:
+                    break
+                time.sleep(5)
+            assert zk_nodes(configmap) == 3, error(f"{configmap} should list 3 Keeper nodes")
+
+    with Finally("I clean up"):
+        delete_test_namespace()
+
+
+@TestScenario
 @Name("test_010065_0. Test container security context is propagated to Pod")
 @Requirements(RQ_SRS_026_ClickHouseOperator_Create("1.0"))
 def test_010065_0(self):
@@ -7994,6 +8316,8 @@ def test_010081(self):
             assert restarts == 0, error(
                 f"fresh-install replica {pod} must not be restarted, but restartCount={restarts}"
             )
+
+    wait_for_cluster(chi, cluster, 1, 2)
 
     with And("A cluster-wide Distributed table with data and a dictionary is created"):
         clickhouse.query(chi, "CREATE TABLE test_081_local ON CLUSTER '{cluster}' (a UInt32) Engine = ReplicatedMergeTree('/clickhouse/tables/{database}/{table}', '{replica}') ORDER BY a")

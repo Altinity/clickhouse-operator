@@ -67,6 +67,9 @@ type HostRuntime struct {
 	replicas            *types.Int32               `json:"-" yaml:"-"`
 	hasData             bool                       `json:"-" yaml:"-"`
 	forceReplicaCatchUp bool                       `json:"-" yaml:"-"`
+	// existedBeforeReconcile is set by the CHI worker once, before any host is reconciled,
+	// and is not changed during the pass, unlike reconcileAttributes' status.
+	existedBeforeReconcile bool `json:"-" yaml:"-"`
 
 	// CurStatefulSet is a current stateful set, fetched from k8s
 	CurStatefulSet *apps.StatefulSet `json:"-" yaml:"-" testdiff:"ignore"`
@@ -759,6 +762,22 @@ func (host *Host) SetForceReplicaCatchUp(force bool) {
 		return
 	}
 	host.Runtime.forceReplicaCatchUp = force
+}
+
+// ExistedBeforeReconcile tells whether the host existed when the current reconcile started.
+func (host *Host) ExistedBeforeReconcile() bool {
+	if host == nil {
+		return false
+	}
+	return host.Runtime.existedBeforeReconcile
+}
+
+// SetExistedBeforeReconcile records whether the host existed when the current reconcile started.
+func (host *Host) SetExistedBeforeReconcile(existed bool) {
+	if host == nil {
+		return
+	}
+	host.Runtime.existedBeforeReconcile = existed
 }
 
 func (host *Host) IsZero() bool {

@@ -53,24 +53,33 @@ func (s *ClusterSchemer) getDistributedObjectsSQLs(ctx context.Context, host *ap
 		return nil, nil, nil
 	}
 
-	// Exclude self — see the matching comment in getReplicatedObjectsSQLs.
-	peers := s.Names(interfaces.NameFQDNs, host, api.Cluster{}, true)
+	// Exclude self and peers added in this reconcile — see the matching comment in
+	// getReplicatedObjectsSQLs.
+	peers := s.existingPeers(host)
 
-	databaseNames, createDatabaseSQLs := debugCreateSQLs(
+	databaseNames, createDatabaseSQLs, err := debugCreateSQLs(
 		s.QueryUnzip2Columns(
 			ctx,
 			peers,
 			s.sqlCreateDatabaseDistributed(host.Runtime.Address.ClusterName),
 		),
 	)
-	tableNames, createTableSQLs := debugCreateSQLs(
+	if err != nil {
+		return nil, nil, err
+	}
+	tableNames, createTableSQLs, err := debugCreateSQLs(
 		s.QueryUnzipAndApplyUUIDs(
 			ctx,
 			peers,
 			s.sqlCreateTableDistributed(host.Runtime.Address.ClusterName),
 		),
 	)
-	functionNames, createFunctionSQLs := debugCreateSQLs(
+	if err != nil {
+		return nil, nil, err
+	}
+	// Functions are optional: ClickHouse versions without SQL user-defined functions
+	// reject this query, and that must not block creating databases and tables.
+	functionNames, createFunctionSQLs, _ := debugCreateSQLs(
 		s.QueryUnzip2Columns(
 			ctx,
 			peers,

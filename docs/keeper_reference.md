@@ -97,6 +97,8 @@ set automatically. No manual configuration needed.
 
 Before resolving endpoints, the operator waits for the referenced CHK's pods to be in
 `Running` phase. This handles the case where CHK and CHI are created simultaneously.
+The wait does not hold the reconcile worker: the CHI reconcile is put off and resumes when the pods are
+`Running` or when the timeout is over, and other CHIs are reconciled meanwhile.
 
 The timeout is configurable via the operator config:
 
@@ -109,8 +111,21 @@ spec:
         readyTimeout: 120  # seconds (default: 120)
 ```
 
-If the keeper pods don't become ready within the timeout, the CHI reconcile fails with
-an `ErrKeeperNotReady` error and a Kubernetes Event is emitted on the CHI resource.
+If the keeper pods don't all become ready within the timeout, the operator still resolves the keeper
+from its Services and goes on with a warning: the keeper may have quorum with one pod down. If the reference
+cannot be resolved either, the CHI reconcile is aborted with status `Aborted` and a `[KeeperUnresolved]` error, and a Kubernetes
+Event is emitted on the CHI resource. No host configuration is applied, so the hosts keep their last good ZooKeeper
+configuration. The operator retries the reconcile by itself every `readyTimeout` until the keeper resolves, and any spec
+edit or pod turning Ready retries it at once. A CHK that does not exist is reported as
+`no such ClickHouseKeeperInstallation`.
+
+A new keeper, or one being scaled up, gets the Services of its hosts one by one. A CHI that finds only a part of them uses
+that part, and the operator checks the keeper every `readyTimeout` and reconciles the CHI when more hosts appear, whatever
+`onKeeperResourceUpdate` is. A stopped or suspended CHI is not aborted for an unresolved keeper.
+
+The keeper reference must be set in the CHI itself: one that comes from a template (`useTemplates`) is not resolved,
+and a CHI that ends up with such a reference and no nodes is aborted in the same way, without retries:
+only a spec edit fixes it.
 
 ## Auto-Reconcile on Keeper Changes
 

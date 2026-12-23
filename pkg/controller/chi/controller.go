@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sanity-io/litter"
@@ -87,6 +88,14 @@ type Controller struct {
 
 	// backupConfigProblems is what is wrong with the backup configuration Secrets as last warned about
 	backupConfigProblems backupConfigProblems
+
+	// keeperRetries holds namespace/name of every CHI that has a keeper retry pending, and whether the retry has to
+	// re-enqueue the CHI whatever its status is
+	keeperRetries sync.Map
+
+	// keeperWaits holds namespace/name of every CHI whose reconcile is put off until its keepers are ready
+	keeperWaits      map[string]*keeperWait
+	keeperWaitsMutex sync.Mutex
 
 	// chiLister lists ClickHouseInstallations so a source Secret change can
 	// find the CHIs that reference it. Nil in tests that do not watch Secrets.
@@ -763,7 +772,7 @@ func (c *Controller) enqueueObject(obj queue.PriorityQueueItem) {
 		variants := len(c.queues) - api.DefaultReconcileSystemThreadsNumber
 		index = api.DefaultReconcileSystemThreadsNumber + util.HashIntoIntTopped(handle, variants)
 		switch command.Cmd {
-		case cmd_queue.ReconcileAdd, cmd_queue.ReconcilePasswordSecret:
+		case cmd_queue.ReconcileAdd, cmd_queue.ReconcilePasswordSecret, cmd_queue.ReconcileKeeperWaitOver:
 			enqueue = prepareCHIAdd(command)
 		case cmd_queue.ReconcileUpdate:
 			enqueue = prepareCHIUpdate(command)
