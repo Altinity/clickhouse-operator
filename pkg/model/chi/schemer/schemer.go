@@ -70,13 +70,28 @@ func (s *ClusterSchemer) IsHostActiveReplica(ctx context.Context, hostToRunOn, h
 	return active
 }
 
-// HostDropReplica calls SYSTEM DROP REPLICA
+// HostDropReplica calls SYSTEM DROP REPLICA and SYSTEM DROP DATABASE REPLICA
 func (s *ClusterSchemer) HostDropReplica(ctx context.Context, hostToRunOn, hostToDrop *api.Host) error {
 	replica := s.Name(interfaces.NameInstanceHostname, hostToDrop)
-	shard := hostToRunOn.Runtime.Address.ShardIndex
-	log.V(1).M(hostToRunOn).F().Info("Drop replica: %v at %v", replica, hostToRunOn.Runtime.Address.HostName)
-	return s.ExecHost(ctx, hostToRunOn, s.sqlDropReplica(shard, replica),
+	shards := s.getDatabaseReplicaShards(ctx, hostToRunOn, hostToDrop, replica)
+	log.V(1).M(hostToRunOn).F().Info("Drop replica: %v of database shards: %v at %v", replica, shards, hostToRunOn.Runtime.Address.HostName)
+	return s.ExecHost(ctx, hostToRunOn, s.sqlDropReplica(shards, replica),
 		clickhouse.NewQueryOptions().SetRetry(false).SetLogQueries(true))
+}
+
+// getDatabaseReplicaShards returns names of the shards the replica is registered under in Replicated databases.
+// The shard name is an arbitrary string in the engine definition and may differ from one database to another,
+// so ask ClickHouse for it. In case it does not know, use the value of the default {shard} macro.
+func (s *ClusterSchemer) getDatabaseReplicaShards(ctx context.Context, hostToRunOn, hostToDrop *api.Host, replica string) []string {
+	var shards []string
+	hosts := s.Names(interfaces.NameFQDNs, hostToRunOn, api.Host{}, false)
+	if err := s.queryUnzipColumns(ctx, hosts, s.sqlDatabaseReplicaShards(replica), &shards); err != nil {
+		log.V(1).M(hostToRunOn).F().Warning("Unable to get database shards of replica: %v err: %v", replica, err)
+	}
+	if len(shards) == 0 {
+		return []string{hostToDrop.Runtime.Address.ShardName}
+	}
+	return shards
 }
 
 // createTablesSQLs makes all SQL for migrating tables
