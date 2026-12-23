@@ -247,19 +247,29 @@ func (w *worker) finalizeCR(
 		// action plan diffing against a spec that was never applied.
 		w.a.V(1).M(cr).F().Info("CR normalize aborted - persist the abort, skip completion bookkeeping")
 		// A refused spec is a finished verdict for its generation, as in the abort of the main reconcile.
-		cr.EnsureStatus().SetObservedGeneration(obj.GetGeneration())
+		// The verdict comes from the re-read CR, which may be newer than obj.
+		cr.EnsureStatus().SetObservedGeneration(cr.GetGeneration())
 		return true, w.c.updateCRObjectStatus(ctx, cr, updateStatusOpts)
 	}
 
 	// cr is re-read from the cluster and may carry a newer generation than the one rolled out.
-	return false, w.persistReconcileCompleted(ctx, cr, obj.GetGeneration())
+	reconciled, _ := obj.(*apiChk.ClickHouseKeeperInstallation)
+	return false, w.persistReconcileCompleted(ctx, cr, reconciled)
 }
 
 // persistReconcileCompleted stamps the completion bookkeeping onto cr and writes it. The status
 // write is reported rather than discarded: a completion the operator failed to persist must not
 // be announced as one.
-func (w *worker) persistReconcileCompleted(ctx context.Context, cr *apiChk.ClickHouseKeeperInstallation, generation int64) error {
-	cr.SetAncestor(cr.GetTarget())
+func (w *worker) persistReconcileCompleted(ctx context.Context, cr, reconciled *apiChk.ClickHouseKeeperInstallation) error {
+	generation := cr.GetGeneration()
+	ancestor := cr.GetTarget()
+	if reconciled != nil && reconciled.GetGeneration() != cr.GetGeneration() {
+		// The spec moved on while the reconcile ran. The ancestor is what was rolled out: with the
+		// newer spec as ancestor, the reconcile of that spec would find nothing to do and never apply it.
+		generation = reconciled.GetGeneration()
+		ancestor = reconciled.GetTarget()
+	}
+	cr.SetAncestor(ancestor)
 	cr.SetTarget(nil)
 	cr.EnsureStatus().ReconcileComplete()
 	cr.EnsureStatus().SetObservedGeneration(generation)
@@ -353,10 +363,11 @@ func (w *worker) markReconcileCompletedUnsuccessfully(ctx context.Context, cr *a
 	switch {
 	case err == nil:
 		cr.EnsureStatus().ReconcileComplete()
+		cr.EnsureStatus().SetObservedGeneration(cr.GetGeneration())
 	case errors.Is(err, common.ErrCRUDAbort):
 		cr.EnsureStatus().ReconcileAbort()
+		cr.EnsureStatus().SetObservedGeneration(cr.GetGeneration())
 	}
-	cr.EnsureStatus().SetObservedGeneration(cr.GetGeneration())
 	w.c.updateCRObjectStatus(ctx, cr, types.UpdateStatusOptions{
 		CopyStatusOptions: types.CopyStatusOptions{
 			CopyStatusFieldGroup: types.CopyStatusFieldGroup{

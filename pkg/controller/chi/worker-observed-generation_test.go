@@ -53,3 +53,44 @@ func TestFinalizeCRStampsObservedGenerationOnAbort(t *testing.T) {
 	require.Equal(t, api.StatusAborted, got.EnsureStatus().GetStatus())
 	require.EqualValues(t, 3, got.EnsureStatus().GetObservedGeneration())
 }
+
+// The abort found by finalizeCR's re-read is the verdict for the re-read generation, not for the one the
+// reconcile started from
+func TestFinalizeCRStampsReReadGenerationOnAbort(t *testing.T) {
+	setKeeperReadyTimeout(t, 3600)
+
+	live := newKeeperCHI(api.StatusCompleted)
+	live.Generation = 4
+	live.EnsureStatus().SetObservedGeneration(2)
+	reconciled := live.DeepCopy()
+	reconciled.Generation = 3
+
+	kubeClient, chopClient := kubeFake.NewSimpleClientset(), chopFake.NewSimpleClientset(live)
+	namer := managers.NewNameManager(managers.NameManagerTypeClickHouse)
+	kube := chiKube.NewAdapter(kubeClient, chopClient, namer)
+	c := &Controller{kubeClient: kubeClient, namer: namer, kube: kube, ctrlLabeler: ctrlLabeler.New(kube)}
+	w := c.newWorker(nil, true)
+
+	w.finalizeReconcileAndMarkCompleted(context.Background(), reconciled)
+
+	got, err := chopClient.ClickhouseV1().ClickHouseInstallations(live.Namespace).Get(context.Background(), live.Name, meta.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, api.StatusAborted, got.EnsureStatus().GetStatus())
+	require.EqualValues(t, 4, got.EnsureStatus().GetObservedGeneration())
+}
+
+// When the spec moved on during the reconcile, the completed spec is the one rolled out. With the newer
+// spec as ancestor, the reconcile of that spec would find nothing to do and never apply it.
+func TestCompletedAncestorKeepsRolledOutSpec(t *testing.T) {
+	rolledOut := &api.ClickHouseInstallation{ObjectMeta: meta.ObjectMeta{Name: "rolled-out"}}
+	newer := &api.ClickHouseInstallation{ObjectMeta: meta.ObjectMeta{Name: "newer"}}
+
+	reconciled := &api.ClickHouseInstallation{ObjectMeta: meta.ObjectMeta{Generation: 3}}
+	reconciled.SetTarget(rolledOut)
+	reread := &api.ClickHouseInstallation{ObjectMeta: meta.ObjectMeta{Generation: 4}}
+	reread.SetTarget(newer)
+	require.Same(t, rolledOut, completedAncestor(reconciled, reread))
+
+	reread.Generation = 3
+	require.Same(t, newer, completedAncestor(reconciled, reread))
+}

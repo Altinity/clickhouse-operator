@@ -75,7 +75,7 @@ func TestPersistReconcileCompleted(t *testing.T) {
 	statusWriter := &fakeCRStatusWriter{}
 	w := newStatusTestWorker(statusWriter)
 
-	if err := w.persistReconcileCompleted(context.Background(), cr, cr.GetGeneration()); err != nil {
+	if err := w.persistReconcileCompleted(context.Background(), cr, cr); err != nil {
 		t.Fatalf("persistReconcileCompleted() error = %v", err)
 	}
 
@@ -106,8 +106,33 @@ func TestPersistReconcileCompletedReturnsStatusUpdateError(t *testing.T) {
 	w := newStatusTestWorker(statusWriter)
 	cr := &apiChk.ClickHouseKeeperInstallation{Status: &apiChk.Status{TaskID: "task-1"}}
 
-	if err := w.persistReconcileCompleted(context.Background(), cr, cr.GetGeneration()); !errors.Is(err, wantErr) {
+	if err := w.persistReconcileCompleted(context.Background(), cr, cr); !errors.Is(err, wantErr) {
 		t.Fatalf("persistReconcileCompleted() error = %v, want %v", err, wantErr)
+	}
+}
+
+// When the spec moved on during the reconcile, the completed spec and generation are the ones rolled out
+func TestPersistReconcileCompletedKeepsRolledOutSpec(t *testing.T) {
+	rolledOut := &apiChk.ClickHouseKeeperInstallation{ObjectMeta: meta.ObjectMeta{Name: "rolled-out"}}
+	newer := &apiChk.ClickHouseKeeperInstallation{ObjectMeta: meta.ObjectMeta{Name: "newer"}}
+	reconciled := &apiChk.ClickHouseKeeperInstallation{
+		ObjectMeta: meta.ObjectMeta{Generation: 3},
+		Status:     &apiChk.Status{NormalizedCR: rolledOut},
+	}
+	cr := &apiChk.ClickHouseKeeperInstallation{
+		ObjectMeta: meta.ObjectMeta{Generation: 4},
+		Status:     &apiChk.Status{TaskID: "task-1", NormalizedCR: newer},
+	}
+	w := newStatusTestWorker(&fakeCRStatusWriter{})
+
+	if err := w.persistReconcileCompleted(context.Background(), cr, reconciled); err != nil {
+		t.Fatalf("persistReconcileCompleted() error = %v", err)
+	}
+	if cr.GetAncestorT() != rolledOut {
+		t.Fatal("the newer spec, never rolled out, was recorded as completed")
+	}
+	if got := cr.EnsureStatus().GetObservedGeneration(); got != 3 {
+		t.Fatalf("observedGeneration = %d, want 3", got)
 	}
 }
 
