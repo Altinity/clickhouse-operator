@@ -18,6 +18,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 * **Operator now supports configurable localhost host aliases.** Set `pod.localhostHostAlias: "no"` to omit the default `127.0.0.1` alias for policies such as Gatekeeper, or enable `pod.localhostHostAliasIPv6: "yes"` to add an `::1` alias (both defaults unchanged). **Caution:** disabling the IPv4 alias can break local replica detection if DNS is unavailable at startup or the host Service is not headless, affecting `prefer_localhost_replica` and parallel replicas queries. Changing either setting restarts pods. See [docs](docs/operator_configuration.md#pod). by [@HighWatersDev](https://github.com/HighWatersDev) and [@Slach](https://github.com/Slach) in [#1895](https://github.com/Altinity/clickhouse-operator/pull/1895)
 
+### Changed
+
+* **Keeper resolution makes fewer Kubernetes API requests for multi-cluster CHIs.** The operator reads a shared Keeper reference once per reconcile instead of repeating the CHK and Service lookups for every cluster that inherits it. by [@Slach](https://github.com/Slach) in [#2233](https://github.com/Altinity/clickhouse-operator/pull/2233)
+
 ### Fixed
 
 * **Lost-volume recovery now drops stale replica metadata through a healthy peer.** When the first replica in a shard loses its volume, the operator runs `SYSTEM DROP REPLICA` on another replica in the shard instead of the empty or unavailable host, allowing replicated databases and tables to be recreated correctly. by [@Tyagiquamar](https://github.com/Tyagiquamar) in [#2112](https://github.com/Altinity/clickhouse-operator/pull/2112). Fixes [#2096](https://github.com/Altinity/clickhouse-operator/issues/2096)
@@ -36,7 +40,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 * **Users stay available while Pods roll onto hot-reloaded passwords.** Enabling `hotReload` on the first user no longer removes that user from the users configuration of replicas that have not been replaced yet. Pods that project the hot-reload Secret now mount a separate `chi-<chi>-hot-usersd` ConfigMap, and the inactive users ConfigMap is removed once no Pod mounts it. **Upgrade note:** CHIs that already use `hotReload` get a one-time rolling restart after upgrading the operator, because their Pod template switches to the new ConfigMap. by [@alex-zaitsev](https://github.com/alex-zaitsev) in [#2207](https://github.com/Altinity/clickhouse-operator/pull/2207). Fixes [#2194](https://github.com/Altinity/clickhouse-operator/issues/2194)
 
+* **CHI now keeps its ZooKeeper configuration when a referenced Keeper is unavailable.** Keeper readiness waits no longer block reconciliation of other CHIs. If a Keeper cannot be resolved, the CHI aborts instead of applying an empty ZooKeeper configuration, preserves its last working settings, and retries automatically; partially available Keeper ensembles can still be used. by [@alex-zaitsev](https://github.com/alex-zaitsev) in [#2212](https://github.com/Altinity/clickhouse-operator/pull/2212). Fixes [#2164](https://github.com/Altinity/clickhouse-operator/issues/2164)
+
 * **Metrics exporter queries now set `max_execution_time = 30`.** A scrape query that ClickHouse keeps running after the exporter has stopped waiting is stopped by the server within 30 seconds. by [@alex-zaitsev](https://github.com/alex-zaitsev) in [#2217](https://github.com/Altinity/clickhouse-operator/pull/2217)
+
+* **Keeper action plans are now preserved in CHK status.** The ClickHouseKeeperInstallation CRD schema includes `status.actionPlan`, so Kubernetes no longer drops this field from status updates. by [@loglapa](https://github.com/loglapa) in [#2224](https://github.com/Altinity/clickhouse-operator/pull/2224). Fixes [#2221](https://github.com/Altinity/clickhouse-operator/issues/2221)
+
+* **Prometheus now detects unexpected local ClickHouse backups.** Fixed the metric names in the `ClickHouseBackupLocalBackupUnexpectedPresent` alert rule, which previously could not fire for retained or excessive local backups. by [@Bungic](https://github.com/Bungic) in [#2235](https://github.com/Altinity/clickhouse-operator/pull/2235)
 
 ### Security
 
