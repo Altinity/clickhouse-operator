@@ -72,3 +72,16 @@ func (d *PVCDeleter) HostCanDeleteAllPVCs(host *api.Host) bool {
 
 	return canDeleteAllPVCs
 }
+
+// IsPVCUsed checks whether the PVC is made for one of the hosts the CR has
+func IsPVCUsed(cr api.ICustomResource, namer iNamer, pvcName string) (used bool) {
+	cr.WalkHosts(func(host *api.Host) error {
+		host.WalkVolumeMounts(api.DesiredStatefulSet, func(volumeMount *core.VolumeMount) {
+			if template, ok := GetVolumeClaimTemplate(host, volumeMount); ok {
+				used = used || (pvcName == namer.Name(interfaces.NamePVCNameByVolumeClaimTemplate, host, template))
+			}
+		})
+		return nil
+	})
+	return used
+}

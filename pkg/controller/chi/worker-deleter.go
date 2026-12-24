@@ -35,6 +35,7 @@ import (
 	"github.com/altinity/clickhouse-operator/pkg/model"
 	chiLabeler "github.com/altinity/clickhouse-operator/pkg/model/chi/tags/labeler"
 	"github.com/altinity/clickhouse-operator/pkg/model/common/normalizer"
+	"github.com/altinity/clickhouse-operator/pkg/model/common/volume"
 	"github.com/altinity/clickhouse-operator/pkg/util"
 )
 
@@ -138,6 +139,11 @@ func (w *worker) purgePVC(
 	reconcileFailedObjs *model.Registry,
 	m meta.Object,
 ) {
+	// The StatefulSet may have created it after the PVCs were reconciled, so it is not registered. Such a PVC
+	// has no reclaim policy label either, which reads as Delete.
+	if volume.IsPVCUsed(cr, w.c.namer, m.GetName()) {
+		return
+	}
 	if shouldPurgePVC(cr, reconcileFailedObjs, m) {
 		if chiLabeler.New(nil).GetReclaimPolicy(m) == api.PVCReclaimPolicyDelete {
 			w.a.V(1).M(m).F().Info("Delete PVC: %s", util.NamespaceNameString(m))
