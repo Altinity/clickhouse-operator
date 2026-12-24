@@ -1,4 +1,7 @@
 {{- if .Values.crdHook.enabled }}
+{{- if (.Values.crds | default dict).templated }}
+{{- fail "crds.templated requires crdHook.enabled=false" }}
+{{- end }}
 apiVersion: batch/v1
 kind: Job
 metadata:

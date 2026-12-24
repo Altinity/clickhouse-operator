@@ -283,6 +283,60 @@ else
 fi
 
 echo
+echo "templated CRDs"
+for hook in true false; do
+    if output="$(render --set crdHook.enabled="${hook}")" && ! grep -q '^kind: CustomResourceDefinition$' <<<"${output}"; then
+        report "no templated CRDs with crdHook.enabled=${hook}" yes
+    else
+        report "no templated CRDs with crdHook.enabled=${hook}" no
+    fi
+done
+if conflict="$(render --set crds.templated=true)" || ! grep -qF "crds.templated requires crdHook.enabled=false" <<<"${conflict}"; then
+    report "templated CRDs reject the active hook" no "expected a crdHook.enabled conflict"
+else
+    report "templated CRDs reject the active hook" yes
+fi
+
+CRDS_ON=(--set crds.templated=true --set crdHook.enabled=false)
+expect_count "one templated CRD per file" CustomResourceDefinition "${crd_count}" "${CRDS_ON[@]}"
+# Compare full objects, including the original version labels and schemas, independent of key and document order.
+crd_values=(--set crds.labels.team=data --set 'crds.labels.clickhouse\.altinity\.com/chop=custom' --set 'crds.annotations.example\.com/owner=analytics'
+            --set 'crds.annotations.helm\.sh/resource-policy=delete')
+for tool in yq jq; do
+    command -v "${tool}" >/dev/null || { echo "Missing ${tool} for CRD comparison" >&2; exit 1; }
+done
+expected_crds="$(set -o pipefail; yq e -o=json '.' "${CHART}"/crds/*.yaml | jq -Sc '
+    .metadata.labels.team = "data" |
+    .metadata.labels."clickhouse.altinity.com/chop" = "custom" |
+    .metadata.annotations."example.com/owner" = "analytics" |
+    .metadata.annotations."helm.sh/resource-policy" = "keep"' | sort)" || exit 1
+check_crds() {
+    local name="$1" output actual
+    shift
+    if output="$(helm template "${RELEASE}" "$@" "${crd_values[@]}" --show-only templates/crds.yaml)" &&
+        actual="$(set -o pipefail; yq e -o=json '.' - <<<"${output}" | jq -Sc . | sort)" &&
+        [[ -n "${expected_crds}" && "${expected_crds}" == "${actual}" ]]; then
+        report "${name}" yes
+    else
+        report "${name}" no
+    fi
+}
+check_crds "preserve CRD schemas and enforce keep with custom metadata" "${CHART}" "${CRDS_ON[@]}" --set commonLabels.unrelated=ignored
+standalone="$(mktemp -d)"
+mkdir -p "${standalone}/templates" "${standalone}/files"
+cp "${CHART}/Chart.yaml" "${standalone}/"
+cp "${CHART}/templates/crds.yaml" "${standalone}/templates/"
+if missing="$(helm template "${RELEASE}" "${standalone}" --set crds.templated=true 2>&1)" ||
+    ! grep -qF "crds.templated requires CRD manifests" <<<"${missing}"; then
+    report "reject missing CRD manifests" no
+else
+    report "reject missing CRD manifests" yes
+fi
+cp -R "${CHART}/crds" "${standalone}/files/"
+check_crds "render the same CRDs in a standalone chart" "${standalone}" --set crds.templated=true
+rm -rf "${standalone}"
+
+echo
 echo "schema"
 if helm template "${RELEASE}" "${CHART}" -n "${NS}" --set serviceMonitor.keeperMetrics.enabled=notabool >/dev/null 2>&1; then
     report "values.schema.json rejects a wrong type" no "notabool was accepted for a boolean"

@@ -10,7 +10,7 @@ The ClickHouse Operator creates, configures and manages ClickHouse clusters runn
 
 CRDs are automatically installed and updated during `helm install` and `helm upgrade` using pre-install/pre-upgrade hooks (enabled by default).
 
-To disable automatic CRD updates, set `crdHook.enabled: false` in values.yaml. When disabled, CRDs must be installed manually:
+With `crdHook.enabled: false`, use `crds.templated: true` and `--skip-crds` to manage CRDs as release resources, or apply them manually:
 ```bash
   kubectl apply -f https://github.com/Altinity/clickhouse-operator/raw/master/deploy/helm/clickhouse-operator/crds/CustomResourceDefinition-clickhouseinstallations.clickhouse.altinity.com.yaml
   kubectl apply -f https://github.com/Altinity/clickhouse-operator/raw/master/deploy/helm/clickhouse-operator/crds/CustomResourceDefinition-clickhouseinstallationtemplates.clickhouse.altinity.com.yaml
@@ -44,6 +44,39 @@ This chart includes automatic CRD installation and update functionality using He
 - **Server-Side Apply**: Uses kubectl with `--server-side` flag for better conflict resolution
 - **Configurable**: Can be disabled via `crdHook.enabled: false` in values.yaml
 
+### Manage CRDs as Helm release resources
+
+Save these settings in `crd-values.yaml` to have Helm upgrade the CRDs and apply custom metadata.
+
+```yaml
+crdHook:
+  enabled: false
+crds:
+  templated: true
+  labels:
+    team: data
+  annotations:
+    example.com/owner: analytics
+```
+
+Run this command from the repository root. Use `--skip-crds` to avoid creating each CRD twice.
+
+```bash
+helm upgrade --install chop ./deploy/helm/clickhouse-operator --skip-crds -f crd-values.yaml
+```
+
+For a separate CRD-only chart, copy `templates/crds.yaml` into its `templates/` directory and
+the static YAML files into `files/crds/`. This keeps Helm from installing the static files separately.
+Set `crds.templated: true` in that chart and supply the same labels and annotations as above.
+
+Use the same settings on subsequent upgrades. The chart rejects enabling both the hook and templated CRDs.
+Only `crds.labels` and `crds.annotations` customize CRD metadata. Matching keys override the source values,
+except that `helm.sh/resource-policy: keep` is enforced so uninstall retains the CRDs and their custom resources.
+
+Before adopting existing cluster-wide CRDs, verify that no other release manages them. Set the label
+`app.kubernetes.io/managed-by: Helm` and the annotations `meta.helm.sh/release-name` and
+`meta.helm.sh/release-namespace` to match the target release, or use Helm 4's `--take-ownership`.
+
 ### Manual CRD Management
 
 If you prefer to manage CRDs manually or have disabled the automatic hooks, you can apply CRDs using kubectl:
@@ -65,6 +98,10 @@ kubectl apply -f https://github.com/Altinity/clickhouse-operator/raw/master/depl
 - The hook requires cluster-level permissions for `apiextensions.k8s.io/customresourcedefinitions`
 
 **CRDs Not Updating**
+
+In templated mode, check that `crds.templated` is enabled, the hook is disabled and Helm owns the CRDs.
+No hook Job runs in this mode. For hook-based installs, follow these steps:
+
 - Check if `crdHook.enabled` is set to `true` in your values
 - Verify the hook Job ran successfully: `kubectl get jobs -n <namespace> | grep crd-install`
 - Check Job logs: `kubectl logs -n <namespace> job/<release-name>-crd-install`
@@ -87,7 +124,7 @@ crdHook:
 | crdHook.affinity | object | `{}` | affinity for CRD installation job |
 | crdHook.annotations | object | `{}` | additional annotations for CRD installation job |
 | crdHook.containerSecurityContext | object | `{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}}` | container security context for CRD installation job check `kubectl explain pod.spec.containers.securityContext` for details |
-| crdHook.enabled | bool | `true` | enable automatic CRD installation/update via pre-install/pre-upgrade hooks when disabled, CRDs must be installed manually using kubectl apply |
+| crdHook.enabled | bool | `true` | enable automatic CRD installation/update via pre-install/pre-upgrade hooks |
 | crdHook.image.pullPolicy | string | `"IfNotPresent"` | image pull policy for CRD installation job |
 | crdHook.image.repository | string | `"registry.k8s.io/kubectl"` | image repository for CRD installation job |
 | crdHook.image.tag | string | `"v1.36.3"` | image tag for CRD installation job. registry.k8s.io/kubectl publishes no `latest` tag, so this must name an explicit version |
@@ -97,6 +134,9 @@ crdHook:
 | crdHook.podSecurityContext | object | `{"runAsGroup":65534,"runAsNonRoot":true,"runAsUser":65534,"seccompProfile":{"type":"RuntimeDefault"}}` | pod-level security context for CRD installation job required by some admission policies (e.g. Kyverno `restrict-seccomp-strict`) check `kubectl explain pod.spec.securityContext` for details. The default meets the restricted Pod Security Standard, so the pre-install hook is not rejected in a namespace that enforces it. The kubectl image runs as root by default; it only talks to the API server, so it runs as uid/gid 65534 here. Set a key to `null` to drop that default. On OpenShift, set `runAsUser` and `runAsGroup` to `null` so the restricted-v2 SCC can assign a uid from the namespace range. |
 | crdHook.resources | object | `{}` | resource limits and requests for CRD installation job |
 | crdHook.tolerations | list | `[]` | tolerations for CRD installation job |
+| crds.annotations | object | `{}` | annotations for templated CRDs (helm.sh/resource-policy is always keep) |
+| crds.labels | object | `{}` | labels for templated CRDs |
+| crds.templated | bool | `false` | render CRDs as release resources when the CRD hook is disabled |
 | dashboards.additionalLabels | object | `{"grafana_dashboard":""}` | labels to add to a secret with dashboards |
 | dashboards.annotations | object | `{"grafana_folder":"clickhouse-operator"}` | annotations to add to a secret with dashboards |
 | dashboards.annotations.grafana_folder | string | `"clickhouse-operator"` | folder where will place dashboards, requires define values in official grafana helm chart sidecar.dashboards.folderAnnotation: grafana_folder |
