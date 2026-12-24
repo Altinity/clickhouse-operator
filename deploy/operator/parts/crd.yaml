@@ -2346,7 +2346,7 @@ spec:
                           # union, so we use x-kubernetes-preserve-unknown-fields: true as
                           # the documented escape hatch (k8s apiextensions.k8s.io/v1).
                           x-kubernetes-preserve-unknown-fields: true
-                          description: "Automatically detect the local availability zone"
+                          description: "Ask ZooKeeper nodes for their availability zones (ClickHouse 24.7+)"
                         zookeeper_load_balancing:
                           type: string
                           description: "Load balancing algorithm for ZooKeeper endpoints"
@@ -2548,7 +2548,7 @@ spec:
                                 # union, so we use x-kubernetes-preserve-unknown-fields: true as
                                 # the documented escape hatch (k8s apiextensions.k8s.io/v1).
                                 x-kubernetes-preserve-unknown-fields: true
-                                description: "Automatically detect the local availability zone"
+                                description: "Ask ZooKeeper nodes for their availability zones (ClickHouse 24.7+)"
                               zookeeper_load_balancing:
                                 type: string
                                 description: "Load balancing algorithm for ZooKeeper endpoints"
@@ -6743,7 +6743,7 @@ spec:
                           # union, so we use x-kubernetes-preserve-unknown-fields: true as
                           # the documented escape hatch (k8s apiextensions.k8s.io/v1).
                           x-kubernetes-preserve-unknown-fields: true
-                          description: "Automatically detect the local availability zone"
+                          description: "Ask ZooKeeper nodes for their availability zones (ClickHouse 24.7+)"
                         zookeeper_load_balancing:
                           type: string
                           description: "Load balancing algorithm for ZooKeeper endpoints"
@@ -6945,7 +6945,7 @@ spec:
                                 # union, so we use x-kubernetes-preserve-unknown-fields: true as
                                 # the documented escape hatch (k8s apiextensions.k8s.io/v1).
                                 x-kubernetes-preserve-unknown-fields: true
-                                description: "Automatically detect the local availability zone"
+                                description: "Ask ZooKeeper nodes for their availability zones (ClickHouse 24.7+)"
                               zookeeper_load_balancing:
                                 type: string
                                 description: "Load balancing algorithm for ZooKeeper endpoints"

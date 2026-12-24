@@ -51,7 +51,7 @@ type ZookeeperConfig struct {
 	UseCompression *types.StringBool `json:"use_compression,omitempty" yaml:"use_compression,omitempty"`
 	// PreferLocalAvailabilityZone prefers endpoints in the local availability zone.
 	PreferLocalAvailabilityZone *types.StringBool `json:"prefer_local_availability_zone,omitempty" yaml:"prefer_local_availability_zone,omitempty"`
-	// AvailabilityZoneAutodetect enables automatic detection of the local availability zone.
+	// AvailabilityZoneAutodetect asks ZooKeeper nodes for their availability zones (ClickHouse 24.7+).
 	AvailabilityZoneAutodetect *types.StringBool `json:"availability_zone_autodetect,omitempty" yaml:"availability_zone_autodetect,omitempty"`
 	// ZookeeperLoadBalancing selects how ClickHouse chooses a ZooKeeper endpoint.
 	ZookeeperLoadBalancing string `json:"zookeeper_load_balancing,omitempty" yaml:"zookeeper_load_balancing,omitempty"`

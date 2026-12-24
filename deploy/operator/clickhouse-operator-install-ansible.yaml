@@ -1043,7 +1043,7 @@ spec:
                           description: "Prefer ZooKeeper endpoints in the local availability zone"
                         availability_zone_autodetect:
                           <<: *TypeStringBool
-                          description: "Automatically detect the local availability zone"
+                          description: "Ask ZooKeeper nodes for their availability zones (ClickHouse 24.7+)"
                         zookeeper_load_balancing:
                           type: string
                           description: "Load balancing algorithm for ZooKeeper endpoints"
@@ -3011,7 +3011,7 @@ spec:
                           description: "Prefer ZooKeeper endpoints in the local availability zone"
                         availability_zone_autodetect:
                           <<: *TypeStringBool
-                          description: "Automatically detect the local availability zone"
+                          description: "Ask ZooKeeper nodes for their availability zones (ClickHouse 24.7+)"
                         zookeeper_load_balancing:
                           type: string
                           description: "Load balancing algorithm for ZooKeeper endpoints"
