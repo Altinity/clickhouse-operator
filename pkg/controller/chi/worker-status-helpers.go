@@ -385,11 +385,14 @@ func (w *worker) markGenerationObserved(ctx context.Context, raw *api.ClickHouse
 	}
 	cr := raw.DeepCopy()
 	cr.EnsureStatus().SetObservedGeneration(raw.GetGeneration())
-	_ = w.c.updateCRObjectStatus(ctx, cr, types.UpdateStatusOptions{
+	err := w.c.updateCRObjectStatus(ctx, cr, types.UpdateStatusOptions{
 		CopyStatusOptions: types.CopyStatusOptions{
 			CopyStatusField: types.CopyStatusField{
 				Copy: types.Status{ObservedGeneration: true},
 			},
 		},
 	})
+	if err != nil {
+		w.a.V(1).M(cr).F().Error("Unable to record observedGeneration %d: %v", raw.GetGeneration(), err)
+	}
 }

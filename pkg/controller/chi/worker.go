@@ -482,7 +482,7 @@ func (w *worker) finalizeCR(
 	}
 	if aborted {
 		// A refused spec is a finished verdict for its generation, as in the abort of the main reconcile.
-		chi.EnsureStatus().SetObservedGeneration(obj.GetGeneration())
+		chi.EnsureStatus().SetObservedGeneration(chi.GetGeneration())
 	}
 	saveErr := w.c.updateCRObjectStatus(ctx, chi, updateStatusOpts)
 	if keeperAborted {
@@ -598,7 +598,7 @@ func (w *worker) finalizeReconcileAndMarkCompleted(ctx context.Context, _cr *api
 		},
 		func(c *api.ClickHouseInstallation) {
 			keeperNodesPublished = sameKeeperNodes(_cr, c)
-			c.SetAncestor(c.GetTarget())
+			c.SetAncestor(completedAncestor(_cr, c))
 			c.SetTarget(nil)
 			c.EnsureStatus().ReconcileComplete()
 			// c is re-read from the cluster and may carry a newer generation than the one rolled out.
@@ -632,6 +632,16 @@ func (w *worker) finalizeReconcileAndMarkCompleted(ctx context.Context, _cr *api
 		Info("reconcile completed successfully, task id: %s", _cr.GetSpecT().GetTaskID())
 }
 
+// completedAncestor returns the spec to record as completed. reread is the CR finalizeCR re-read from the
+// cluster. When the spec moved on while the reconcile ran, its target is the newer spec, which was never
+// rolled out: as the ancestor it would leave the reconcile of that spec with nothing to do.
+func completedAncestor(reconciled, reread *api.ClickHouseInstallation) *api.ClickHouseInstallation {
+	if reconciled.GetGeneration() != reread.GetGeneration() {
+		return reconciled.GetTarget()
+	}
+	return reread.GetTarget()
+}
+
 func (w *worker) markReconcileCompletedUnsuccessfully(ctx context.Context, cr *api.ClickHouseInstallation, err error) {
 	if util.IsContextDone(ctx) {
 		log.V(1).Info("Reconcile is aborted. cr: %s ", cr.GetName())
@@ -641,10 +651,11 @@ func (w *worker) markReconcileCompletedUnsuccessfully(ctx context.Context, cr *a
 	switch {
 	case err == nil:
 		cr.EnsureStatus().ReconcileComplete()
+		cr.EnsureStatus().SetObservedGeneration(cr.GetGeneration())
 	case errors.Is(err, common.ErrCRUDAbort):
 		cr.EnsureStatus().ReconcileAbort()
+		cr.EnsureStatus().SetObservedGeneration(cr.GetGeneration())
 	}
-	cr.EnsureStatus().SetObservedGeneration(cr.GetGeneration())
 	w.c.updateCRObjectStatus(ctx, cr, types.UpdateStatusOptions{
 		CopyStatusOptions: types.CopyStatusOptions{
 			CopyStatusFieldGroup: types.CopyStatusFieldGroup{
