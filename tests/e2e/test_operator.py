@@ -10979,6 +10979,22 @@ def test_020000(self):
             assert kubectl.get_count('sts', label = label) == 1
             assert kubectl.get_count('pod', label = label) == 1
 
+    def wait_chk_observed_status(expected_status):
+        generation = kubectl.get("chk", chk)["metadata"]["generation"]
+
+        def check():
+            cr = kubectl.get("chk", chk)
+            status = cr.get("status", {})
+            assert cr["metadata"]["generation"] == generation, error(f"{chk}: generation changed")
+            assert status.get("status") == expected_status, error(
+                f"{chk}: status {status.get('status')}, expected {expected_status}"
+            )
+            assert status.get("observedGeneration") == generation, error(
+                f"{chk}: observedGeneration {status.get('observedGeneration')}, expected {generation}"
+            )
+
+        retry_for(600, 2, f"{chk}: waiting for {expected_status} at generation {generation}", check)
+
     with When("Suspend CHK"):
         cmd = f'patch chk {chk} --type=\'json\' --patch=\'[{{"op":"add","path":"/spec/suspend","value":"yes"}}]\''
         kubectl.launch(cmd)
@@ -10986,8 +11002,7 @@ def test_020000(self):
         with Then("Stop CHK one more time"):
             cmd = f'patch chk {chk} --type=\'json\' --patch=\'[{{"op":"replace","path":"/spec/stop","value":"yes"}}]\''
             kubectl.launch(cmd)
-            time.sleep(15) # wait in case there was some sync issue
-            kubectl.wait_chk_status(chk, "Completed")
+            wait_chk_observed_status("Aborted")
             with Then("Stop should be ignored. Both STS and Pod should be up"):
                 label = f"-l clickhouse-keeper.altinity.com/chk={chk}"
                 assert kubectl.get_count('sts', label = label) == 1
@@ -10998,13 +11013,7 @@ def test_020000(self):
         kubectl.launch(cmd)
 
         with Then("Reconcile should trigger"):
-            # Do NOT wait on InProgress: when unsuspending a CHK whose stop=yes
-            # was set during suspend, the rebuilt ActionPlan can produce no diff
-            # vs the persisted ancestor → operator logs "No reconcile work" and
-            # status never transitions to InProgress. Waiting for the eventual
-            # Completed state is sufficient; the post-condition (pod count) is
-            # what actually matters for this test.
-            kubectl.wait_chk_status(chk, "Completed")
+            wait_chk_observed_status("Completed")
 
         with Then("And CHK should be stopped"):
             label = f"-l clickhouse-keeper.altinity.com/chk={chk}"
