@@ -183,7 +183,11 @@ func (w *worker) reconcileCR(ctx context.Context, old, new *apiChk.ClickHouseKee
 	return nil
 }
 
+// buildCR returns the normalized CR. It is built from a copy: normalization shares the shards and replicas of its
+// source with the result and links them to it, which would leave the CR given with a reference cycle.
 func (w *worker) buildCR(ctx context.Context, _cr *apiChk.ClickHouseKeeperInstallation) *apiChk.ClickHouseKeeperInstallation {
+	_cr = _cr.DeepCopy()
+
 	cr := w.createTemplatedCR(_cr)
 	w.newTask(cr, cr.GetAncestorT())
 	// fillCurSTS must be called before findMinMaxVersions to ensure deterministic
