@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import subprocess
 import time
 import threading
@@ -8,7 +9,7 @@ from testflows.core import *
 from testflows.asserts import error
 # from testflows.connect import Shell
 
-from e2e.retry_sleep import retry_sleep
+from e2e.retry_sleep import retry_sleep, _max_retry_delay_sec
 
 import e2e.settings as settings
 import e2e.yaml_manifest as yaml_manifest
@@ -455,39 +456,38 @@ def delete_all_chk(ns=None):
 
 
 def delete_all(kind, ns=None):
-    crds = launch("get crds -o=custom-columns=name:.spec.names.shortNames[0]", ns=ns).splitlines()
-    if kind in crds:
-        try:
-            to_delete = get(kind, "", ns=ns, ok_to_fail=True) or {}
-        except Exception:
-            to_delete = {}
-        if "items" in to_delete:
-            for i in to_delete["items"]:
-                name = i["metadata"]["name"]
-                # Initial delete. ok_to_fail: a stuck finalizer (operator killed
-                # OR mid-restart — e.g. chopconf onChange=restart in test_030008)
-                # makes `kubectl delete --timeout` exit non-zero; we recover via
-                # the force-clear loop below, so this must not raise here.
+    # Without the CRD there is nothing to list, and get() returns None for it.
+    try:
+        to_delete = get(kind, "", ns=ns, ok_to_fail=True) or {}
+    except Exception:
+        to_delete = {}
+    if "items" in to_delete:
+        for i in to_delete["items"]:
+            name = i["metadata"]["name"]
+            # Initial delete. ok_to_fail: a stuck finalizer (operator killed
+            # OR mid-restart — e.g. chopconf onChange=restart in test_030008)
+            # makes `kubectl delete --timeout` exit non-zero; we recover via
+            # the force-clear loop below, so this must not raise here.
+            delete_kind(kind, name, ns=ns, ok_to_fail=True, wait=False)
+            # Stuck/re-attached finalizer recovery. The operator can RE-ATTACH
+            # a finalizer after a clear while it is restarting, so a single
+            # wait_object would race the restart and raise. Re-clear + re-delete
+            # up to max_retries until the CR is actually reaped. We WARN on each
+            # pass so a genuine operator-cleanup bug stays visible in the logs
+            # instead of being silently masked.
+            for attempt in range(1, max_retries):
+                if get_count(kind, name=name, ns=ns) == 0:
+                    break
+                force_clear_finalizers(kind, name, ns=ns)
                 delete_kind(kind, name, ns=ns, ok_to_fail=True, wait=False)
-                # Stuck/re-attached finalizer recovery. The operator can RE-ATTACH
-                # a finalizer after a clear while it is restarting, so a single
-                # wait_object would race the restart and raise. Re-clear + re-delete
-                # up to max_retries until the CR is actually reaped. We WARN on each
-                # pass so a genuine operator-cleanup bug stays visible in the logs
-                # instead of being silently masked.
-                for attempt in range(1, max_retries):
-                    if get_count(kind, name=name, ns=ns) == 0:
-                        break
-                    force_clear_finalizers(kind, name, ns=ns)
-                    delete_kind(kind, name, ns=ns, ok_to_fail=True, wait=False)
-                    # Only sleep if another re-check follows; skip on the last
-                    # attempt so a genuinely-stuck CR hits the final wait_object
-                    # (the authoritative leak assertion) without an extra wait.
-                    if attempt < max_retries - 1:
-                        retry_sleep(attempt, 2, f"{kind}/{name} still terminating")
-                # Final assertion: if the CR survived every force-clear, this
-                # raises — surfacing a real cleanup leak rather than hiding it.
-                # wait_object(kind, name, ns=ns, count=0)
+                # Only sleep if another re-check follows; skip on the last
+                # attempt so a genuinely-stuck CR hits the final wait_object
+                # (the authoritative leak assertion) without an extra wait.
+                if attempt < max_retries - 1:
+                    retry_sleep(attempt, 2, f"{kind}/{name} still terminating")
+            # Final assertion: if the CR survived every force-clear, this
+            # raises — surfacing a real cleanup leak rather than hiding it.
+            # wait_object(kind, name, ns=ns, count=0)
 
 
 def delete_all_keeper(ns=None):
@@ -698,10 +698,17 @@ def get_count(kind, name="", label="", chi="", chk ="", ns=None, shell=None):
 
 
 def count_objects(label="", ns=None, shell=None):
+    out = launch(
+        f"get sts,pod,service -o=custom-columns=kind:kind,name:.metadata.name {label}",
+        ns=ns,
+        ok_to_fail=True,
+        shell=shell,
+    )
+    kinds = [line.split()[0] for line in (out or "").splitlines()[1:] if line.strip()]
     return {
-        "statefulset": get_count("sts", ns=ns, label=label, shell=shell),
-        "pod": get_count("pod", ns=ns, label=label, shell=shell),
-        "service": get_count("service", ns=ns, label=label, shell=shell),
+        "statefulset": kinds.count("StatefulSet"),
+        "pod": kinds.count("Pod"),
+        "service": kinds.count("Service"),
     }
 
 
@@ -840,6 +847,37 @@ def get_condition_status(pod_name, condition_type, shell=None, ns=None):
             return condition.get("status")
     return None
 
+# A wait for one value is handed to `kubectl wait`, which returns the moment the field gets there, in slices
+# of this many seconds. Between slices wait_field still reads the field and runs its fail-fast checks.
+_WAIT_SLICE_SEC = 30
+
+
+def _wait_jsonpath(kind, name, field, accepted):
+    """The `--for=jsonpath` argument of `kubectl wait` for this wait, or None when it has to stay a poll.
+
+    Only a single plain value can be watched. A set of values, an empty or `<none>` value, a field that is
+    not a plain jsonpath and a missing name keep polling with get_field.
+    """
+    if not name or len(accepted) != 1 or not field.startswith("."):
+        return None
+    (value,) = accepted
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", value):
+        return None
+    return f"jsonpath='{{{field}}}'={value}"
+
+
+def _wait_slice(kind, name, wait_jsonpath, seconds, ns, shell):
+    """Block until the field reaches the value or `seconds` pass. True when it reached it."""
+    out = launch(
+        f"wait {kind}/{name} --for={wait_jsonpath} --timeout={seconds}s",
+        ns=ns,
+        ok_to_fail=True,
+        timeout=seconds + 60,
+        shell=shell,
+    )
+    return "condition met" in (out or "")
+
+
 def wait_field(
     kind,
     name,
@@ -871,9 +909,13 @@ def wait_field(
 
     fail_on = _terminal_fail_on(kind, field, accepted)
     pod_fail_on = _terminal_pod_fail_on(kind, field)
+    wait_jsonpath = _wait_jsonpath(kind, name, field, accepted)
+    # The time the polling below would spend sleeping, which a watched wait must not exceed
+    budget = sum(min(_max_retry_delay_sec, k * backoff) for k in range(1, retries))
 
     with Then(f"{kind} {name} {field} should be {desc}"):
         cur_value = get_field(kind, name, field, ns, shell=shell)
+        deadline = time.time() + budget
         watch = _TerminalStatusWatch(fail_on)
         pod_watch = _TerminalStatusWatch(pod_fail_on, known=_KNOWN_POD_WAITING_REASONS)
         for i in range(1, retries):
@@ -914,7 +956,21 @@ def wait_field(
                             kind, name, field, cur_value, desc, watch.polls, held, ns, shell
                         )
                     )
-            retry_sleep(i, backoff, f"Not ready ({cur_value})")
+            if wait_jsonpath:
+                if time.time() >= deadline:
+                    break
+                seconds = max(1, min(_WAIT_SLICE_SEC, int(deadline - time.time())))
+                started = time.time()
+                with Then(f"Not ready ({cur_value}). Watch for up to {seconds} seconds"):
+                    reached = _wait_slice(kind, name, wait_jsonpath, seconds, ns, shell)
+                if reached:
+                    cur_value = value
+                    continue
+                if time.time() - started < seconds / 2:
+                    # kubectl wait gave up at once, with no such object yet or an API error: do not spin
+                    retry_sleep(i, backoff, f"Not ready ({cur_value})")
+            else:
+                retry_sleep(i, backoff, f"Not ready ({cur_value})")
             cur_value = get_field(kind, name, field, ns, shell=shell)
         assert match(cur_value) or throw_error is False, error()
 
