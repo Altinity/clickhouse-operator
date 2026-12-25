@@ -50,6 +50,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 * **Prometheus now detects unexpected local ClickHouse backups.** Fixed the metric names in the `ClickHouseBackupLocalBackupUnexpectedPresent` alert rule, which previously could not fire for retained or excessive local backups. by [@Bungic](https://github.com/Bungic) in [#2235](https://github.com/Altinity/clickhouse-operator/pull/2235)
 
+* **`observedGeneration` now tracks the correct CHI and CHK spec during concurrent updates.** Completion records the spec actually applied, aborted reconciles report the correct generation, and non-terminal errors no longer advance it. Suspended CHKs now report pending changes as `Aborted` rather than silently skipping them. by [@Slach](https://github.com/Slach) in [#2243](https://github.com/Altinity/clickhouse-operator/pull/2243). Follow-up to [#2216](https://github.com/Altinity/clickhouse-operator/pull/2216)
+
+* **Unchanged Secret-backed ClickHouse settings no longer trigger unnecessary restarts.** Operator restarts and unrelated CHI reconciles no longer restart hosts just because a server setting uses `valueFrom.secretKeyRef`; changes to the referenced Secret key or restart-required settings still roll out. by [@spron-in](https://github.com/spron-in) in [#2247](https://github.com/Altinity/clickhouse-operator/pull/2247). Fixes [#1987](https://github.com/Altinity/clickhouse-operator/issues/1987)
+
+* **Existing Keeper installations no longer cause operator out-of-memory failures after upgrade.** CHK normalization now copies the input resource before building the reconciled version, preventing a reference cycle when an existing CHK needs no changes and `observedGeneration` is updated. by [@Slach](https://github.com/Slach) in [#2251](https://github.com/Altinity/clickhouse-operator/pull/2251). Fixes [#2248](https://github.com/Altinity/clickhouse-operator/issues/2248)
+
 ### Security
 
 * **Removed unused PersistentVolume access from operator RBAC.** The Helm chart and generated installation manifests no longer grant `get`, `list`, `watch`, `patch`, or `update` permissions on `persistentvolumes`, reducing unnecessary privileges without affecting active operator functionality. by [@TaiSHiNet](https://github.com/TaiSHiNet) in [#2198](https://github.com/Altinity/clickhouse-operator/pull/2198). Related [#2192](https://github.com/Altinity/clickhouse-operator/issues/2192)
