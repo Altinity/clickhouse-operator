@@ -2432,6 +2432,7 @@ def test_010015(self):
     RQ_SRS_026_ClickHouseOperator_ConfigurationFileControl_EmbeddedXML("1.0"),
     RQ_SRS_026_ClickHouseOperator_CustomResource_Spec_Configuration_Clusters("1.0"),
 )
+@Tags("HEAVY")
 def test_010016(self):
     create_shell_namespace_clickhouse_template()
 
@@ -2871,6 +2872,7 @@ def test_019(self, step=1):
 @TestScenario
 @Name("test_010019_1. Test that volume is correctly retained and can be re-attached. Provisioner: StatefulSet")
 @Requirements(RQ_SRS_026_ClickHouseOperator_RetainingVolumeClaimTemplates("1.0"))
+@Tags("HEAVY")
 def test_010019_1(self):
     create_shell_namespace_clickhouse_template()
 
@@ -2880,6 +2882,7 @@ def test_010019_1(self):
 @TestScenario
 @Name("test_010019_2. Test that volume is correctly retained and can be re-attached. Provisioner: Operator")
 @Requirements(RQ_SRS_026_ClickHouseOperator_RetainingVolumeClaimTemplates("1.0"))
+@Tags("HEAVY")
 def test_010019_2(self):
     create_shell_namespace_clickhouse_template()
 
@@ -3608,6 +3611,7 @@ def test_010027(self):
 @TestScenario
 @Name("test_010028. Test restart scenarios")
 @Requirements(RQ_SRS_026_ClickHouseOperator_Managing_RestartingOperator("1.0"))
+@Tags("HEAVY")
 def test_010028(self):
     create_shell_namespace_clickhouse_template()
     util.require_keeper(keeper_type=self.context.keeper_type)
@@ -3996,6 +4000,7 @@ def run_insert_query(self, host, user, password, query, trigger_event, shell=Non
 
 @TestScenario
 @Name("test_010032. Test rolling update logic")
+@Tags("HEAVY")
 def test_010032(self):
     """Test rolling update logic."""
     create_shell_namespace_clickhouse_template()
@@ -4123,7 +4128,6 @@ def test_010033(self):
 
 
 @TestScenario
-@Tags("HEAVY")
 @Name("test_010035. Auto-recovery from aborted reconcile when pod becomes Ready")
 def test_010035(self):
     """Verify that when a CHI reconcile is aborted because a pod did not become
@@ -4183,7 +4187,6 @@ def test_010035(self):
 
 
 @TestScenario
-@Tags("HEAVY")
 @Name("test_010035_1. Opt-out: CHI stays Aborted when auto-recovery onPodReady=none")
 def test_010035_1(self):
     """Opt-out path: Verify that when the operator is configured with
@@ -4228,7 +4231,6 @@ def test_010035_1(self):
 
 
 @TestScenario
-@Tags("HEAVY")
 @Name("test_010035_2. Auto-recovery from sustained NotReady pod")
 def test_010035_2(self):
     """Verify that a Completed CHI is recovered when one of its pod containers
@@ -4320,7 +4322,6 @@ def test_010035_2(self):
 
 
 @TestScenario
-@Tags("HEAVY")
 @Name("test_010035_3. Opt-out: pod left alone when sustained-NotReady recovery onPodNotReady=none")
 def test_010035_3(self):
     """Verify that a Completed CHI's sustained-NotReady pod is NOT recreated when
@@ -4411,6 +4412,7 @@ def test_010035_3(self):
 @TestScenario
 @Requirements(RQ_SRS_026_ClickHouseOperator_EnableHttps("1.0"))
 @Name("test_010034. Check HTTPS support for health check")
+@Tags("HEAVY")
 def test_010034(self):
     """Check ClickHouse-Operator HTTPS support by switching configuration to HTTPS using the chopconf file and
     creating a ClickHouse-Installation with HTTPS enabled and confirming the secure connectivity between them by
@@ -5199,6 +5201,7 @@ def test_010037(self):
 @TestScenario
 @Requirements(RQ_SRS_026_ClickHouseOperator_InterClusterCommunicationWithSecret("1.0"))
 @Name("test_010039. Inter-cluster communications with secret")
+@Tags("HEAVY")
 def test_010039(self):
     """Check clickhouse-operator support inter-cluster communications with secrets."""
     create_shell_namespace_clickhouse_template()
@@ -5587,7 +5590,6 @@ def test_010042_2(self):
 
 
 @TestScenario
-@Tags("HEAVY")
 @Name("test_010042_3. Recreate of a wedged pod finishes in one pass")
 def test_010042_3(self):
     """A pod that will not terminate used to abort Recreate and leave the host at
@@ -5730,7 +5732,6 @@ def test_010043_1(self):
 
 
 @TestScenario
-@Tags("HEAVY")
 @Requirements(RQ_SRS_026_ClickHouseOperator_ReconcilingCycle("1.0"),
               RQ_SRS_026_ClickHouseOperator_Managing_ClusterScaling_SchemaPropagation("1.0"))
 @Name("test_010044. Schema and data propagation with slow replica")
@@ -5844,7 +5845,6 @@ def test_010045_1(self):
 
 
 @TestScenario
-@Tags("HEAVY")
 @Requirements(RQ_SRS_026_ClickHouseOperator_Configuration_Spec_ReconcileWaitQueries("1.0"))
 @Name("test_010045_2. Reconcile wait queries property specified by clickhouse-operator config")
 def test_010045_2(self):
@@ -6343,7 +6343,6 @@ def test_010054(self):
 
 
 @TestScenario
-@Tags("HEAVY")
 @Name("test_010055. Test that restart rules can be merged from CHOP configuration")
 def test_010055(self):
     create_shell_namespace_clickhouse_template()
@@ -6555,7 +6554,6 @@ def test_010057(self):
 
 
 @TestScenario
-@Tags("HEAVY")
 @Name("test_010058. Check ClickHouse with rootCA")
 def test_010058(self):  # Can be merged with test_034 potentially
     create_shell_namespace_clickhouse_template()
@@ -7153,7 +7151,6 @@ def test_010063(self):
 
 
 @TestScenario
-@Tags("HEAVY")
 @Name("test_010064. Test CHK watch triggers CHI reconcile on keeper resource update")
 @Requirements(RQ_SRS_026_ClickHouseOperator_Create("1.0"))
 def test_010064(self):
@@ -7411,7 +7408,6 @@ def test_010065_0(self):
 
 
 @TestScenario
-@Tags("HEAVY")
 @Name("test_010065. FIPS IPC Secure mode: operator↔exporter token-protected channel")
 @Requirements(RQ_SRS_026_ClickHouseOperator_Create("1.0"))
 def test_010065(self):
@@ -7586,7 +7582,6 @@ def test_010066(self):
 
 
 @TestScenario
-@Tags("HEAVY")
 @Name("test_010067. 3-level security inheritance: chopconf → CHI → cluster precedence")
 @Requirements(RQ_SRS_026_ClickHouseOperator_Create("1.0"))
 def test_010067(self):
@@ -7865,7 +7860,6 @@ def test_010070(self):
 
 
 @TestScenario
-@Tags("HEAVY")
 @Name("test_010071. IPC Secure mode: operator-pod restart preserves token + exporter waitForToken tolerates race")
 @Requirements(RQ_SRS_026_ClickHouseOperator_Create("1.0"))
 def test_010071(self):
@@ -7941,7 +7935,6 @@ def test_010071(self):
 
 
 @TestScenario
-@Tags("HEAVY")
 @Name("test_010072. IPC Secure mode: /metrics remains accessible from another pod")
 @Requirements(RQ_SRS_026_ClickHouseOperator_Create("1.0"))
 def test_010072(self):
@@ -8020,7 +8013,6 @@ def test_010072(self):
         delete_test_namespace()
 
 @TestScenario
-@Tags("HEAVY")
 @Requirements(RQ_SRS_026_ClickHouseOperator_EnableHttps("1.0"))
 @Name("test_010080. Operator clickhouse.access.rootCASecretRef sources ClickHouse-TLS rootCA from a Secret")
 def test_010080(self):
@@ -8147,7 +8139,6 @@ def test_010080(self):
 
 
 @TestScenario
-@Tags("HEAVY")
 @Name("test_010081. Scale-up restart gate and scaled-up replica Distributed table")
 def test_010081(self):
     """A replica added to an existing cluster used to boot before the full remote_servers
@@ -8235,7 +8226,6 @@ def test_010081(self):
 
 
 @TestScenario
-@Tags("HEAVY")
 @Name("test_010082. Canary deployment")
 def test_010082(self):
     create_shell_namespace_clickhouse_template()
@@ -8308,7 +8298,6 @@ def test_010082(self):
         delete_test_namespace()
 
 @TestScenario
-@Tags("HEAVY")
 @Name("test_010082_1. Canary deployment using CHIT injection")
 def test_010082_1(self):
     create_shell_namespace_clickhouse_template()
@@ -8382,7 +8371,6 @@ def test_010082_1(self):
 
 
 @TestScenario
-@Tags("HEAVY")
 @Name("test_010083. Interrupted roll must keep a healthy shard replica")
 def test_010083(self):
     """Operator restart mid-roll must not take down the last
@@ -10140,7 +10128,6 @@ def test_010087(self):
 
 @TestScenario
 @Name("test_010088. Operator-managed recovery of a new installation from a backup")
-@Tags("HEAVY")
 def test_010088(self):
     """A new installation names in spec.backup.recovery.backupName the backup of another installation it is
     to be recovered from, against an S3 store started inside the test namespace.
@@ -11123,7 +11110,6 @@ def test_020002(self):
 
 @TestScenario
 @Name("test_020003. Clickhouse-keeper upgrade")
-@Tags("HEAVY")
 def test_020003(self):
     """Check that clickhouse-operator support upgrading clickhouse-keeper version
      when clickhouse-keeper defined with ClickHouseKeeperInstallation."""
@@ -11974,7 +11960,6 @@ def test_020017(self):
 
 
 @TestScenario
-@Tags("HEAVY")
 @Name("test_030001. FIPS build: shipped image binaries embed GOFIPS140=v1.0.0")
 @Requirements(
     RQ_SRS_026_ClickHouseOperator_FIPS_OperatorBuild_ShippedBinaries("1.0")
@@ -12252,7 +12237,6 @@ def test_030003(self):
 
 
 @TestScenario
-@Tags("HEAVY")
 @Name("test_030004. FIPS CHI/CHK: OpenSSL cipher-suite config update")
 @Requirements(
     RQ_SRS_026_ClickHouseOperator_FIPS_CH_ConfigUpdate("1.0"),
@@ -12351,7 +12335,6 @@ def test_030004(self):
 
 
 @TestScenario
-@Tags("HEAVY")
 @Name("test_030006. FIPS enforced: coerces verify, minVersion, and IPC")
 @Requirements(
     RQ_SRS_026_ClickHouseOperator_FIPS_Enforced_SecurityCoercion("1.0"),
@@ -12381,7 +12364,6 @@ def test_030006(self):
 
 
 @TestScenario
-@Tags("HEAVY")
 @Name("test_030007. FIPS enforced: invalid CHI/CHK specs are rejected")
 @Requirements(
     RQ_SRS_026_ClickHouseOperator_FIPS_Enforced_RejectNonCompliantSpecs("1.0"),
@@ -12502,7 +12484,6 @@ def test_030007(self):
 
 
 @TestScenario
-@Tags("HEAVY")
 @Name("test_030008. FIPS image policy: Required admission/runtime checks and Permissive default")
 @Requirements(
     RQ_SRS_026_ClickHouseOperator_FIPS_Images_Required_RejectNonFIPS("1.0"),
@@ -12733,7 +12714,6 @@ def test_030008(self):
 
 
 @TestScenario
-@Tags("HEAVY")
 @Name("test_030009. FIPS enforced: operator TLS clients reject servers without TLS 1.3")
 @Requirements(
     RQ_SRS_026_ClickHouseOperator_FIPS_Enforced_SecurityCoercion("1.0"),
@@ -12804,7 +12784,6 @@ def test_030009(self):
         )
 
 @TestScenario
-@Tags("HEAVY")
 @Name("test_030017. FIPS host-run TLS cipher probes against local openssl s_server")
 @Requirements(
     RQ_SRS_026_ClickHouseOperator_FIPS_TLS_ApprovedCiphers("1.0"),
@@ -12979,7 +12958,6 @@ def test_030015(self):
                 )
 
 @TestScenario
-@Tags("HEAVY")
 @Name("test_030016. FIPS ClickHouse server TLS 1.2 cipher suites for external client")
 @Requirements(
     RQ_SRS_026_ClickHouseOperator_FIPS_CH_FIPSConfig("1.0"),
