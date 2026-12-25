@@ -16,6 +16,7 @@ package clickhouse
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"time"
 
@@ -324,4 +325,16 @@ func newMetricDescriptor(name, help string, labels []string) *prometheus.Desc {
 		util.BuildPrometheusLabels(labels...),
 		nil,
 	)
+}
+
+// WriteDimensionalParts emits one gauge per state, aggregating part types and projections in SQL.
+func (w *CHIPrometheusWriter) WriteDimensionalParts(parts Table) {
+	// Without this dimension every state would have the same series identity.
+	if slices.Contains(chop.Config().Metrics.Labels.Exclude, "part_state") {
+		return
+	}
+	for _, row := range parts {
+		w.writeSingleMetricToPrometheus(dimensionalPartsName, "MergeTree parts by state, including projections.",
+			prometheus.GaugeValue, row[1], map[string]string{"part_state": row[0]})
+	}
 }

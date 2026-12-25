@@ -48,6 +48,20 @@ func (c *Collector) CollectHostMetrics(ctx context.Context, host *metrics.Watche
 	go func() { defer wg.Done(); c.collectMutations(ctx, host) }()
 	go func() { defer wg.Done(); c.collectSystemDisks(ctx, host) }()
 	go func() { defer wg.Done(); c.collectDetachedParts(ctx, host) }()
+	if dimensionalMetricsEnabled(c.fetcher.tablesRegexp, c.fetcher.metricsFilter) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			parts, err := getDimensionalParts(ctx, c.fetcher.clickHouseQueryScanRows)
+			if err != nil {
+				log.Warningf("Error querying system.dimensional_metrics for host %s err: %s", host.Hostname, err)
+				c.writer.WriteErrorFetch("dimensional_metrics")
+				return
+			}
+			c.writer.WriteDimensionalParts(parts)
+			c.writer.WriteOKFetch("dimensional_metrics")
+		}()
+	}
 	wg.Wait()
 }
 

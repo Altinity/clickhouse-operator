@@ -196,3 +196,18 @@ func TestAsyncKeyValuesCache(t *testing.T) {
 		t.Fatal("expected the negative answer to expire")
 	}
 }
+
+func TestDedicatedMetricsSources(t *testing.T) {
+	f := NewMetricsFetcher(nil, "^(metrics|custom_metrics|dimensional_metrics|asynchronous_metrics)$", nil)
+	for _, kv := range []bool{false, true} {
+		q := f.buildMetricsSQL(kv)
+		if !strings.Contains(q, "_table NOT IN ('dimensional_metrics', 'asynchronous_metrics')") ||
+			strings.Contains(q, "FROM system.dimensional_metrics") || !strings.Contains(q, "FROM system.asynchronous_metrics") {
+			t.Fatalf("dedicated sources not isolated: %s", q)
+		}
+	}
+	filter := &stubMetricsFilter{excluded: map[string]bool{"dimensional.merge_tree_parts": true}}
+	if dimensionalMetricsEnabled(f.tablesRegexp, filter) {
+		t.Fatal("excluded family should skip query")
+	}
+}
