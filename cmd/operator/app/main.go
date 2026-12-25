@@ -26,6 +26,7 @@ import (
 	log "github.com/altinity/clickhouse-operator/pkg/announcer"
 	"github.com/altinity/clickhouse-operator/pkg/chop"
 	"github.com/altinity/clickhouse-operator/pkg/util"
+	"github.com/altinity/clickhouse-operator/pkg/util/coverage"
 	"github.com/altinity/clickhouse-operator/pkg/util/fips"
 	"github.com/altinity/clickhouse-operator/pkg/version"
 )
@@ -111,6 +112,9 @@ func Run() {
 	setupSignalsNotification(cancelFunc)
 
 	var wg sync.WaitGroup
+
+	// Flushes coverage counters periodically and on shutdown, no-op unless built with -cover and GOCOVERDIR is set
+	coverage.Start(ctx, &wg)
 
 	launchClickHouse(ctx, &wg)
 	launchClickHouseReconcilerMetricsExporter(ctx, &wg)

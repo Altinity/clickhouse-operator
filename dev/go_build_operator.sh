@@ -6,6 +6,6 @@ source "${CUR_DIR}/go_build_config.sh"
 
 # Build clickhouse-operator
 OUTPUT_BINARY="${OPERATOR_BIN:-"${SRC_ROOT}/dev/bin/clickhouse-operator"}"
-MAIN_SRC_FILE="${SRC_ROOT}/cmd/operator/main.go"
+MAIN_SRC_FILE="${SRC_ROOT}/cmd/operator"
 
 source "${CUR_DIR}/go_build_universal.sh"

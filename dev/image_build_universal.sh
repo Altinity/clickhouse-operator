@@ -194,6 +194,9 @@ if [[ -n "${GCFLAGS:-}" ]]; then
     DOCKER_CMD="${DOCKER_CMD} --build-arg GCFLAGS='${GCFLAGS}'"
 fi
 
+# Append GO_COVER build arg: GO_COVER=yes builds coverage-instrumented binaries (see pkg/util/coverage).
+DOCKER_CMD="${DOCKER_CMD} --build-arg GO_COVER=${GO_COVER:-}"
+
 # Append repo push
 if [[ "${DOCKERHUB_PUBLISH}" == "yes" ]]; then
     DOCKER_CMD="${DOCKER_CMD} --push"
