@@ -16,6 +16,8 @@ package config
 
 import (
 	"bytes"
+	"encoding/json"
+	"encoding/xml"
 	"strings"
 	"testing"
 
@@ -228,5 +230,42 @@ func TestGetRemoteServersLowPriority(t *testing.T) {
 	descended.GetReconcileAttributes().UnsetLowPriority()
 	if restored := generator.getRemoteServers(nil); restored != atNormalPriority {
 		t.Errorf("unsetting low priority did not restore remote_servers.\nexpected:\n%s\ngot:\n%s", atNormalPriority, restored)
+	}
+}
+
+func TestHostZookeeperClientOptions(t *testing.T) {
+	cr, host, _ := newLowPriorityTestCR()
+	generator := NewGenerator(cr, namer.New(), &GeneratorOptions{})
+	zk := &chi.ZookeeperConfig{
+		Nodes: chi.ZookeeperNodes{{Host: "zk", Port: types.NewInt32(2181)}},
+	}
+	cr.Spec.Configuration.Clusters[0].Zookeeper = zk
+
+	got := generator.getHostZookeeper(host)
+	for _, key := range []string{"prefer_local_availability_zone", "availability_zone_autodetect", "zookeeper_load_balancing"} {
+		if strings.Contains(got, key) {
+			t.Fatalf("unexpected %s in %s", key, got)
+		}
+	}
+
+	if err := json.Unmarshal([]byte(`{
+		"prefer_local_availability_zone": false,
+		"availability_zone_autodetect": true,
+		"zookeeper_load_balancing": "a&b"
+	}`), zk); err != nil {
+		t.Fatal(err)
+	}
+	var config struct {
+		XMLName     xml.Name `xml:"yandex"`
+		PreferLocal string   `xml:"zookeeper>prefer_local_availability_zone"`
+		Autodetect  string   `xml:"zookeeper>availability_zone_autodetect"`
+		Balancing   string   `xml:"zookeeper>zookeeper_load_balancing"`
+	}
+	got = generator.getHostZookeeper(host)
+	if err := xml.Unmarshal([]byte(got), &config); err != nil {
+		t.Fatal(err)
+	}
+	if config.PreferLocal != "false" || config.Autodetect != "true" || config.Balancing != "a&b" {
+		t.Fatalf("unexpected ZooKeeper client options in %s", got)
 	}
 }

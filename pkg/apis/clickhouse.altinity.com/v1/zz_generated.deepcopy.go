@@ -4902,6 +4902,16 @@ func (in *ZookeeperConfig) DeepCopyInto(out *ZookeeperConfig) {
 		*out = new(types.StringBool)
 		**out = **in
 	}
+	if in.PreferLocalAvailabilityZone != nil {
+		in, out := &in.PreferLocalAvailabilityZone, &out.PreferLocalAvailabilityZone
+		*out = new(types.StringBool)
+		**out = **in
+	}
+	if in.AvailabilityZoneAutodetect != nil {
+		in, out := &in.AvailabilityZoneAutodetect, &out.AvailabilityZoneAutodetect
+		*out = new(types.StringBool)
+		**out = **in
+	}
 	return
 }
 

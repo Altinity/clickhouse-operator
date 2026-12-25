@@ -56,10 +56,17 @@ clickhouse-installation-max   23h
           port: 2181
       session_timeout_ms: 30000
       operation_timeout_ms: 10000
+      prefer_local_availability_zone: false
+      availability_zone_autodetect: false
+      zookeeper_load_balancing: random
       root: /path/to/zookeeper/node
       identity: user:password
 ```
-`.spec.configuration.zookeeper` refers to [&lt;yandex&gt;&lt;zookeeper&gt;&lt;/zookeeper&gt;&lt;/yandex&gt;][server-settings_zookeeper] config section
+`.spec.configuration.zookeeper` refers to [&lt;yandex&gt;&lt;zookeeper&gt;&lt;/zookeeper&gt;&lt;/yandex&gt;][server-settings_zookeeper] config section.
+
+ClickHouse 24.7 and later can prefer local ZooKeeper endpoints with `prefer_local_availability_zone`. With `availability_zone_autodetect`, ClickHouse asks ZooKeeper nodes for their zones. Configure the ClickHouse server’s own zone in `placement`. Omit both keys on older versions, which can reject them even when set to `false`.
+
+Set `zookeeper_load_balancing` to choose the endpoint selection algorithm. These options apply to the entire ZooKeeper connection. Omitted options leave ClickHouse defaults in effect unless inherited from a template or the installation. Explicit `false` overrides an inherited `true`.
 
 Alternatively, instead of specifying `nodes` explicitly, you can reference a `ClickHouseKeeperInstallation` resource by name:
 ```yaml

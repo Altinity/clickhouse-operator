@@ -2327,6 +2327,33 @@ spec:
                           # the documented escape hatch (k8s apiextensions.k8s.io/v1).
                           x-kubernetes-preserve-unknown-fields: true
                           description: "Enables compression in Keeper protocol if set to true"
+                        prefer_local_availability_zone:
+                          # StringBool is polymorphic — accepts native YAML bool (true/false),
+                          # integer (0/1), or string from the recognized vocabulary
+                          # (true/True/TRUE, yes/Yes, on/On, 1, enable/enabled, and their
+                          # false/no/off/0/disable/disabled counterparts). Validation moves
+                          # into the operator: pkg/apis/common/types StringBool.UnmarshalJSON
+                          # normalizes input, IsValid() rejects garbage at normalize time.
+                          # Structural-schema rules don't natively support bool|int|string
+                          # union, so we use x-kubernetes-preserve-unknown-fields: true as
+                          # the documented escape hatch (k8s apiextensions.k8s.io/v1).
+                          x-kubernetes-preserve-unknown-fields: true
+                          description: "Prefer ZooKeeper endpoints in the local availability zone"
+                        availability_zone_autodetect:
+                          # StringBool is polymorphic — accepts native YAML bool (true/false),
+                          # integer (0/1), or string from the recognized vocabulary
+                          # (true/True/TRUE, yes/Yes, on/On, 1, enable/enabled, and their
+                          # false/no/off/0/disable/disabled counterparts). Validation moves
+                          # into the operator: pkg/apis/common/types StringBool.UnmarshalJSON
+                          # normalizes input, IsValid() rejects garbage at normalize time.
+                          # Structural-schema rules don't natively support bool|int|string
+                          # union, so we use x-kubernetes-preserve-unknown-fields: true as
+                          # the documented escape hatch (k8s apiextensions.k8s.io/v1).
+                          x-kubernetes-preserve-unknown-fields: true
+                          description: "Ask ZooKeeper nodes for their availability zones (ClickHouse 24.7+)"
+                        zookeeper_load_balancing:
+                          type: string
+                          description: "Load balancing algorithm for ZooKeeper endpoints"
                     users:
                       type: object
                       description: |
@@ -2502,6 +2529,33 @@ spec:
                                 # the documented escape hatch (k8s apiextensions.k8s.io/v1).
                                 x-kubernetes-preserve-unknown-fields: true
                                 description: "Enables compression in Keeper protocol if set to true"
+                              prefer_local_availability_zone:
+                                # StringBool is polymorphic — accepts native YAML bool (true/false),
+                                # integer (0/1), or string from the recognized vocabulary
+                                # (true/True/TRUE, yes/Yes, on/On, 1, enable/enabled, and their
+                                # false/no/off/0/disable/disabled counterparts). Validation moves
+                                # into the operator: pkg/apis/common/types StringBool.UnmarshalJSON
+                                # normalizes input, IsValid() rejects garbage at normalize time.
+                                # Structural-schema rules don't natively support bool|int|string
+                                # union, so we use x-kubernetes-preserve-unknown-fields: true as
+                                # the documented escape hatch (k8s apiextensions.k8s.io/v1).
+                                x-kubernetes-preserve-unknown-fields: true
+                                description: "Prefer ZooKeeper endpoints in the local availability zone"
+                              availability_zone_autodetect:
+                                # StringBool is polymorphic — accepts native YAML bool (true/false),
+                                # integer (0/1), or string from the recognized vocabulary
+                                # (true/True/TRUE, yes/Yes, on/On, 1, enable/enabled, and their
+                                # false/no/off/0/disable/disabled counterparts). Validation moves
+                                # into the operator: pkg/apis/common/types StringBool.UnmarshalJSON
+                                # normalizes input, IsValid() rejects garbage at normalize time.
+                                # Structural-schema rules don't natively support bool|int|string
+                                # union, so we use x-kubernetes-preserve-unknown-fields: true as
+                                # the documented escape hatch (k8s apiextensions.k8s.io/v1).
+                                x-kubernetes-preserve-unknown-fields: true
+                                description: "Ask ZooKeeper nodes for their availability zones (ClickHouse 24.7+)"
+                              zookeeper_load_balancing:
+                                type: string
+                                description: "Load balancing algorithm for ZooKeeper endpoints"
                             description: |
                               optional, allows configure <yandex><zookeeper>..</zookeeper></yandex> section in each `Pod` only in current ClickHouse cluster, during generate `ConfigMap` which will mounted in `/etc/clickhouse-server/config.d/`
                               override top-level `chi.spec.configuration.zookeeper` settings
@@ -6674,6 +6728,33 @@ spec:
                           # the documented escape hatch (k8s apiextensions.k8s.io/v1).
                           x-kubernetes-preserve-unknown-fields: true
                           description: "Enables compression in Keeper protocol if set to true"
+                        prefer_local_availability_zone:
+                          # StringBool is polymorphic — accepts native YAML bool (true/false),
+                          # integer (0/1), or string from the recognized vocabulary
+                          # (true/True/TRUE, yes/Yes, on/On, 1, enable/enabled, and their
+                          # false/no/off/0/disable/disabled counterparts). Validation moves
+                          # into the operator: pkg/apis/common/types StringBool.UnmarshalJSON
+                          # normalizes input, IsValid() rejects garbage at normalize time.
+                          # Structural-schema rules don't natively support bool|int|string
+                          # union, so we use x-kubernetes-preserve-unknown-fields: true as
+                          # the documented escape hatch (k8s apiextensions.k8s.io/v1).
+                          x-kubernetes-preserve-unknown-fields: true
+                          description: "Prefer ZooKeeper endpoints in the local availability zone"
+                        availability_zone_autodetect:
+                          # StringBool is polymorphic — accepts native YAML bool (true/false),
+                          # integer (0/1), or string from the recognized vocabulary
+                          # (true/True/TRUE, yes/Yes, on/On, 1, enable/enabled, and their
+                          # false/no/off/0/disable/disabled counterparts). Validation moves
+                          # into the operator: pkg/apis/common/types StringBool.UnmarshalJSON
+                          # normalizes input, IsValid() rejects garbage at normalize time.
+                          # Structural-schema rules don't natively support bool|int|string
+                          # union, so we use x-kubernetes-preserve-unknown-fields: true as
+                          # the documented escape hatch (k8s apiextensions.k8s.io/v1).
+                          x-kubernetes-preserve-unknown-fields: true
+                          description: "Ask ZooKeeper nodes for their availability zones (ClickHouse 24.7+)"
+                        zookeeper_load_balancing:
+                          type: string
+                          description: "Load balancing algorithm for ZooKeeper endpoints"
                     users:
                       type: object
                       description: |
@@ -6849,6 +6930,33 @@ spec:
                                 # the documented escape hatch (k8s apiextensions.k8s.io/v1).
                                 x-kubernetes-preserve-unknown-fields: true
                                 description: "Enables compression in Keeper protocol if set to true"
+                              prefer_local_availability_zone:
+                                # StringBool is polymorphic — accepts native YAML bool (true/false),
+                                # integer (0/1), or string from the recognized vocabulary
+                                # (true/True/TRUE, yes/Yes, on/On, 1, enable/enabled, and their
+                                # false/no/off/0/disable/disabled counterparts). Validation moves
+                                # into the operator: pkg/apis/common/types StringBool.UnmarshalJSON
+                                # normalizes input, IsValid() rejects garbage at normalize time.
+                                # Structural-schema rules don't natively support bool|int|string
+                                # union, so we use x-kubernetes-preserve-unknown-fields: true as
+                                # the documented escape hatch (k8s apiextensions.k8s.io/v1).
+                                x-kubernetes-preserve-unknown-fields: true
+                                description: "Prefer ZooKeeper endpoints in the local availability zone"
+                              availability_zone_autodetect:
+                                # StringBool is polymorphic — accepts native YAML bool (true/false),
+                                # integer (0/1), or string from the recognized vocabulary
+                                # (true/True/TRUE, yes/Yes, on/On, 1, enable/enabled, and their
+                                # false/no/off/0/disable/disabled counterparts). Validation moves
+                                # into the operator: pkg/apis/common/types StringBool.UnmarshalJSON
+                                # normalizes input, IsValid() rejects garbage at normalize time.
+                                # Structural-schema rules don't natively support bool|int|string
+                                # union, so we use x-kubernetes-preserve-unknown-fields: true as
+                                # the documented escape hatch (k8s apiextensions.k8s.io/v1).
+                                x-kubernetes-preserve-unknown-fields: true
+                                description: "Ask ZooKeeper nodes for their availability zones (ClickHouse 24.7+)"
+                              zookeeper_load_balancing:
+                                type: string
+                                description: "Load balancing algorithm for ZooKeeper endpoints"
                             description: |
                               optional, allows configure <yandex><zookeeper>..</zookeeper></yandex> section in each `Pod` only in current ClickHouse cluster, during generate `ConfigMap` which will mounted in `/etc/clickhouse-server/config.d/`
                               override top-level `chi.spec.configuration.zookeeper` settings

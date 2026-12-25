@@ -425,6 +425,7 @@ spec:
           availabilityZone: az3
       session_timeout_ms: 30000
       operation_timeout_ms: 10000
+      zookeeper_load_balancing: random
       root: "/path/to/zookeeper/root/node"
       identity: "user:password"
     users:

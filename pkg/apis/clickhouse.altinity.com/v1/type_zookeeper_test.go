@@ -68,3 +68,23 @@ func TestZookeeperNodesEquals(t *testing.T) {
 		})
 	}
 }
+
+func TestZookeeperClientOptionsPrecedence(t *testing.T) {
+	defaults := &ZookeeperConfig{
+		Nodes:                       ZookeeperNodes{zkNode("zk", 2181, false)},
+		PreferLocalAvailabilityZone: types.NewStringBool(true),
+		AvailabilityZoneAutodetect:  types.NewStringBool(true),
+		ZookeeperLoadBalancing:      "random",
+	}
+	override := &ZookeeperConfig{
+		PreferLocalAvailabilityZone: types.NewStringBool(false),
+		AvailabilityZoneAutodetect:  types.NewStringBool(false),
+		ZookeeperLoadBalancing:      "in_order",
+	}
+	want := override.DeepCopy()
+	want.Nodes = defaults.Nodes
+	require.Equal(t, want, defaults.DeepCopy().MergeFrom(override, MergeTypeOverrideByNonEmptyValues))
+	require.Equal(t, want, override.DeepCopy().MergeFrom(defaults, MergeTypeFillEmptyValues))
+	require.Equal(t, want, override.DeepCopy().InheritFrom(defaults))
+	require.Equal(t, defaults, NewZookeeperConfig().InheritFrom(defaults))
+}

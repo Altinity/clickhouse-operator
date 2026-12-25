@@ -14,6 +14,10 @@ spec:
           port: 2181
       session_timeout_ms: 30000
       operation_timeout_ms: 10000
+      # Both availability zone settings require ClickHouse 24.7 or later.
+      prefer_local_availability_zone: false
+      availability_zone_autodetect: false
+      zookeeper_load_balancing: random
       root: /path/to/zookeeper/node
       identity: user:password
     clusters:

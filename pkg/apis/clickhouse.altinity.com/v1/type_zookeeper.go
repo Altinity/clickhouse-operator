@@ -49,6 +49,12 @@ type ZookeeperConfig struct {
 	// UseCompression enables the Keeper protocol compression for client-server communication.
 	// Rendered as <zookeeper><use_compression>...</use_compression></zookeeper>.
 	UseCompression *types.StringBool `json:"use_compression,omitempty" yaml:"use_compression,omitempty"`
+	// PreferLocalAvailabilityZone prefers endpoints in the local availability zone.
+	PreferLocalAvailabilityZone *types.StringBool `json:"prefer_local_availability_zone,omitempty" yaml:"prefer_local_availability_zone,omitempty"`
+	// AvailabilityZoneAutodetect asks ZooKeeper nodes for their availability zones (ClickHouse 24.7+).
+	AvailabilityZoneAutodetect *types.StringBool `json:"availability_zone_autodetect,omitempty" yaml:"availability_zone_autodetect,omitempty"`
+	// ZookeeperLoadBalancing selects how ClickHouse chooses a ZooKeeper endpoint.
+	ZookeeperLoadBalancing string `json:"zookeeper_load_balancing,omitempty" yaml:"zookeeper_load_balancing,omitempty"`
 }
 
 // ZookeeperNodes is a typed slice of ZookeeperNode providing convenience accessors.
@@ -136,23 +142,23 @@ func (zkc *ZookeeperConfig) GetNodes() ZookeeperNodes {
 // cluster that names no nodes of its own. Unlike a layer merge, the installation's root, identity
 // and timeouts replace the cluster's own: such a cluster has always been configured with them, so
 // its replicated tables live under that root and authenticate with those credentials, and honouring
-// the cluster's own values would move them. The cluster's own use_compression is kept, as always.
+// the cluster's own values would move them. Cluster-specific compression and endpoint selection take precedence.
 func (zkc *ZookeeperConfig) InheritFrom(from *ZookeeperConfig) *ZookeeperConfig {
 	if from == nil {
 		return zkc
 	}
-	var compression *types.StringBool
+	var cluster ZookeeperConfig
 	if zkc != nil {
-		compression = zkc.UseCompression
+		cluster = *zkc
 	}
 	zkc = zkc.MergeFrom(from, MergeTypeOverrideByNonEmptyValues)
-	zkc.UseCompression = MergeScalar(zkc.UseCompression, compression, MergeTypeOverrideByNonEmptyValues)
+	zkc.mergeClientOptions(&cluster, MergeTypeOverrideByNonEmptyValues)
 	return zkc
 }
 
 // MergeFrom merges ZooKeeper configuration from the provided source.
 // Nodes are appended (duplicates skipped by equality check); the keeper reference and the scalar
-// fields (timeouts, root, identity, compression) follow the merge direction.
+// fields follow the merge direction.
 func (zkc *ZookeeperConfig) MergeFrom(from *ZookeeperConfig, _type MergeType) *ZookeeperConfig {
 	if from == nil {
 		return zkc
@@ -195,9 +201,16 @@ func (zkc *ZookeeperConfig) MergeFrom(from *ZookeeperConfig, _type MergeType) *Z
 	zkc.OperationTimeoutMs = MergeValue(zkc.OperationTimeoutMs, from.OperationTimeoutMs, _type)
 	zkc.Root = MergeValue(zkc.Root, from.Root, _type)
 	zkc.Identity = MergeValue(zkc.Identity, from.Identity, _type)
-	zkc.UseCompression = MergeScalar(zkc.UseCompression, from.UseCompression, _type)
+	zkc.mergeClientOptions(from, _type)
 
 	return zkc
+}
+
+func (zkc *ZookeeperConfig) mergeClientOptions(from *ZookeeperConfig, direction MergeType) {
+	zkc.UseCompression = MergeScalar(zkc.UseCompression, from.UseCompression, direction)
+	zkc.PreferLocalAvailabilityZone = MergeScalar(zkc.PreferLocalAvailabilityZone, from.PreferLocalAvailabilityZone, direction)
+	zkc.AvailabilityZoneAutodetect = MergeScalar(zkc.AvailabilityZoneAutodetect, from.AvailabilityZoneAutodetect, direction)
+	zkc.ZookeeperLoadBalancing = MergeValue(zkc.ZookeeperLoadBalancing, from.ZookeeperLoadBalancing, direction)
 }
 
 // Equals returns true if both ZookeeperConfig objects are structurally identical.
