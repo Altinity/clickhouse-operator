@@ -78,6 +78,18 @@ fi
 
 # ---------------------------------------------------------------- publish
 
+# GitHub creates a fork in the background
+function wait_for_fork() {
+    local fork="$1"
+    for _ in {1..60}; do
+        if gh api "repos/${fork}/git/ref/heads/main" >/dev/null 2>&1; then
+            return
+        fi
+        sleep 5
+    done
+    fail "fork ${fork} is not ready"
+}
+
 function publish() {
     local catalog="$1"
     local fork="${LOGIN}/${catalog#*/}"
@@ -118,6 +130,7 @@ function publish() {
 
     # With main of the fork up to date, only the new commit is left to push
     gh repo fork "${catalog}" --clone=false --default-branch-only
+    wait_for_fork "${fork}"
     gh repo sync "${fork}" --branch main --force
     "${GIT[@]}" -C "${clone}" push --quiet --force "${GITHUB_URL}${fork}.git" "${BRANCH}"
 
