@@ -839,6 +839,34 @@ def test_010011(self):
                 print(f"Found env substitutions: {env_matches}")
                 assert f"password from_env=\"{user5_password_env}\"" in users_xml
 
+        pod = f"chi-{chi}-default-0-0-0"
+        # ClickHouse is restarted in place, pod .status.startTime stays the same
+        started_at_field = ".status.containerStatuses[0].state.running.startedAt"
+
+        with When("Reconcile is forced with no change in the CHI"):
+            started_at = kubectl.get_field("pod", pod, started_at_field)
+            kubectl.force_chi_reconcile(chi, "no-restart")
+
+            with Then("ClickHouse is not restarted, as settings from the secret are unchanged"):
+                new_started_at = kubectl.get_field("pod", pod, started_at_field)
+                assert started_at == new_started_at, error(f"{pod} was restarted by a reconcile with no change")
+
+        with When("A secret key reference of a setting is changed"):
+            kubectl.launch(
+                f"patch chi {chi} --type='json' --patch='[{{\"op\":\"replace\","
+                f"\"path\":\"/spec/configuration/settings/kafka~1sasl_password/valueFrom/secretKeyRef/key\","
+                f"\"value\":\"KAFKA_SASL_USERNAME\"}}]'"
+            )
+            kubectl.wait_chi_status(chi, "InProgress")
+            kubectl.wait_chi_status(chi, "Completed")
+
+            with Then("The pod is re-created and gets the new key"):
+                new_started_at = kubectl.get_field("pod", pod, started_at_field)
+                assert started_at != new_started_at, error(f"{pod} was not re-created after the secret key changed")
+                envs = kubectl.get_pod_spec(chi)["containers"][0]["env"]
+                keys = [e["valueFrom"]["secretKeyRef"]["key"] for e in envs if e["name"] == sasl_password_env]
+                assert keys == ["KAFKA_SASL_USERNAME"], error(f"{sasl_password_env} refers to {keys}")
+
     with Finally("I clean up"):
         delete_test_namespace()
 
