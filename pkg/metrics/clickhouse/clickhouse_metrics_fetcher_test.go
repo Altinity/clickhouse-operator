@@ -15,9 +15,14 @@
 package clickhouse
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
+
+	"k8s.io/utils/ptr"
+
+	api "github.com/altinity/clickhouse-operator/pkg/apis/clickhouse.altinity.com/v1"
 )
 
 // TestAppendMetricRowFiltersExcluded verifies the fetch-side memory pre-filter:
@@ -88,6 +93,58 @@ func TestBuildMetricsSQLAsyncMetricsSource(t *testing.T) {
 	for _, want := range []string{"WHERE empty(key_values)", "ARRAY JOIN key_values AS kv"} {
 		if !strings.Contains(keyValues, want) {
 			t.Fatalf("query for a server with key_values must contain %q:\n%s", want, keyValues)
+		}
+	}
+}
+
+func TestBuildMetricsSQLSourceCombinations(t *testing.T) {
+	for _, keyed := range []bool{false, true} {
+		for mask := 0; mask < 8; mask++ {
+			t.Run(fmt.Sprintf("sources_%03b/key_values_%t", mask, keyed), func(t *testing.T) {
+				metrics, async, events := mask&1 != 0, mask&2 != 0, mask&4 != 0
+				fetcher := NewMetricsFetcher(nil, "^custom_metrics$", nil).WithSources(api.OperatorConfigMetricsSources{
+					Metrics:             ptr.To(metrics),
+					AsynchronousMetrics: ptr.To(async),
+					Events:              ptr.To(events),
+				})
+				query := fetcher.buildMetricsSQL(keyed)
+				for _, check := range []struct {
+					fragment string
+					want     bool
+				}{
+					{"FROM merge('system','^custom_metrics$')", metrics},
+					{"FROM system.asynchronous_metrics", async},
+					{"ARRAY JOIN key_values AS kv", async && keyed},
+					{"FROM system.events", events},
+					{"FROM system.dictionaries", true},
+					{"FROM system.processes", true},
+					{"FROM system.settings WHERE changed", true},
+					{"FROM system.errors", true},
+				} {
+					if strings.Contains(query, check.fragment) != check.want {
+						t.Errorf("presence of %q should be %t in:\n%s", check.fragment, check.want, query)
+					}
+				}
+
+				branches := 4
+				for _, enabled := range []bool{metrics, async, events, async && keyed} {
+					if enabled {
+						branches++
+					}
+				}
+				queries := strings.Split(query, "UNION ALL")
+				if len(queries) != branches {
+					t.Errorf("expected %d SELECT branches, got %d", branches, len(queries))
+				}
+				for _, branch := range queries {
+					if !strings.HasPrefix(strings.TrimSpace(branch), "SELECT") {
+						t.Errorf("expected SELECT after UNION ALL, got %q", branch)
+					}
+				}
+				if mask == 7 && query != NewMetricsFetcher(nil, "^custom_metrics$", nil).buildMetricsSQL(keyed) {
+					t.Error("omitted switches should render the same query as all switches enabled")
+				}
+			})
 		}
 	}
 }
