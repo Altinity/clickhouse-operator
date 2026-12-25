@@ -17,6 +17,7 @@ package schemer
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/MakeNowJust/heredoc"
 
@@ -241,11 +242,22 @@ func (s *ClusterSchemer) sqlCreateFunction(cluster string) string {
 	)
 }
 
-func (s *ClusterSchemer) sqlDropReplica(shard int, replica string) []string {
-	return []string{
+func (s *ClusterSchemer) sqlDropReplica(databaseShards []string, replica string) []string {
+	sqls := []string{
 		fmt.Sprintf("SYSTEM DROP REPLICA '%s'", replica),
-		fmt.Sprintf("SYSTEM DROP DATABASE REPLICA '%d|%s'", shard, replica),
 	}
+	for _, shard := range databaseShards {
+		// The shard name comes from the database definition, so it has to be escaped
+		shard = strings.NewReplacer(`\`, `\\`, `'`, `\'`).Replace(shard)
+		sqls = append(sqls, fmt.Sprintf("SYSTEM DROP DATABASE REPLICA '%s|%s'", shard, replica))
+	}
+	return sqls
+}
+
+// sqlDatabaseReplicaShards lists shard names the replica has in the clusters of Replicated databases.
+// These clusters are built from Keeper, thus include replicas which are down.
+func (s *ClusterSchemer) sqlDatabaseReplicaShards(replica string) string {
+	return fmt.Sprintf("SELECT DISTINCT database_shard_name FROM system.clusters WHERE database_replica_name = '%s'", replica)
 }
 
 func (s *ClusterSchemer) sqlIsReplicaActive(replica string) string {
