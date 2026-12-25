@@ -3979,6 +3979,11 @@ func (in *ReconcileHostWait) DeepCopyInto(out *ReconcileHostWait) {
 		*out = new(types.StringBool)
 		**out = **in
 	}
+	if in.ClusterTopology != nil {
+		in, out := &in.ClusterTopology, &out.ClusterTopology
+		*out = new(types.StringBool)
+		**out = **in
+	}
 	if in.Replicas != nil {
 		in, out := &in.Replicas, &out.Replicas
 		*out = new(ReconcileHostWaitReplicas)

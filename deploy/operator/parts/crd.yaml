@@ -9156,6 +9156,16 @@ spec:
                               # escape hatch x-kubernetes-preserve-unknown-fields.
                               x-kubernetes-preserve-unknown-fields: true
                               description: "Whether the operator during reconcile procedure should wait for a ClickHouse host to be included into a ClickHouse cluster"
+                            clusterTopology:
+                              # StringBool is polymorphic — accepts native YAML
+                              # bool (true/false), integer (0/1), or string from
+                              # the recognized vocabulary. Normalized by
+                              # pkg/apis/common/types StringBool.UnmarshalJSON.
+                              # Structural-schema rules don't natively support
+                              # bool|int|string union, so we use the documented
+                              # escape hatch x-kubernetes-preserve-unknown-fields.
+                              x-kubernetes-preserve-unknown-fields: true
+                              description: "Whether the operator at the end of reconcile procedure should wait for every ClickHouse host to see the whole cluster in system.clusters"
                             replicas:
                               type: object
                               description: "Whether the operator during reconcile procedure should wait for replicas to catch-up"
