@@ -1,0 +1,52 @@
+name: create_pr_operatorhub
+
+# Run by hand after the release: opens PRs with the bundle from master to the OperatorHub.io and OpenShift catalogs,
+# on behalf of the user who runs it.
+#
+# GITHUB_TOKEN cannot push to the forks of a user. Each user needs an environment operatorhub-<github login>, limited
+# to branch master, with the secret OPERATORHUB_TOKEN: a classic personal access token with scopes public_repo and
+# workflow. Without it, run dev/create_pr_operatorhub.sh locally.
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Only show the commits, do not open PRs'
+        type: boolean
+        default: false
+
+concurrency:
+  group: create_pr_operatorhub
+
+permissions:
+  contents: read
+
+jobs:
+  create_pr_operatorhub:
+    name: Create OperatorHub PRs
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    environment: operatorhub-${{ github.triggering_actor }}
+    env:
+      GH_TOKEN: ${{ secrets.OPERATORHUB_TOKEN }}
+      DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Check the token belongs to the user
+        env:
+          ACTOR: ${{ github.triggering_actor }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${GH_TOKEN}" ]]; then
+            echo "::error::No secret OPERATORHUB_TOKEN in environment operatorhub-${ACTOR}"
+            exit 1
+          fi
+          LOGIN="$(gh api user --jq .login)"
+          if [[ "${LOGIN}" != "${ACTOR}" ]]; then
+            echo "::error::The token belongs to ${LOGIN}, not to ${ACTOR}"
+            exit 1
+          fi
+
+      - name: Create PRs
+        run: ./dev/create_pr_operatorhub.sh
