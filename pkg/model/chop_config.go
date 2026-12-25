@@ -15,6 +15,7 @@
 package model
 
 import (
+	"slices"
 	"strings"
 
 	"gopkg.in/d4l3k/messagediff.v1"
@@ -95,9 +96,28 @@ func isZookeeperChangeRequiresReboot(host *api.Host, a, b *api.ZookeeperConfig) 
 	})
 }
 
+// diffSettings compares settings for the restart decision, leaving attributes out. They are not part of
+// the stored CR, so an ancestor read back has none, and a setting taken from a Secret, which has from_env,
+// would differ on every reconcile. A change of the Secret reference changes the env of the container, which
+// rolls the pod out anyway.
+func diffSettings(a, b *api.Settings) (*messagediff.Diff, bool) {
+	diff, equal := messagediff.DeepDiff(a, b)
+	if equal {
+		return diff, true
+	}
+	for _, items := range []map[*messagediff.Path]any{diff.Added, diff.Removed, diff.Modified} {
+		for path := range items {
+			if slices.Contains(*path, messagediff.PathNode(messagediff.StructField("attributes"))) {
+				delete(items, path)
+			}
+		}
+	}
+	return diff, len(diff.Added)+len(diff.Removed)+len(diff.Modified) == 0
+}
+
 // isSettingsChangeRequiresReboot checks whether changes between two settings requires ClickHouse reboot
 func isSettingsChangeRequiresReboot(host *api.Host, configurationRestartPolicyRulesSection string, a, b *api.Settings) bool {
-	diff, equal := messagediff.DeepDiff(a, b)
+	diff, equal := diffSettings(a, b)
 	if equal {
 		return false
 	}
@@ -110,7 +130,7 @@ func isSettingsChangeRequiresReboot(host *api.Host, configurationRestartPolicyRu
 // rule names this exact path and says "yes". Profiles, quotas, files and ZooKeeper are not
 // server settings and are not consulted here.
 func isServerSettingsChangeRequiresReboot(host *api.Host, a, b *api.Settings, changeableWithoutRestart SettingsChangeableWithoutRestart) bool {
-	diff, equal := messagediff.DeepDiff(a, b)
+	diff, equal := diffSettings(a, b)
 	if equal {
 		return false
 	}
@@ -294,14 +314,14 @@ func IsServerSettingsChanged(host *api.Host) bool {
 	if host.HasCR() {
 		newGlobal = host.GetCR().GetSpec().GetConfiguration().GetSettings()
 	}
-	if _, equal := messagediff.DeepDiff(oldGlobal, newGlobal); !equal {
+	if _, equal := diffSettings(oldGlobal, newGlobal); !equal {
 		return true
 	}
 	var oldLocal *api.Settings
 	if host.HasAncestor() {
 		oldLocal = host.GetAncestor().GetSettings()
 	}
-	_, equal := messagediff.DeepDiff(oldLocal, host.Settings)
+	_, equal := diffSettings(oldLocal, host.Settings)
 	return !equal
 }
 

@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"iter"
 	"maps"
+	"slices"
 	"sort"
 
 	apiErrors "k8s.io/apimachinery/pkg/api/errors"
@@ -175,10 +176,13 @@ func keeperConfigs(cr *api.ClickHouseInstallation) iter.Seq2[string, *api.Zookee
 	}
 }
 
-// keeperRefs lists the keeper references of the CR, installation-level and per cluster.
+// keeperRefs lists the distinct keeper references of the CR, installation-level and per cluster. Clusters of a
+// normalized CR repeat the reference they inherit, and each one listed costs its own API requests.
 func keeperRefs(cr *api.ClickHouseInstallation) (refs []*api.KeeperRef) {
 	for _, zkc := range keeperConfigs(cr) {
-		refs = append(refs, zkc.Keeper)
+		if !slices.ContainsFunc(refs, func(ref *api.KeeperRef) bool { return *ref == *zkc.Keeper }) {
+			refs = append(refs, zkc.Keeper)
+		}
 	}
 	return refs
 }

@@ -53,6 +53,7 @@ type Status struct {
 	TaskID                 bool
 	TaskIDsStarted         bool
 	TaskIDsCompleted       bool
+	ObservedGeneration     bool
 	Action                 bool
 	Actions                bool
 	Error                  bool

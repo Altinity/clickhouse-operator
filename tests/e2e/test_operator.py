@@ -839,6 +839,34 @@ def test_010011(self):
                 print(f"Found env substitutions: {env_matches}")
                 assert f"password from_env=\"{user5_password_env}\"" in users_xml
 
+        pod = f"chi-{chi}-default-0-0-0"
+        # ClickHouse is restarted in place, pod .status.startTime stays the same
+        started_at_field = ".status.containerStatuses[0].state.running.startedAt"
+
+        with When("Reconcile is forced with no change in the CHI"):
+            started_at = kubectl.get_field("pod", pod, started_at_field)
+            kubectl.force_chi_reconcile(chi, "no-restart")
+
+            with Then("ClickHouse is not restarted, as settings from the secret are unchanged"):
+                new_started_at = kubectl.get_field("pod", pod, started_at_field)
+                assert started_at == new_started_at, error(f"{pod} was restarted by a reconcile with no change")
+
+        with When("A secret key reference of a setting is changed"):
+            kubectl.launch(
+                f"patch chi {chi} --type='json' --patch='[{{\"op\":\"replace\","
+                f"\"path\":\"/spec/configuration/settings/kafka~1sasl_password/valueFrom/secretKeyRef/key\","
+                f"\"value\":\"KAFKA_SASL_USERNAME\"}}]'"
+            )
+            kubectl.wait_chi_status(chi, "InProgress")
+            kubectl.wait_chi_status(chi, "Completed")
+
+            with Then("The pod is re-created and gets the new key"):
+                new_started_at = kubectl.get_field("pod", pod, started_at_field)
+                assert started_at != new_started_at, error(f"{pod} was not re-created after the secret key changed")
+                envs = kubectl.get_pod_spec(chi)["containers"][0]["env"]
+                keys = [e["valueFrom"]["secretKeyRef"]["key"] for e in envs if e["name"] == sasl_password_env]
+                assert keys == ["KAFKA_SASL_USERNAME"], error(f"{sasl_password_env} refers to {keys}")
+
     with Finally("I clean up"):
         delete_test_namespace()
 
@@ -10979,6 +11007,22 @@ def test_020000(self):
             assert kubectl.get_count('sts', label = label) == 1
             assert kubectl.get_count('pod', label = label) == 1
 
+    def wait_chk_observed_status(expected_status):
+        generation = kubectl.get("chk", chk)["metadata"]["generation"]
+
+        def check():
+            cr = kubectl.get("chk", chk)
+            status = cr.get("status", {})
+            assert cr["metadata"]["generation"] == generation, error(f"{chk}: generation changed")
+            assert status.get("status") == expected_status, error(
+                f"{chk}: status {status.get('status')}, expected {expected_status}"
+            )
+            assert status.get("observedGeneration") == generation, error(
+                f"{chk}: observedGeneration {status.get('observedGeneration')}, expected {generation}"
+            )
+
+        retry_for(600, 2, f"{chk}: waiting for {expected_status} at generation {generation}", check)
+
     with When("Suspend CHK"):
         cmd = f'patch chk {chk} --type=\'json\' --patch=\'[{{"op":"add","path":"/spec/suspend","value":"yes"}}]\''
         kubectl.launch(cmd)
@@ -10986,8 +11030,7 @@ def test_020000(self):
         with Then("Stop CHK one more time"):
             cmd = f'patch chk {chk} --type=\'json\' --patch=\'[{{"op":"replace","path":"/spec/stop","value":"yes"}}]\''
             kubectl.launch(cmd)
-            time.sleep(15) # wait in case there was some sync issue
-            kubectl.wait_chk_status(chk, "Completed")
+            wait_chk_observed_status("Aborted")
             with Then("Stop should be ignored. Both STS and Pod should be up"):
                 label = f"-l clickhouse-keeper.altinity.com/chk={chk}"
                 assert kubectl.get_count('sts', label = label) == 1
@@ -10998,13 +11041,7 @@ def test_020000(self):
         kubectl.launch(cmd)
 
         with Then("Reconcile should trigger"):
-            # Do NOT wait on InProgress: when unsuspending a CHK whose stop=yes
-            # was set during suspend, the rebuilt ActionPlan can produce no diff
-            # vs the persisted ancestor → operator logs "No reconcile work" and
-            # status never transitions to InProgress. Waiting for the eventual
-            # Completed state is sufficient; the post-condition (pod count) is
-            # what actually matters for this test.
-            kubectl.wait_chk_status(chk, "Completed")
+            wait_chk_observed_status("Completed")
 
         with Then("And CHK should be stopped"):
             label = f"-l clickhouse-keeper.altinity.com/chk={chk}"
