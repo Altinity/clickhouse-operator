@@ -7,6 +7,9 @@ on:
     branches:
       - '*'
 
+permissions:
+  contents: read
+
 jobs:
   check_helm:
     name: Test Helm Chart
@@ -17,7 +20,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: medyagh/setup-minikube@master
+      - uses: medyagh/setup-minikube@e9e035a86bbc3caea26a450bd4dbf9d0c453682e # v0.0.21
         with:
           driver: docker
           container-runtime: containerd

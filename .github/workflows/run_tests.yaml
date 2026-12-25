@@ -15,6 +15,10 @@ on:
         description: 'Wildcard mask to run only some tests. Empty means all.'
         type: string
         required: false
+
+permissions:
+  contents: read
+
 jobs:
   # Go unit tests were previously run by nothing at all, which is how pkg/model's registry
   # concurrency test sat broken for two years without anyone noticing. Runs beside the e2e
@@ -112,7 +116,7 @@ jobs:
         with:
           version: latest
 
-      - uses: medyagh/setup-minikube@master
+      - uses: medyagh/setup-minikube@e9e035a86bbc3caea26a450bd4dbf9d0c453682e # v0.0.21
         with:
           driver: docker
           container-runtime: containerd
