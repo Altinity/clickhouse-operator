@@ -1,4 +1,4 @@
-{{- if (and .Values.rbac.create (not .Values.rbac.namespaceScoped)) -}}
+{{- if (and .Values.rbac.create (or (not .Values.rbac.namespaceScoped) (eq .Values.rbac.namespaceScopedRoleKind "ClusterRole"))) -}}
 # Specifies either
 #   ClusterRole
 # or
