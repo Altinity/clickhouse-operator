@@ -4497,6 +4497,13 @@ def test_010034(self):
             timeout=600,
         )
 
+    with Then("remote_servers has the secure port and flag of the cluster"):
+        config_map = kubectl.get("configmap", f"chi-{chi}-common-configd")
+        remote_servers = config_map["data"]["chop-generated-remote_servers.xml"]
+        replicas = remote_servers.count("<replica>")
+        assert replicas > 0, error(remote_servers)
+        assert remote_servers.count("<port>9440</port><secure>1</secure>") == replicas, error(remote_servers)
+
     client_pod = "test-034-client"
     with And(f"Start pod: {client_pod}"):
         kubectl.apply(util.get_full_path("manifests/chi/test-034-client.yaml"))
@@ -6013,15 +6020,10 @@ def test_010047(self):
 
     with Then("I check weight is specified in /etc/clickhouse-server/config.d/chop-generated-remote_servers.xml file"):
         r = kubectl.launch(
-            f"""exec chi-{chi}-default-0-0-0 -- bash -c 'cat """
-            f"""/etc/clickhouse-server/config.d/chop-generated-remote_servers.xml | head -n 7 | tail -n 1'"""
+            f"""exec chi-{chi}-default-0-0-0 -- bash -c 'grep -o "<weight>[0-9]*</weight>" """
+            f"""/etc/clickhouse-server/config.d/chop-generated-remote_servers.xml | head -n 2'"""
         )
-        assert "<weight>0</weight>" in r
-        r = kubectl.launch(
-            f"""exec chi-{chi}-default-0-0-0 -- bash -c 'cat """
-            f"""/etc/clickhouse-server/config.d/chop-generated-remote_servers.xml | head -n 16 | tail -n 1'"""
-            )
-        assert "<weight>1</weight>" in r
+        assert r.split() == ["<weight>0</weight>", "<weight>1</weight>"], error(r)
 
     numbers = 100
     with When("I create distributed table"):
@@ -9003,6 +9005,86 @@ def test_010086_1(self, version_from="0.27.4", version_to=None):
     finally:
         with Finally("I clean up"):
             delete_test_namespace()
+
+
+@TestScenario
+@Name("test_010093. Operator setting remoteServers.autoClusters")
+def test_010093(self):
+    """With the setting off, the all-* clusters leave remote_servers without a Pod restart, and the
+    operator still scales the cluster and propagates the schema: it does not use the all-* clusters itself."""
+    create_shell_namespace_clickhouse_template()
+
+    manifest = "manifests/chi/test-010093-remote-servers-auto-clusters-1.yaml"
+    chi = yaml_manifest.get_name(util.get_full_path(manifest))
+    first_pod = f"chi-{chi}-default-0-0-0"
+    clusters_sql = (
+        "SELECT cluster, count() FROM system.clusters "
+        "WHERE cluster = 'default' OR cluster LIKE 'all-%' GROUP BY cluster ORDER BY cluster FORMAT CSV"
+    )
+
+    def get_remote_servers():
+        config_map = kubectl.get("configmap", f"chi-{chi}-common-configd")
+        return config_map["data"]["chop-generated-remote_servers.xml"]
+
+    with Given("CHI with one shard is installed with the default settings"):
+        kubectl.create_and_check(manifest=manifest, check={
+            "apply_templates": {current().context.clickhouse_template},
+            "pod_count": 1,
+            "do_not_delete": 1,
+        })
+        assert clickhouse.query(chi, clusters_sql) == '"all-clusters",1\n"all-replicated",1\n"all-sharded",1\n"default",1', error()
+        clickhouse.query(chi, "CREATE TABLE test_distr AS system.one ENGINE = Distributed('default', system, one)")
+        start_time = kubectl.get_field("pod", first_pod, ".status.startTime")
+
+    with When("autoClusters is off and the CHI is reconciled"):
+        util.apply_operator_config("manifests/chopconf/test-010093-remote-servers-auto-clusters.yaml")
+        kubectl.force_chi_reconcile(chi, "remote-servers-auto-clusters")
+        operator_ns = current().context.operator_namespace
+
+    # The restarted operator has a new IP, and ClickHouse rejects it until the new users configuration reaches the Pod.
+    # A shard added before that gets no schema, so the operator defers it and leaves it out of remote_servers.
+    with Then("The existing host loads the new setting and accepts the IP of the restarted operator"):
+        operator_ip = kubectl.get_field(
+            "pod", kubectl.get_operator_pod(ns=operator_ns), ".status.podIP", ns=operator_ns)
+        for attempt in retries(timeout=300, delay=5):
+            with attempt:
+                out = clickhouse.query(chi, clusters_sql)
+                assert out == '"default",1', error(out)
+                out = clickhouse.query(
+                    chi, f"SELECT has(host_ip, '{operator_ip}') FROM system.users WHERE name = 'clickhouse_operator'")
+                assert out == "1", error(f"clickhouse_operator is not allowed from {operator_ip}")
+
+    with When("A shard is added"):
+        kubectl.create_and_check(manifest="manifests/chi/test-010093-remote-servers-auto-clusters-2.yaml", check={
+            "chi_status": "InProgress",
+            "do_not_delete": 1,
+        })
+        kubectl.wait_chi_status(chi, "Completed")
+        kubectl.wait_objects(chi, {"statefulset": 2, "pod": 2, "service": 3})
+
+    with Then("remote_servers has one shard per line and no all-* clusters, indentation and default values"):
+        remote_servers = get_remote_servers()
+        shard_lines = [line for line in remote_servers.splitlines() if line.startswith("<shard>") and line.endswith("</shard>")]
+        assert len(shard_lines) == remote_servers.count("<shard>") == 2, error(remote_servers)
+        assert "<all-" not in remote_servers, error(remote_servers)
+        assert "<secure>" not in remote_servers, error(remote_servers)
+
+    for host in (f"chi-{chi}-default-0-0", f"chi-{chi}-default-1-0"):
+        with Then(f"{host} sees both shards of the cluster and no all-* clusters"):
+            for attempt in retries(timeout=180, delay=5):
+                with attempt:
+                    out = clickhouse.query(chi, clusters_sql, host=host)
+                    assert out == '"default",2', error(out)
+
+        with And(f"{host} has the Distributed table, which reads both shards"):
+            out = clickhouse.query(chi, "SELECT count() FROM test_distr", host=host)
+            assert out == "2", error(out)
+
+    with And("The existing Pod is not restarted"):
+        assert kubectl.get_field("pod", first_pod, ".status.startTime") == start_time, error()
+
+    with Finally("I clean up"):
+        delete_test_namespace()
 
 
 #
