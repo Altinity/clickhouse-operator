@@ -2175,13 +2175,17 @@ def test_010014_0(self):
         assert identity == new_identity
 
         with And(f"Replica is removed from the {self.context.keeper_type}"):
-            for shard in shards:
+            def replica_dropped(shard):
+                # The operator drops the replica after it marks the CHI Completed
                 out = clickhouse.query(
                     chi_name,
                     f"SELECT max(total_replicas) FROM system.replicas",
                     host=f"chi-{chi_name}-{cluster}-{shard}-0",
                 )
                 assert out == "1"
+
+            for shard in shards:
+                retry_for(60, 2, f"Replica of shard {shard} is not dropped from {self.context.keeper_type} yet", lambda: replica_dropped(shard))
 
         util.check_query_log(chi_name, ['SYSTEM DROP REPLICA'], ['DROP TABLE', 'DROP DATABASE'], query_log_start)
 
