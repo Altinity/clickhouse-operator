@@ -147,3 +147,19 @@ func TestBuildCRFallsBackToGetsWhenListFails(t *testing.T) {
 	require.Equal(t, 2*cr.HostsCount(), got.gets, "every host is read by name, as before")
 	require.Equal(t, []types.ObjectStatus{types.ObjectStatusSame, types.ObjectStatusSame, types.ObjectStatusSame}, statuses(cr))
 }
+
+// Regression test for https://github.com/Altinity/clickhouse-operator/issues/2248
+func TestBuildCRDoesNotMutateInput(t *testing.T) {
+	w, _, newCHK := newReadsWorker(&liveReads{})
+	raw := newCHK()
+	before := raw.DeepCopy()
+
+	cr := w.buildCR(context.Background(), raw)
+
+	require.Equal(t, 3, cr.HostsCount())
+	require.NotSame(t,
+		raw.Spec.Configuration.Clusters[0],
+		cr.Spec.Configuration.Clusters[0],
+	)
+	require.Equal(t, before, raw)
+}
