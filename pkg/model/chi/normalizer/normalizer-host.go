@@ -24,11 +24,6 @@ import (
 	"github.com/altinity/clickhouse-operator/pkg/model/common/namer"
 )
 
-func (n *Normalizer) hostApplyHostTemplateSpecifiedOrDefault(host *chi.Host) {
-	hostTemplate := n.hostGetHostTemplate(host)
-	hostApplyHostTemplate(host, hostTemplate)
-}
-
 // hostGetHostTemplate gets Host Template to be used to normalize Host
 func (n *Normalizer) hostGetHostTemplate(host *chi.Host) *chi.HostTemplate {
 	// Which host template would be used - either explicitly defined in or a default one
@@ -56,7 +51,7 @@ func (n *Normalizer) hostGetHostTemplate(host *chi.Host) *chi.HostTemplate {
 }
 
 // hostApplyHostTemplate
-func hostApplyHostTemplate(host *chi.Host, template *chi.HostTemplate) {
+func hostApplyHostTemplate(host *chi.Host, template *chi.HostTemplate, common chi.ListenerPorts) {
 	if !host.HasName() {
 		host.SetName(template.Spec.Name)
 		log.V(3).M(host).F().Info("host has no name specified thus assigning name from Spec: %s", host.GetName())
@@ -66,7 +61,7 @@ func hostApplyHostTemplate(host *chi.Host, template *chi.HostTemplate) {
 	host.Secure = host.Secure.MergeFrom(template.Spec.Secure)
 
 	hostApplyHostTemplatePortDistribution(host, template)
-	hostApplyPortsFromSettings(host)
+	hostApplyPortsFromSettings(host, common)
 
 	host.InheritTemplatesFrom(template)
 }
@@ -131,49 +126,33 @@ func hostApplyHostTemplatePortDistribution(host *chi.Host, template *chi.HostTem
 }
 
 // hostApplyPortsFromSettings
-func hostApplyPortsFromSettings(host *chi.Host) {
-	// Use host personal settings at first
-	hostEnsurePortValuesFromSettings(host, host.GetSettings(), false)
-	// Fallback to common settings
-	hostEnsurePortValuesFromSettings(host, host.GetCR().GetSpec().GetConfiguration().GetSettings(), true)
-}
-
-// hostEnsurePortValuesFromSettings fetches port spec from settings, if any provided
-func hostEnsurePortValuesFromSettings(host *chi.Host, settings *chi.Settings, final bool) {
-	//
-	// 1. Setup fallback/default ports
-	//
-	// For intermittent (non-final) setup fallback values should be from "MustBeAssignedLater" family,
-	// because this is not final setup (just intermittent) and all these ports may be overwritten later
+func hostApplyPortsFromSettings(host *chi.Host, common chi.ListenerPorts) {
+	local := host.GetSettings()
+	ports := common.ForHost(local).Ports
 	var (
-		fallbackTCPPort             *types.Int32
-		fallbackTLSPort             *types.Int32
-		fallbackHTTPPort            *types.Int32
-		fallbackHTTPSPort           *types.Int32
-		fallbackInterserverHTTPPort *types.Int32
+		fallbackTCPPort   *types.Int32
+		fallbackTLSPort   *types.Int32
+		fallbackHTTPPort  *types.Int32
+		fallbackHTTPSPort *types.Int32
 	)
 
-	// On the other hand, for final setup we need to assign real numbers to ports
-	if final {
-		if host.IsInsecure() {
-			fallbackTCPPort = types.NewInt32(chi.ChDefaultTCPPortNumber)
-			fallbackHTTPPort = types.NewInt32(chi.ChDefaultHTTPPortNumber)
-		}
-		if host.IsSecure() {
-			fallbackTLSPort = types.NewInt32(chi.ChDefaultTLSPortNumber)
-			fallbackHTTPSPort = types.NewInt32(chi.ChDefaultHTTPSPortNumber)
-		}
-		fallbackInterserverHTTPPort = types.NewInt32(chi.ChDefaultInterserverHTTPPortNumber)
+	if host.IsInsecure() {
+		fallbackTCPPort = types.NewInt32(chi.ChDefaultTCPPortNumber)
+		fallbackHTTPPort = types.NewInt32(chi.ChDefaultHTTPPortNumber)
+	}
+	if host.IsSecure() {
+		fallbackTLSPort = types.NewInt32(chi.ChDefaultTLSPortNumber)
+		fallbackHTTPSPort = types.NewInt32(chi.ChDefaultHTTPSPortNumber)
 	}
 
-	//
-	// 2. Setup ports
-	//
-	host.TCPPort = types.EnsurePortValue(host.TCPPort, settings.GetTCPPort(), fallbackTCPPort)
-	host.TLSPort = types.EnsurePortValue(host.TLSPort, settings.GetTCPPortSecure(), fallbackTLSPort)
-	host.HTTPPort = types.EnsurePortValue(host.HTTPPort, settings.GetHTTPPort(), fallbackHTTPPort)
-	host.HTTPSPort = types.EnsurePortValue(host.HTTPSPort, settings.GetHTTPSPort(), fallbackHTTPSPort)
-	host.InterserverHTTPPort = types.EnsurePortValue(host.InterserverHTTPPort, settings.GetInterserverHTTPPort(), fallbackInterserverHTTPPort)
+	host.TCPPort = types.EnsurePortValue(host.TCPPort, ports["tcp_port"], fallbackTCPPort)
+	host.TLSPort = types.EnsurePortValue(host.TLSPort, ports["tcp_port_secure"], fallbackTLSPort)
+	host.HTTPPort = types.EnsurePortValue(host.HTTPPort, ports["http_port"], fallbackHTTPPort)
+	host.HTTPSPort = types.EnsurePortValue(host.HTTPSPort, ports["https_port"], fallbackHTTPSPort)
+
+	settings := host.GetCR().GetSpec().GetConfiguration().GetSettings()
+	interserver := types.EnsurePortValue(host.InterserverHTTPPort, local.GetInterserverHTTPPort(), nil)
+	host.InterserverHTTPPort = types.EnsurePortValue(interserver, settings.GetInterserverHTTPPort(), types.NewInt32(chi.ChDefaultInterserverHTTPPortNumber))
 }
 
 // createHostsField

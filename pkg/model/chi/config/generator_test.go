@@ -230,3 +230,55 @@ func TestGetRemoteServersLowPriority(t *testing.T) {
 		t.Errorf("unsetting low priority did not restore remote_servers.\nexpected:\n%s\ngot:\n%s", atNormalPriority, restored)
 	}
 }
+
+func TestComposableProtocolPorts(t *testing.T) {
+	settings := chi.NewSettings()
+	add := func(name, kind, impl, port string) {
+		path := "protocols/" + name + "/"
+		if kind != "" {
+			settings.Set(path+"type", chi.NewSettingScalar(kind))
+		}
+		if impl != "" {
+			settings.Set(path+"impl", chi.NewSettingScalar(impl))
+		}
+		settings.Set(path+"port", chi.NewSettingScalar(port))
+	}
+	add("tcp", "tcp", "", "9000")
+	add("tcp_secure", "tls", "tcp", "9440")
+	add("tcp_endpoint", "", "tcp", "9001")
+	add("tcp_proxy", "proxy1", "tcp", "9100")
+	add("http", "http", "", "8123")
+	add("https", "tls", "http", "8443")
+	add("https_endpoint", "", "https", "8444")
+
+	for _, tc := range []struct {
+		key  string
+		get  func() *types.Int32
+		want int32
+	}{
+		{"tcp_port", settings.GetTCPPort, 9000},
+		{"tcp_port_secure", settings.GetTCPPortSecure, 9440},
+		{"http_port", settings.GetHTTPPort, 8123},
+		{"https_port", settings.GetHTTPSPort, 8443},
+	} {
+		if got := tc.get().Value(); got != tc.want {
+			t.Errorf("%s = %d, want %d", tc.key, got, tc.want)
+		}
+		settings.Set(tc.key, chi.NewSettingScalar("12345"))
+		if got := tc.get().Value(); got != 12345 {
+			t.Errorf("%s legacy override = %d, want 12345", tc.key, got)
+		}
+	}
+}
+
+func TestAmbiguousTCPListeners(t *testing.T) {
+	settings := chi.NewSettingsScalarFromMap(map[string]string{
+		"protocols/first/type":  "tcp",
+		"protocols/first/port":  "9000",
+		"protocols/second/type": "tcp",
+		"protocols/second/port": "9001",
+	})
+	if port := settings.GetTCPPort(); port != nil {
+		t.Fatalf("selected TCP port %d from ambiguous listeners", port.Value())
+	}
+}

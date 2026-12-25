@@ -192,8 +192,9 @@ func (n *Normalizer) normalizeSpec() {
 
 // finalize performs some finalization tasks, which should be done after CHI is normalized
 func (n *Normalizer) finalize() {
+	common := n.req.GetTarget().GetSpecT().Configuration.GetSettings().GetListenerPorts()
 	n.req.GetTarget().WalkHosts(func(host *chi.Host) error {
-		n.hostApplyHostTemplateSpecifiedOrDefault(host)
+		hostApplyHostTemplate(host, n.hostGetHostTemplate(host), common)
 		return nil
 	})
 	n.fillCRAddressInfo()
