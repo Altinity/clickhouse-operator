@@ -4,14 +4,16 @@
 # SINGULAR=clickhouseinstallation
 # PLURAL=clickhouseinstallations
 # SHORT=chi
-# OPERATOR_VERSION=0.28.0
+# OPERATOR_VERSION=0.28.1
 #
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   name: clickhouseinstallations.clickhouse.altinity.com
   labels:
-    clickhouse.altinity.com/chop: 0.28.0
+    clickhouse.altinity.com/chop: 0.28.1
+  annotations:
+    helm.sh/resource-policy: keep
 spec:
   group: clickhouse.altinity.com
   scope: Namespaced
@@ -234,6 +236,10 @@ spec:
                   type: integer
                   minimum: 0
                   description: "Generation"
+                observedGeneration:
+                  type: integer
+                  minimum: 0
+                  description: "metadata.generation of the last finished reconcile. When it equals metadata.generation, status.status describes the current spec"
                 normalized:
                   type: object
                   description: "Normalized resource requested"
@@ -4345,14 +4351,16 @@ spec:
 # SINGULAR=clickhouseinstallationtemplate
 # PLURAL=clickhouseinstallationtemplates
 # SHORT=chit
-# OPERATOR_VERSION=0.28.0
+# OPERATOR_VERSION=0.28.1
 #
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   name: clickhouseinstallationtemplates.clickhouse.altinity.com
   labels:
-    clickhouse.altinity.com/chop: 0.28.0
+    clickhouse.altinity.com/chop: 0.28.1
+  annotations:
+    helm.sh/resource-policy: keep
 spec:
   group: clickhouse.altinity.com
   scope: Namespaced
@@ -4575,6 +4583,10 @@ spec:
                   type: integer
                   minimum: 0
                   description: "Generation"
+                observedGeneration:
+                  type: integer
+                  minimum: 0
+                  description: "metadata.generation of the last finished reconcile. When it equals metadata.generation, status.status describes the current spec"
                 normalized:
                   type: object
                   description: "Normalized resource requested"
@@ -8689,7 +8701,9 @@ kind: CustomResourceDefinition
 metadata:
   name: clickhouseoperatorconfigurations.clickhouse.altinity.com
   labels:
-    clickhouse.altinity.com/chop: 0.28.0
+    clickhouse.altinity.com/chop: 0.28.1
+  annotations:
+    helm.sh/resource-policy: keep
 spec:
   group: clickhouse.altinity.com
   scope: Namespaced
@@ -9647,7 +9661,7 @@ spec:
                       type: integer
                       description: |
                         revisionHistoryLimit is the maximum number of revisions that will be
-                        maintained in the StatefulSet's revision history.                         
+                        maintained in the StatefulSet's revision history.
                         Look details in `statefulset.spec.revisionHistoryLimit`
                 pod:
                   type: object
@@ -9656,8 +9670,39 @@ spec:
                     terminationGracePeriod:
                       type: integer
                       description: |
-                        Optional duration in seconds the pod needs to terminate gracefully. 
+                        Optional duration in seconds the pod needs to terminate gracefully.
                         Look details in `pod.spec.terminationGracePeriodSeconds`
+                    localhostHostAlias:
+                      # StringBool is polymorphic — accepts native YAML
+                      # bool (true/false), integer (0/1), or string from
+                      # the recognized vocabulary. Normalized by
+                      # pkg/apis/common/types StringBool.UnmarshalJSON.
+                      # Structural-schema rules don't natively support
+                      # bool|int|string union, so we use the documented
+                      # escape hatch x-kubernetes-preserve-unknown-fields.
+                      x-kubernetes-preserve-unknown-fields: true
+                      description: |
+                        Whether to add `127.0.0.1 <host service name>` to `pod.spec.hostAliases` of every ClickHouse and Keeper pod.
+                        Default "yes". With it ClickHouse always sees its own replica in `remote_servers` as local.
+                        Turn it off only when an admission policy forbids hostAliases (e.g. Gatekeeper podsecurity):
+                        then ClickHouse resolves its own name through DNS once, when it loads `remote_servers`, and may
+                        treat its own replica as remote until `remote_servers` is loaded again (`prefer_localhost_replica`
+                        stops working, parallel replicas queries fail). Keeper does not need it. Changing it restarts all pods.
+                        See docs/operator_configuration.md#pod
+                    localhostHostAliasIPv6:
+                      # StringBool is polymorphic — accepts native YAML
+                      # bool (true/false), integer (0/1), or string from
+                      # the recognized vocabulary. Normalized by
+                      # pkg/apis/common/types StringBool.UnmarshalJSON.
+                      # Structural-schema rules don't natively support
+                      # bool|int|string union, so we use the documented
+                      # escape hatch x-kubernetes-preserve-unknown-fields.
+                      x-kubernetes-preserve-unknown-fields: true
+                      description: |
+                        Whether to add `::1 <host service name>` after the `127.0.0.1` alias, when `localhostHostAlias` is on.
+                        Default "no". Needed on IPv6-only clusters, where ClickHouse skips the `127.0.0.1` alias.
+                        Pods with an IPv6 address pick `::1`, so ClickHouse must listen on `::`. Changing it restarts all pods.
+                        See docs/operator_configuration.md#pod
                 backup:
                   type: object
                   description: "EXPERIMENTAL. Defaults of operator-managed backup, see docs/backup.md"
@@ -9728,14 +9773,16 @@ spec:
 ---
 # Template Parameters:
 #
-# OPERATOR_VERSION=0.28.0
+# OPERATOR_VERSION=0.28.1
 #
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   name: clickhousekeeperinstallations.clickhouse-keeper.altinity.com
   labels:
-    clickhouse-keeper.altinity.com/chop: 0.28.0
+    clickhouse-keeper.altinity.com/chop: 0.28.1
+  annotations:
+    helm.sh/resource-policy: keep
 spec:
   group: clickhouse-keeper.altinity.com
   scope: Namespaced
@@ -9958,6 +10005,10 @@ spec:
                   type: integer
                   minimum: 0
                   description: "Generation"
+                observedGeneration:
+                  type: integer
+                  minimum: 0
+                  description: "metadata.generation of the last finished reconcile. When it equals metadata.generation, status.status describes the current spec"
                 normalized:
                   type: object
                   description: "Normalized resource requested"
@@ -9966,6 +10017,11 @@ spec:
                 normalizedCompleted:
                   type: object
                   description: "Normalized resource completed"
+                  nullable: true
+                  x-kubernetes-preserve-unknown-fields: true
+                actionPlan:
+                  type: object
+                  description: "Action Plan"
                   nullable: true
                   x-kubernetes-preserve-unknown-fields: true
                 hostsWithTablesCreated:
@@ -10908,14 +10964,16 @@ spec:
 ---
 # Template Parameters:
 #
-# OPERATOR_VERSION=0.28.0
+# OPERATOR_VERSION=0.28.1
 #
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   name: clickhousebackups.clickhouse.altinity.com
   labels:
-    clickhouse.altinity.com/chop: 0.28.0
+    clickhouse.altinity.com/chop: 0.28.1
+  annotations:
+    helm.sh/resource-policy: keep
 spec:
   group: clickhouse.altinity.com
   scope: Namespaced
@@ -11622,7 +11680,9 @@ kind: CustomResourceDefinition
 metadata:
   name: clickhousebackupschedules.clickhouse.altinity.com
   labels:
-    clickhouse.altinity.com/chop: 0.28.0
+    clickhouse.altinity.com/chop: 0.28.1
+  annotations:
+    helm.sh/resource-policy: keep
 spec:
   group: clickhouse.altinity.com
   scope: Namespaced
@@ -12544,7 +12604,9 @@ kind: CustomResourceDefinition
 metadata:
   name: clickhouserestores.clickhouse.altinity.com
   labels:
-    clickhouse.altinity.com/chop: 0.28.0
+    clickhouse.altinity.com/chop: 0.28.1
+  annotations:
+    helm.sh/resource-policy: keep
 spec:
   group: clickhouse.altinity.com
   scope: Namespaced

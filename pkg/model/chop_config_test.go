@@ -15,6 +15,7 @@
 package model
 
 import (
+	"encoding/json"
 	"testing"
 
 	api "github.com/altinity/clickhouse-operator/pkg/apis/clickhouse.altinity.com/v1"
@@ -444,5 +445,58 @@ func TestNewSettingsChangeableWithoutRestart(t *testing.T) {
 	}
 	if (SettingsChangeableWithoutRestart(nil)).Contains("max_concurrent_queries") {
 		t.Fatal("an empty set leaves every setting to configurationRestartPolicy")
+	}
+}
+
+// TestSecretBackedSettingRestart pins that a setting taken from a Secret restarts ClickHouse when it changes,
+// and not on every reconcile. The ancestor goes through JSON, as the operator stores it.
+func TestSecretBackedSettingRestart(t *testing.T) {
+	const name = "interserver_http_credentials/password"
+	fromSecret := func() *api.Setting {
+		return api.NewSettingScalar("").SetAttribute("from_env", "CONFIGURATION_SETTINGS_PASSWORD")
+	}
+	with := func(password *api.Setting, threads string) *api.Settings {
+		settings := api.NewSettings().SetScalarsFromMap(map[string]string{"max_thread_pool_size": threads})
+		if password != nil {
+			settings.Set(name, password)
+		}
+		return settings
+	}
+
+	for _, tt := range []struct {
+		name     string
+		old, new *api.Settings
+		want     bool
+	}{
+		{"unchanged", with(fromSecret(), "10"), with(fromSecret(), "10"), false},
+		{"another setting changed", with(fromSecret(), "10"), with(fromSecret(), "20"), true},
+		{"value moved into a Secret", with(api.NewSettingScalar("plain"), "10"), with(fromSecret(), "10"), true},
+		{"value moved out of a Secret", with(fromSecret(), "10"), with(api.NewSettingScalar("plain"), "10"), true},
+		{"added", with(nil, "10"), with(fromSecret(), "10"), true},
+		{"removed", with(fromSecret(), "10"), with(nil, "10"), true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			applyRestartPolicy(t, false)
+			data, err := json.Marshal(tt.old)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stored := api.NewSettings()
+			if err := json.Unmarshal(data, stored); err != nil {
+				t.Fatal(err)
+			}
+
+			global := hostWithZKAndSettings(nil, nil, stored, tt.new)
+			local := hostWithZKAndSettings(nil, nil, nil, nil)
+			local.GetAncestor().Settings, local.Settings = stored, tt.new
+			for level, host := range map[string]*api.Host{"global": global, "local": local} {
+				if got := IsServerSettingsChanged(host); got != tt.want {
+					t.Errorf("%s: IsServerSettingsChanged = %v, want %v", level, got, tt.want)
+				}
+				if got := IsConfigurationChangeRequiresReboot(host, nil); got != tt.want {
+					t.Errorf("%s: IsConfigurationChangeRequiresReboot = %v, want %v", level, got, tt.want)
+				}
+			}
+		})
 	}
 }

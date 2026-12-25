@@ -98,6 +98,8 @@ operator:
   # Rendered as `CHOP_LOGGER_V` env var, which overrides `logger.v` of the operator configuration for the clickhouse-operator only.
   # Empty value keeps `logger.v` from the operator configuration.
   logVerbosity: ""
+  # operator.metricsPortName -- name of the operator metrics port (9999). Use a unique IANA service name and update references in custom probes and monitors when renaming it.
+  metricsPortName: op-metrics
   # operator.livenessProbe -- optional liveness probe for the clickhouse-operator container
   # check `kubectl explain pod.spec.containers.livenessProbe` for details
   # example:
@@ -118,6 +120,8 @@ operator:
   readinessProbe: null
 metrics:
   enabled: true
+  # metrics.portName -- name of the metrics-exporter port (8888). Use a unique IANA service name and update references in custom probes and monitors when renaming it.
+  portName: ch-metrics
   image:
     # metrics.image.registry -- optional image registry prefix (e.g. 1234567890.dkr.ecr.us-east-1.amazonaws.com)
     registry: ""
@@ -204,6 +208,9 @@ rbac:
   create: true
   # rbac.namespaceScoped -- specifies whether to create roles and rolebindings at the cluster level or namespace level
   namespaceScoped: false
+  aggregate:
+    # rbac.aggregate.enabled -- opt-in: create ClusterRoles aggregated into the builtin `view`, `edit` and `admin` roles for the operator CRDs (requires rbac.create, skipped when rbac.namespaceScoped). `view` gets read on ClickHouseKeeperInstallation only; `edit`/`admin` read ClickHouseInstallation, ClickHouseInstallationTemplate and ClickHouseOperatorConfiguration and write all but ClickHouseOperatorConfiguration
+    enabled: false
 secret:
   # secret.create -- create a secret with operator credentials
   create: true
@@ -232,7 +239,7 @@ podSecurityContext:
 topologySpreadConstraints: []
 serviceMonitor:
   # serviceMonitor.enabled -- ServiceMonitor Custom resource is created for a [prometheus-operator](https://github.com/prometheus-operator/prometheus-operator)
-  # In serviceMonitor will be created two endpoints ch-metrics on port 8888 and op-metrics # 9999, plus a separate keeper-metrics ServiceMonitor when `serviceMonitor.keeperMetrics.enabled` is also set. You can specify interval, scrapeTimeout, relabelings, metricRelabelings for each endpoint below
+  # Endpoints use `operator.metricsPortName` (9999) and, when the exporter is enabled, `metrics.portName` (8888). A separate Keeper ServiceMonitor is created when `serviceMonitor.keeperMetrics.enabled` is also set. You can specify interval, scrapeTimeout, relabelings, and metricRelabelings for each endpoint below.
   enabled: false
   # serviceMonitor.additionalLabels -- additional labels for service monitor
   additionalLabels: {}
@@ -1005,6 +1012,16 @@ configs:
         # SIGTERM and SIGKILL during Pod termination process.
         # Increase this number is case of slow shutdown.
         terminationGracePeriod: 30
+        # Whether to add "127.0.0.1 <host service name>" to hostAliases of every ClickHouse and Keeper pod.
+        # Keep "yes" unless an admission policy forbids hostAliases (e.g. Gatekeeper podsecurity).
+        # With "no" ClickHouse may treat its own replica as remote: prefer_localhost_replica stops working
+        # and parallel replicas queries fail. Keeper does not need it. Changing it restarts all pods.
+        # See docs/operator_configuration.md#pod
+        localhostHostAlias: "yes"
+        # Whether to add "::1 <host service name>" after the 127.0.0.1 alias, when localhostHostAlias is on.
+        # Needed on IPv6-only clusters, where ClickHouse skips the 127.0.0.1 alias.
+        # Pods with an IPv6 address pick ::1, so ClickHouse must listen on ::. Changing it restarts all pods.
+        localhostHostAliasIPv6: "no"
       ################################################
       ##
       ## Backup section

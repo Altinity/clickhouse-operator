@@ -1,0 +1,54 @@
+name: build_operatorhub_manifest
+
+# On a PR from a release branch (0.28.1) to master, builds the OperatorHub bundle and commits it to the release branch.
+# After the release, create_pr_operatorhub publishes the bundle from master.
+on:
+  pull_request:
+    branches:
+      - master
+
+concurrency:
+  group: build_operatorhub_manifest-${{ github.head_ref }}
+
+jobs:
+  build_operatorhub_manifest:
+    name: Build OperatorHub manifest
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      HEAD_REF: ${{ github.head_ref }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.head_ref }}
+
+      - name: Check it is a release branch
+        id: branch
+        run: |
+          if [[ "${HEAD_REF}" == "$(cat release)" ]]; then
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "${HEAD_REF} is not the branch of release $(cat release), nothing to do"
+          fi
+
+      - name: Build manifest
+        if: steps.branch.outputs.release == 'true'
+        run: ./dev/build_operatorhub_manifest.sh
+
+      # A push made with GITHUB_TOKEN starts no workflows, so this one does not start itself again
+      - name: Commit to the release branch
+        if: steps.branch.outputs.release == 'true'
+        run: |
+          set -euo pipefail
+          git add deploy/operatorhub
+          if git diff --cached --quiet; then
+            echo "The committed manifest is up to date"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "env: hub manifests"
+          git push origin "HEAD:refs/heads/${HEAD_REF}"

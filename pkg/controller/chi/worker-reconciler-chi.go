@@ -23,7 +23,6 @@ import (
 	apps "k8s.io/api/apps/v1"
 	core "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
-	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	log "github.com/altinity/clickhouse-operator/pkg/announcer"
 	api "github.com/altinity/clickhouse-operator/pkg/apis/clickhouse.altinity.com/v1"
@@ -39,6 +38,7 @@ import (
 	"github.com/altinity/clickhouse-operator/pkg/interfaces"
 	"github.com/altinity/clickhouse-operator/pkg/model"
 	"github.com/altinity/clickhouse-operator/pkg/model/chi/config"
+	"github.com/altinity/clickhouse-operator/pkg/model/chi/namer"
 	commonNormalizer "github.com/altinity/clickhouse-operator/pkg/model/common/normalizer"
 	"github.com/altinity/clickhouse-operator/pkg/util"
 )
@@ -61,6 +61,20 @@ func (w *worker) reconcileCR(ctx context.Context, old, new *api.ClickHouseInstal
 		w.a.M(new).F().Info("isAfterFinalizerInstalled - continue reconcile-1")
 	}
 
+	// Nothing but the retry timer reacts to a CR that is already aborted for its keeper: a pass here would only
+	// abort again. Only while the timer is pending: without it nothing would reconcile the CR.
+	_, retryPending := w.c.keeperRetries.Load(util.NamespaceNameString(new))
+	if retryPending && old != nil && !afterFinalizerInstalled && old.GetGeneration() == new.GetGeneration() && hasAbortReason(new, api.StatusReasonKeeperUnresolved) {
+		w.a.V(1).M(new).F().Info("CR is aborted for an unresolved keeper, waiting for the retry")
+		return nil
+	}
+	old, putOff := w.putOffUntilKeepersReady(ctx, old, new)
+	if putOff {
+		w.a.V(1).M(new).F().Info("Keeper of the CR is not ready, the reconcile is put off")
+		return nil
+	}
+	afterFinalizerInstalled = w.isAfterFinalizerInstalled(old, new)
+
 	w.a.M(new).S().P()
 	defer w.a.M(new).E().P()
 
@@ -77,10 +91,21 @@ func (w *worker) reconcileCR(ctx context.Context, old, new *api.ClickHouseInstal
 	// the CR permanently.
 
 	raw := new
-	new = w.buildCR(ctx, raw)
-	new, backupSecretChanged := w.prepareBackupSecret(ctx, new, func() *api.ClickHouseInstallation {
-		return w.buildCR(ctx, raw)
-	})
+	// Captured before buildCR: the normalized CR does not carry the previous abort.
+	keeperRetry := hasAbortReason(raw, api.StatusReasonKeeperUnresolved)
+	new, keeperErr := w.buildCR(ctx, raw)
+	backupSecretChanged := false
+	// An aborted CR is not rebuilt
+	keeperAborted := w.abortForUnresolvedKeeper(new, keeperErr)
+	if !keeperAborted {
+		new, backupSecretChanged = w.prepareBackupSecret(ctx, new, func() *api.ClickHouseInstallation {
+			// The rebuilt CR is the one reconciled, so its keeper resolution is the one that counts
+			var cr *api.ClickHouseInstallation
+			cr, keeperErr = w.buildCR(ctx, raw)
+			return cr
+		})
+		keeperAborted = w.abortForUnresolvedKeeper(new, keeperErr)
+	}
 
 	// If buildCR's normalize already aborted the CR (e.g. FIPS strict rejected
 	// plain-text ZooKeeper), persist the abort and skip reconcile — otherwise
@@ -100,14 +125,21 @@ func (w *worker) reconcileCR(ctx context.Context, old, new *api.ClickHouseInstal
 			WithEvent(new, a.EventActionReconcile, a.EventReasonReconcileFailed).
 			WithAction(new).
 			M(new).F().
-			Warning("Normalize marked CR Aborted — skipping reconcile (recovery via spec edit): %s", abortErr)
-		_ = w.c.updateCRObjectStatus(ctx, new, types.UpdateStatusOptions{
+			Warning("Normalize marked CR Aborted — skipping reconcile (recovery via spec edit or auto-recovery): %s", abortErr)
+		new.EnsureStatus().SetObservedGeneration(new.GetGeneration())
+		saveErr := w.c.updateCRObjectStatus(ctx, new, types.UpdateStatusOptions{
 			CopyStatusOptions: types.CopyStatusOptions{
 				CopyStatusFieldGroup: types.CopyStatusFieldGroup{
 					FieldGroupMain: true,
 				},
 			},
 		})
+		if saveErr != nil {
+			w.a.M(new).F().Error("Unable to save the abort status of the CR: %v", saveErr)
+		}
+		if keeperAborted {
+			w.retryUnresolvedKeeper(new, keeperErr, saveErr)
+		}
 		metrics.CRReconcilesAborted(ctx, new)
 		return nil
 	}
@@ -123,6 +155,7 @@ func (w *worker) reconcileCR(ctx context.Context, old, new *api.ClickHouseInstal
 		if new.EnsureStatus().GetStatus() == api.StatusInProgress || new.EnsureRuntime().ActionPlan.HasActionsToDo() {
 			// Either was mid-reconcile when suspended, or has pending changes suppressed by suspend — mark as Aborted
 			new.EnsureStatus().ReconcileAbort()
+			new.EnsureStatus().SetObservedGeneration(new.GetGeneration())
 			_ = w.c.updateCRObjectStatus(ctx, new, types.UpdateStatusOptions{
 				CopyStatusOptions: types.CopyStatusOptions{
 					CopyStatusFieldGroup: types.CopyStatusFieldGroup{
@@ -137,9 +170,17 @@ func (w *worker) reconcileCR(ctx context.Context, old, new *api.ClickHouseInstal
 				Warning("reconcile aborted due to suspend")
 			metrics.CRReconcilesAborted(ctx, new)
 		} else {
+			w.markGenerationObserved(ctx, raw)
 			metrics.CRReconcilesCompleted(ctx, new)
 		}
 		return nil
+	}
+
+	// The nodes found are used, the timer picks up the rest: an abort would block the CR for as long as a scale-up
+	// of the keeper takes. Ahead of the gate, so that a restarted operator resumes the checks.
+	if !new.IsStopped() && w.c.keeperHasMissingHosts(ctx, new) {
+		w.a.V(1).M(new).F().Warning("Not all hosts of the keeper are resolved yet, will check it again")
+		w.scheduleKeeperRetry(new, false)
 	}
 
 	// The ordering of the remaining checks lives in decideReconcileGate so it can be tested
@@ -152,6 +193,7 @@ func (w *worker) reconcileCR(ctx context.Context, old, new *api.ClickHouseInstal
 		hasUnhealthyHosts:               hasUnhealthyHosts,
 		operatorIPTheSame:               operatorIPTheSame,
 		backupSecretChanged:             backupSecretChanged,
+		keeperRetry:                     keeperRetry,
 		hasHostNeedingStuckRecovery:     func() bool { return w.crHasHostNeedingStuckRecovery(ctx, new) },
 		passwordSecretChanged:           passwordSecretReconcile(ctx),
 	}); decision {
@@ -165,12 +207,15 @@ func (w *worker) reconcileCR(ctx context.Context, old, new *api.ClickHouseInstal
 		w.a.M(new).F().Info("Referenced password Secret changed - continue reconcile to refresh users configuration")
 	case gateBackupSecretChanged:
 		w.a.M(new).F().Info("Backup Secret created or completed - continue reconcile to give the sidecars its new REST API credentials")
+	case gateKeeperRetry:
+		w.a.M(new).F().Info("CR was aborted for an unresolved keeper - continue reconcile to retry it")
 	case gateStuckHostRecovery:
 		w.a.M(new).F().Info("CR has a sustained-NotReady host - continue reconcile for stuck-host recovery")
 	case gateUnhealthyHosts:
 		w.a.M(new).F().Warning("Unhealthy hosts detected - continue reconcile for recovery")
 	case gateNothingToDo:
 		w.a.M(new).F().Info("No reconcile work - abort reconcile. Decision: %s", decision)
+		w.markGenerationObserved(ctx, raw)
 		metrics.CRReconcilesCompleted(ctx, new)
 		return nil
 	default:
@@ -232,7 +277,8 @@ func (w *worker) reconcileCR(ctx context.Context, old, new *api.ClickHouseInstal
 	return nil
 }
 
-func (w *worker) buildCR(ctx context.Context, _cr *api.ClickHouseInstallation) *api.ClickHouseInstallation {
+// buildCR returns the normalized CR, and the error of a keeper reference that could not be resolved (the CR is built anyway).
+func (w *worker) buildCR(ctx context.Context, _cr *api.ClickHouseInstallation) (*api.ClickHouseInstallation, error) {
 	// Resolve all keeper references before normalization — populates ZookeeperConfig.Nodes from KeeperRef
 	_cr, err := w.resolveAllKeeperReferences(ctx, _cr)
 	if err != nil {
@@ -277,16 +323,23 @@ func (w *worker) buildCR(ctx context.Context, _cr *api.ClickHouseInstallation) *
 	cr.EnsureStatus().SetActionPlan(actionPlan)
 	w.a.V(1).M(cr).Info("%s", actionPlan.Log("buildCR"))
 
-	return cr
+	if err == nil {
+		err = unresolvedKeeperError(cr)
+	}
+	return cr, err
 }
 
-func (w *worker) buildCRFromObj(ctx context.Context, obj meta.Object) (*api.ClickHouseInstallation, error) {
-	_cr, err := w.c.GetCR(obj)
-	if err != nil {
-		w.a.M(obj).F().Error("UNABLE-1 to find obj by labels: %v err: %v", obj.GetLabels(), err)
-		return nil, err
+// abortForUnresolvedKeeper aborts the reconcile of a CR whose keeper reference could not be resolved, and reports
+// whether it did. The ZooKeeper config of such a CR is empty or partial: publishing it would leave replicated
+// tables readonly, and saving it as the ancestor would make it the baseline of the next action plan.
+// Recovery: the caller saves the status and calls retryUnresolvedKeeper.
+// Not for a stopped or suspended CR: stopping must not depend on the keeper.
+func (w *worker) abortForUnresolvedKeeper(cr *api.ClickHouseInstallation, keeperErr error) bool {
+	if keeperErr == nil || cr.IsStopped() || cr.Spec.Suspend.Value() {
+		return false
 	}
-	return w.buildCR(ctx, _cr), nil
+	cr.EnsureStatus().ReconcileAbortWithReason(api.StatusReasonKeeperUnresolved, keeperErr.Error())
+	return true
 }
 
 func (w *worker) buildTemplates(chi *api.ClickHouseInstallation) (templates []*api.ClickHouseInstallation) {
@@ -501,12 +554,22 @@ func (w *worker) reconcileCRAuxObjectsFinal(ctx context.Context, cr *api.ClickHo
 	// Host rollout has finished, so a Secret that hotReload no longer uses can
 	// be removed once the new Pods have dropped the projected volume. The
 	// preliminary pass keeps it while the previous Pods still mount it.
-	if !cr.GetRuntime().GetAttributes().GetHotReloadUsers() {
+	// The same holds for the users ConfigMap the spec no longer selects.
+	if deferred {
+		return err
+	}
+	if !namer.UsesHotReloadUsers(cr) {
 		if delErr := w.deleteObsoleteHotReloadUsersSecret(ctx, cr); delErr != nil {
 			w.a.F().Error("failed to delete obsolete hot-reload users Secret. err: %v", delErr)
 			if err == nil {
 				err = delErr
 			}
+		}
+	}
+	if delErr := w.deleteInactiveUsersConfigMap(ctx, cr); delErr != nil {
+		w.a.F().Error("failed to delete inactive users ConfigMap. err: %v", delErr)
+		if err == nil {
+			err = delErr
 		}
 	}
 	return err
@@ -566,8 +629,7 @@ func (w *worker) restartNewlyAddedHosts(ctx context.Context, cr *api.ClickHouseI
 		// none can hit CLUSTER_DOESNT_EXIST (no pre-existing cluster-dependent objects at first
 		// boot) - restarting them would just add a pointless restart to every fresh install.
 		// IsInNewCluster() (no ancestor AND all hosts added this reconcile) is true exactly for a
-		// brand-new cluster; a scale-up added only some hosts, so it is false there. Same predicate
-		// shouldMigrateTables uses to tell a scale-up host from a fresh-cluster host.
+		// brand-new cluster; a scale-up added only some hosts, so it is false there.
 		if host.IsInNewCluster() {
 			return nil
 		}
@@ -1176,16 +1238,31 @@ func (w *worker) reconcileShardService(ctx context.Context, shard api.IShard) er
 	return err
 }
 
+// errHostStorageLost marks a reconcile error of a host whose storage loss was detected in this pass.
+// Such a host is an empty replica until its schema is restored.
+var errHostStorageLost = errors.New("host storage lost")
+
+// withStorageLost marks err so that shouldRestoreHostToServiceOnDeferral can tell the host is empty.
+func withStorageLost(err error, lost bool) error {
+	if err == nil || !lost {
+		return err
+	}
+	return fmt.Errorf("%w: %w", errHostStorageLost, err)
+}
+
 // shouldRestoreHostToServiceOnDeferral reports whether a host whose reconcile ended in a deferral
 // must still be put back into the Services it was drained from. Extracted so the decision is
 // reachable from a test - the surrounding reconcileHost needs a live cluster.
 //
-// Only a host that already reached ObjectStatusCreated qualifies. A still-Requested host has never
-// carried a schema, and re-admitting one is the hazard the deferral exists to prevent; an existing
-// replica, by contrast, was serving before this pass and loses its ready mark to
-// reconcileHostPrepare, so leaving it out is a regression rather than a safeguard.
+// An existing replica was serving before this pass and loses its ready mark to
+// reconcileHostPrepare, so leaving it out is a regression. The exceptions are the hosts known to
+// have no schema: a never-created host, and a host whose storage loss was detected in this pass.
+// Re-admitting an empty replica is the hazard the deferral exists to prevent.
 func shouldRestoreHostToServiceOnDeferral(host *api.Host, err error) bool {
-	if !errors.Is(err, common.ErrCRUDDeferred) {
+	switch {
+	case !errors.Is(err, common.ErrCRUDDeferred):
+		return false
+	case errors.Is(err, errHostStorageLost):
 		return false
 	}
 	return !host.GetReconcileAttributes().GetStatus().Is(types.ObjectStatusRequested)
@@ -1227,8 +1304,8 @@ func (w *worker) reconcileHost(ctx context.Context, host *api.Host) error {
 		// kubectl - persistent Kubernetes state no later pass can undo, because the only writer
 		// sits past this return.
 		//
-		// A host that never reached ObjectStatusCreated stays out on purpose: re-admitting a
-		// replica that has no schema is the hazard this whole path exists to prevent.
+		// A host without a schema stays out on purpose (never created, or storage lost in this
+		// pass): re-admitting an empty replica is the hazard this whole path exists to prevent.
 		if shouldRestoreHostToServiceOnDeferral(host, err) {
 			_ = w.reconcileHostIncludeIntoAllActivities(ctx, host)
 		}
@@ -1343,6 +1420,8 @@ func (w *worker) reconcileHostMain(ctx context.Context, host *api.Host) error {
 			Info("Data volume missed detected for host: %s.", host.GetName())
 	}
 
+	storageLost := migrateTableOpts.ForceDropReplicaUponStorageLoss()
+
 	// Reconcile Service
 	if err := w.reconcileHostService(ctx, host); err != nil {
 		w.a.V(1).
@@ -1356,7 +1435,7 @@ func (w *worker) reconcileHostMain(ctx context.Context, host *api.Host) error {
 		w.a.V(1).
 			M(host).F().
 			Warning("Reconcile Host Main - unable to reconcile StatefulSet. Host: %s Err: %v", host.GetName(), err)
-		return err
+		return withStorageLost(err, storageLost)
 	}
 
 	// Polish all new volumes that the operator has to create
@@ -1392,7 +1471,7 @@ func (w *worker) reconcileHostMain(ctx context.Context, host *api.Host) error {
 		// Unlike Abort it does not unwind the shard walk; runConcurrently carries on with the
 		// siblings and surfaces the deferral once the pass is done.
 		if errors.Is(err, common.ErrCRUDAbort) || errors.Is(err, common.ErrCRUDDeferred) {
-			return err
+			return withStorageLost(err, storageLost)
 		}
 	}
 
