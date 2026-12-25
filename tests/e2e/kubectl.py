@@ -1009,6 +1009,27 @@ def get_pod_status_full(chi_name, pod_name="", ns=None, shell=None):
     return pod["status"]
 
 
+def pod_identity(pod_name, ns=None, shell=None):
+    """Identity of a pod and its containers, to tell whether the pod was restarted.
+
+    The operator re-creates pods and also restarts ClickHouse in place (SYSTEM SHUTDOWN). An in-place
+    restart leaves pod .status.startTime untouched, only the container startedAt and restartCount change.
+    Two equal identities mean no restart of any kind, different ones mean the pod or a container restarted.
+    """
+    pod = get("pod", pod_name, ns=ns, shell=shell)
+    return {
+        "uid": pod["metadata"]["uid"],
+        "startTime": pod["status"].get("startTime"),
+        "containers": {
+            c["name"]: {
+                "restartCount": c.get("restartCount", 0),
+                "startedAt": c.get("state", {}).get("running", {}).get("startedAt"),
+            }
+            for c in pod["status"].get("containerStatuses", [])
+        },
+    }
+
+
 def get_clickhouse_start(chi_name, ns=None, shell=None):
     pod_name = get_pod_names(chi_name, ns=ns, shell=shell)[0]
     return get_field("pod", pod_name, ".status.containerStatuses[0].state.running.startedAt")
