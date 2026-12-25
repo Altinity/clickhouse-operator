@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 * **Helm chart now supports custom names for metrics ports.** Set `operator.metricsPortName` (port 9999) and `metrics.portName` (port 8888) to rename the ports consistently in the Deployment, Service, and ServiceMonitor. Defaults remain `op-metrics` and `ch-metrics`; update custom probes or external monitors if you rename them. by [@loglapa](https://github.com/loglapa) in [#2205](https://github.com/Altinity/clickhouse-operator/pull/2205). Fixes [#2202](https://github.com/Altinity/clickhouse-operator/issues/2202)
 
-* **CHI and CHK now expose `status.observedGeneration`.** The operator records the `metadata.generation` last reconciled or rejected, allowing tools to distinguish a stale `Completed` status from the result for the current spec. The field is included in the CRD schemas. by [@nicdard](https://github.com/nicdard) in [#2216](https://github.com/Altinity/clickhouse-operator/pull/2216). Fixes [#2215](https://github.com/Altinity/clickhouse-operator/issues/2215)
+* **CHI and CHK now expose `status.observedGeneration`.** The operator records the generation of the spec last reconciled or rejected, so tools can distinguish a stale `Completed` status from the current spec. Follow-up fixes ensure correct tracking during concurrent updates and aborts, and report pending changes on suspended CHKs as `Aborted`. by [@nicdard](https://github.com/nicdard) in [#2216](https://github.com/Altinity/clickhouse-operator/pull/2216), with fixes by [@Slach](https://github.com/Slach) in [#2243](https://github.com/Altinity/clickhouse-operator/pull/2243). Fixes [#2215](https://github.com/Altinity/clickhouse-operator/issues/2215)
 
 ### Changed
 
@@ -49,8 +49,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * **Keeper action plans are now preserved in CHK status.** The ClickHouseKeeperInstallation CRD schema includes `status.actionPlan`, so Kubernetes no longer drops this field from status updates. by [@loglapa](https://github.com/loglapa) in [#2224](https://github.com/Altinity/clickhouse-operator/pull/2224). Fixes [#2221](https://github.com/Altinity/clickhouse-operator/issues/2221)
 
 * **Prometheus now detects unexpected local ClickHouse backups.** Fixed the metric names in the `ClickHouseBackupLocalBackupUnexpectedPresent` alert rule, which previously could not fire for retained or excessive local backups. by [@Bungic](https://github.com/Bungic) in [#2235](https://github.com/Altinity/clickhouse-operator/pull/2235)
-
-* **`observedGeneration` now tracks the correct CHI and CHK spec during concurrent updates.** Completion records the spec actually applied, aborted reconciles report the correct generation, and non-terminal errors no longer advance it. Suspended CHKs now report pending changes as `Aborted` rather than silently skipping them. by [@Slach](https://github.com/Slach) in [#2243](https://github.com/Altinity/clickhouse-operator/pull/2243). Follow-up to [#2216](https://github.com/Altinity/clickhouse-operator/pull/2216)
 
 * **Unchanged Secret-backed ClickHouse settings no longer trigger unnecessary restarts.** Operator restarts and unrelated CHI reconciles no longer restart hosts just because a server setting uses `valueFrom.secretKeyRef`; changes to the referenced Secret key or restart-required settings still roll out. by [@spron-in](https://github.com/spron-in) in [#2247](https://github.com/Altinity/clickhouse-operator/pull/2247). Fixes [#1987](https://github.com/Altinity/clickhouse-operator/issues/1987)
 
