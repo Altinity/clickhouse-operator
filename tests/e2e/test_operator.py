@@ -2855,11 +2855,15 @@ def test_019(self, step=1):
                 assert kubectl.get_count("pv") < pv_count
 
             with And("Replica should be removed from ZooKeeper"):
-                out = clickhouse.query(
-                    chi,
-                    sql="select total_replicas from system.replicas where table='t2'",
-                )
-                assert out == "1"
+                def replica_dropped():
+                    # The operator drops the replica after it marks the CHI Completed
+                    out = clickhouse.query(
+                        chi,
+                        sql="select total_replicas from system.replicas where table='t2'",
+                    )
+                    assert out == "1"
+
+                retry_for(60, 2, "Replica is not dropped from ZooKeeper yet", replica_dropped)
 
     with When("Delete chi"):
         kubectl.delete_chi(chi, ok_undeleted=True)
