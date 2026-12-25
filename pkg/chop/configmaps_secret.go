@@ -29,6 +29,10 @@ import (
 	apiErrors "k8s.io/apimachinery/pkg/api/errors"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	kube "k8s.io/client-go/kubernetes"
+
+	"github.com/kubernetes-sigs/yaml"
+
+	api "github.com/altinity/clickhouse-operator/pkg/apis/clickhouse.altinity.com/v1"
 )
 
 // operatorConfigDir is where the operator image ships its default configuration files
@@ -46,10 +50,16 @@ const configMapsMountTimeout = 5 * time.Minute
 // operatorSecretName is the Secret referenced by clickhouse.access.secret.name in the default config.yaml
 const operatorSecretName = "clickhouse-operator"
 
+// operatorConfigMapName is the ConfigMap with config.yaml
+const operatorConfigMapName = "etc-clickhouse-operator-files"
+
+// outdatedConfigMapSuffix is added to the name of a ConfigMap kept as a copy of an outdated one
+const outdatedConfigMapSuffix = "-before-0.24"
+
 // configMapFolders maps ConfigMap name -> folder, relative to operatorConfigDir, the ConfigMap is filled from
 // and mounted to. Names and folders are the same as in the install bundle (with-configmap deployment template).
 var configMapFolders = map[string]string{
-	"etc-clickhouse-operator-files":            "",
+	operatorConfigMapName:                      "",
 	"etc-clickhouse-operator-confd-files":      "chi/conf.d",
 	"etc-clickhouse-operator-configd-files":    "chi/config.d",
 	"etc-clickhouse-operator-templatesd-files": "chi/templates.d",
@@ -63,16 +73,21 @@ var configMapFolders = map[string]string{
 // CreateDefaultConfigMapsAndSecret creates in the operator's namespace the ConfigMaps with the default
 // operator configuration from the image and the Secret with credentials the operator uses to connect to ClickHouse.
 // Already existing objects are left as they are, so user's edits survive pod restarts and operator upgrades.
+// The only exception is ConfigMaps of an operator older than 0.24.0, see moveOutdatedConfigMaps.
 // It is used by an init container of an OLM deployment, where the bundle can not ship editable ConfigMaps.
-func CreateDefaultConfigMapsAndSecret(kubeClient *kube.Clientset) error {
+func CreateDefaultConfigMapsAndSecret(kubeClient kube.Interface) error {
 	namespace := os.Getenv("OPERATOR_POD_NAMESPACE")
 	if namespace == "" {
 		return fmt.Errorf("OPERATOR_POD_NAMESPACE env var is empty")
 	}
 	ctx := context.Background()
 
-	// Files of the ConfigMaps created here, as they appear in the init container mounts
-	var createdFiles []string
+	if err := moveOutdatedConfigMaps(ctx, kubeClient, namespace); err != nil {
+		return err
+	}
+
+	// Folder in the init container mounts -> files of the ConfigMap created here
+	createdFolders := map[string]map[string]string{}
 
 	for name, folder := range configMapFolders {
 		dir := filepath.Join(operatorConfigDir, folder)
@@ -117,9 +132,7 @@ func CreateDefaultConfigMapsAndSecret(kubeClient *kube.Clientset) error {
 			return fmt.Errorf("create ConfigMap %s/%s: %w", namespace, name, err)
 		}
 		log.Printf("ConfigMap %s/%s created with %d files from %s", namespace, name, len(data), dir)
-		for file := range data {
-			createdFiles = append(createdFiles, filepath.Join(configMapsMountDir, folder, file))
-		}
+		createdFolders[filepath.Join(configMapsMountDir, folder)] = data
 	}
 
 	_, err := kubeClient.CoreV1().Secrets(namespace).Get(ctx, operatorSecretName, meta.GetOptions{})
@@ -152,19 +165,111 @@ func CreateDefaultConfigMapsAndSecret(kubeClient *kube.Clientset) error {
 		log.Printf("Secret %s/%s created", namespace, operatorSecretName)
 	}
 
-	log.Printf("Wait for the kubelet to put %d files of the created ConfigMaps into %s", len(createdFiles), configMapsMountDir)
+	log.Printf("Wait for the kubelet to put %d created ConfigMaps into %s", len(createdFolders), configMapsMountDir)
 	deadline := time.Now().Add(configMapsMountTimeout)
-	for _, file := range createdFiles {
-		for {
-			if _, err := os.Stat(file); err == nil {
-				break
-			}
+	for dir, data := range createdFolders {
+		for !isConfigMapMounted(dir, data) {
 			if time.Now().After(deadline) {
-				return fmt.Errorf("file %s of a created ConfigMap did not appear in the pod volume in %s", file, configMapsMountTimeout)
+				return fmt.Errorf("created ConfigMap did not appear in the pod volume %s in %s", dir, configMapsMountTimeout)
 			}
 			time.Sleep(2 * time.Second)
 		}
 	}
 	log.Printf("Created ConfigMaps are in the pod volumes")
 	return nil
+}
+
+// moveOutdatedConfigMaps renames etc-clickhouse-operator-* ConfigMaps left in the namespace by an operator older
+// than 0.24.0, so the default ones are created instead of them.
+// OLM deployments before 0.28.1 did not mount these ConfigMaps, so they could stay unused in the namespace for years.
+// Their config.yaml points to users.d, config.d and conf.d, while the files are mounted to chi/ and chk/ sub-folders:
+// with such config.yaml the operator finds no default files and breaks all running ClickHouse and Keeper clusters.
+func moveOutdatedConfigMaps(ctx context.Context, kubeClient kube.Interface, namespace string) error {
+	configMaps := kubeClient.CoreV1().ConfigMaps(namespace)
+
+	operatorConfigMap, err := configMaps.Get(ctx, operatorConfigMapName, meta.GetOptions{})
+	if apiErrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("get ConfigMap %s/%s: %w", namespace, operatorConfigMapName, err)
+	}
+	outdated, err := isOutdatedConfig(operatorConfigMap.Data["config.yaml"])
+	if err != nil {
+		return fmt.Errorf("parse config.yaml of ConfigMap %s/%s: %w", namespace, operatorConfigMapName, err)
+	}
+	if !outdated {
+		return nil
+	}
+
+	// The ConfigMap with config.yaml goes last: when the move is interrupted, the next run detects it and continues.
+	// Keeper ConfigMaps appeared in 0.24.0, so they can not be outdated.
+	for _, name := range []string{
+		"etc-clickhouse-operator-confd-files",
+		"etc-clickhouse-operator-configd-files",
+		"etc-clickhouse-operator-templatesd-files",
+		"etc-clickhouse-operator-usersd-files",
+		operatorConfigMapName,
+	} {
+		configMap, err := configMaps.Get(ctx, name, meta.GetOptions{})
+		if apiErrors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("get ConfigMap %s/%s: %w", namespace, name, err)
+		}
+		backup := &core.ConfigMap{
+			ObjectMeta: meta.ObjectMeta{
+				Name:      name + outdatedConfigMapSuffix,
+				Namespace: namespace,
+				Labels:    map[string]string{"app": "clickhouse-operator"},
+			},
+			Data:       configMap.Data,
+			BinaryData: configMap.BinaryData,
+		}
+		if _, err := configMaps.Create(ctx, backup, meta.CreateOptions{}); err != nil && !apiErrors.IsAlreadyExists(err) {
+			return fmt.Errorf("create ConfigMap %s/%s: %w", namespace, backup.Name, err)
+		}
+		if err := configMaps.Delete(ctx, name, meta.DeleteOptions{}); err != nil && !apiErrors.IsNotFound(err) {
+			return fmt.Errorf("delete ConfigMap %s/%s: %w", namespace, name, err)
+		}
+		log.Printf("ConfigMap %s/%s is from an operator older than 0.24.0, moved to %s", namespace, name, backup.Name)
+	}
+	return nil
+}
+
+// isOutdatedConfig checks whether config.yaml does not point to chi/ and chk/ sub-folders, introduced in 0.24.0
+func isOutdatedConfig(configYAML string) (bool, error) {
+	config := api.OperatorConfig{}
+	if err := yaml.Unmarshal([]byte(configYAML), &config); err != nil {
+		return false, err
+	}
+	hasCHI := strings.Contains(config.ClickHouse.Config.File.Path.User, "chi/")
+	hasCHK := strings.Contains(config.Keeper.Config.File.Path.Common, "chk/")
+	return !hasCHI || !hasCHK, nil
+}
+
+// isConfigMapMounted checks whether the folder a ConfigMap is mounted to has exactly the files of the ConfigMap.
+// Contents are compared as well: a volume keeps files of a replaced ConfigMap until the next kubelet sync.
+func isConfigMapMounted(dir string, data map[string]string) bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	files := 0
+	for _, entry := range entries {
+		// Skip mount points of the nested ConfigMaps and ..data links of the kubelet
+		if entry.IsDir() || strings.HasPrefix(entry.Name(), "..") {
+			continue
+		}
+		content, err := os.ReadFile(filepath.Join(dir, entry.Name()))
+		if err != nil {
+			return false
+		}
+		if expected, ok := data[entry.Name()]; !ok || expected != string(content) {
+			return false
+		}
+		files++
+	}
+	return files == len(data)
 }
