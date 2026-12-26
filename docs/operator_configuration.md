@@ -432,6 +432,41 @@ through `::1`, so it must listen on `::`. The default `listen_host` of the opera
 It is off by default because a new alias changes the StatefulSet of every host: turning it on or off
 restarts all ClickHouse and Keeper pods. An unrecognized value leaves it off and gets a warning at startup.
 
+### `pod.securityContext`
+
+A pod `securityContext` for every ClickHouse and Keeper pod whose pod template does not set one. It is
+unset by default. To run ClickHouse and Keeper as the `clickhouse` user of the official images, and have
+Kubernetes give that user the data volumes:
+
+```yaml
+pod:
+  securityContext:
+    runAsUser: 101
+    runAsGroup: 101
+    fsGroup: 101
+    fsGroupChangePolicy: OnRootMismatch
+```
+
+The operator takes it whole: a pod template with a `securityContext` of its own keeps it, and the two
+are not merged. `securityContext: {}` in a pod template keeps that pod out of it. Setting or changing it
+changes the StatefulSet of every host that takes it, so those pods restart.
+
+Like every other setting, it is merged field by field from `config.yaml` and the
+`ClickHouseOperatorConfiguration` resources: a resource can change a field that `config.yaml` sets, but
+cannot remove it.
+
+Before turning it on, check that:
+
+* the images run as that user. The official ClickHouse and Keeper images, and the `clickhouse-backup`
+  sidecar, work as uid 101; other images may not;
+* it applies to every container of the pod, init containers included, that has no `securityContext` of its
+  own. A container that needs root, for example to `chown` a volume, has to set its own `runAsUser: 0`;
+* on OpenShift, the restricted SCCs give each namespace its own uid range and reject `runAsUser: 101`.
+  Leave `runAsUser`, `runAsGroup` and `fsGroup` out there, so the SCC assigns them;
+* with `fsGroup`, Kubernetes changes the group of every file of a volume whose root does not have it yet.
+  On a large volume that happens once and makes the first start slow. `fsGroupChangePolicy: OnRootMismatch`
+  skips it on the next starts.
+
 ## Security
 
 The `security:` block at the chopconf top level (sibling of `clickhouse:`) holds operator-wide hardening defaults across three orthogonal axes: transport hardening (`security.policy`), FIPS cryptographic-module enforcement (`security.fips.enforced`), and workload supply-chain gating (`security.images.policy`). Per-component sub-blocks under it cover ClickHouse-client TLS, ZooKeeper-client TLS, Kubernetes-client TLS, and the operator↔metrics-exporter IPC channel.

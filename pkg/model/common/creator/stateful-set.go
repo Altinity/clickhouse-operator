@@ -86,6 +86,11 @@ func (c *Creator) stsApplyPodTemplate(statefulSet *apps.StatefulSet, template *a
 	if statefulSet.Spec.Template.Spec.TerminationGracePeriodSeconds == nil {
 		statefulSet.Spec.Template.Spec.TerminationGracePeriodSeconds = chop.Config().GetTerminationGracePeriod()
 	}
+
+	// Adjust SecurityContext
+	if statefulSet.Spec.Template.Spec.SecurityContext == nil {
+		statefulSet.Spec.Template.Spec.SecurityContext = chop.Config().GetPodSecurityContext()
+	}
 }
 
 // createPodTemplateSpec creates core.PodTemplateSpec object

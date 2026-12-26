@@ -30,6 +30,7 @@ import (
 	log "github.com/golang/glog"
 	"gopkg.in/yaml.v3"
 
+	core "k8s.io/api/core/v1"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/altinity/clickhouse-operator/pkg/apis/common/types"
@@ -914,6 +915,21 @@ type OperatorConfigStatusFields struct {
 	Errors  *types.StringBool `json:"errors,omitempty"  yaml:"errors,omitempty"`
 }
 
+// OperatorConfigPod sets up ClickHouse and Keeper pods
+type OperatorConfigPod struct {
+	// Grace period for Pod termination.
+	TerminationGracePeriod int `json:"terminationGracePeriod" yaml:"terminationGracePeriod"`
+	// LocalhostHostAlias controls the "127.0.0.1 <host service name>" entry the operator adds to
+	// hostAliases of every ClickHouse and Keeper pod. Default "yes". Turning it off is unsafe,
+	// see IsLocalhostHostAliasEnabled.
+	LocalhostHostAlias types.StringBool `json:"localhostHostAlias" yaml:"localhostHostAlias"`
+	// LocalhostHostAliasIPv6 adds "::1 <host service name>" after the localhost alias. Default "no".
+	// See IsLocalhostHostAliasIPv6Enabled.
+	LocalhostHostAliasIPv6 types.StringBool `json:"localhostHostAliasIPv6" yaml:"localhostHostAliasIPv6"`
+	// SecurityContext is set on every ClickHouse and Keeper pod whose pod template has no securityContext
+	SecurityContext *core.PodSecurityContext `json:"securityContext,omitempty" yaml:"securityContext,omitempty"`
+}
+
 type ConfigCRSource struct {
 	Namespace string
 	Name      string
@@ -958,17 +974,7 @@ type OperatorConfig struct {
 		// Revision history limit
 		RevisionHistoryLimit int `json:"revisionHistoryLimit" yaml:"revisionHistoryLimit"`
 	} `json:"statefulSet" yaml:"statefulSet"`
-	Pod struct {
-		// Grace period for Pod termination.
-		TerminationGracePeriod int `json:"terminationGracePeriod" yaml:"terminationGracePeriod"`
-		// LocalhostHostAlias controls the "127.0.0.1 <host service name>" entry the operator adds to
-		// hostAliases of every ClickHouse and Keeper pod. Default "yes". Turning it off is unsafe,
-		// see IsLocalhostHostAliasEnabled.
-		LocalhostHostAlias types.StringBool `json:"localhostHostAlias" yaml:"localhostHostAlias"`
-		// LocalhostHostAliasIPv6 adds "::1 <host service name>" after the localhost alias. Default "no".
-		// See IsLocalhostHostAliasIPv6Enabled.
-		LocalhostHostAliasIPv6 types.StringBool `json:"localhostHostAliasIPv6" yaml:"localhostHostAliasIPv6"`
-	} `json:"pod" yaml:"pod"`
+	Pod    OperatorConfigPod `json:"pod" yaml:"pod"`
 	Logger struct {
 		// Logger section
 		LogToStderr     string `json:"logtostderr"      yaml:"logtostderr"`
@@ -1972,6 +1978,12 @@ func (c *OperatorConfig) GetLogLevel() (log.Level, error) {
 func (c *OperatorConfig) GetTerminationGracePeriod() *int64 {
 	terminationGracePeriod := int64(c.Pod.TerminationGracePeriod)
 	return &terminationGracePeriod
+}
+
+// GetPodSecurityContext gets a copy of pod securityContext, as expected by
+// statefulSet.Spec.Template.Spec.SecurityContext
+func (c *OperatorConfig) GetPodSecurityContext() *core.PodSecurityContext {
+	return c.Pod.SecurityContext.DeepCopy()
 }
 
 // GetRevisionHistoryLimit gets pointer to revisionHistoryLimit, as expected by

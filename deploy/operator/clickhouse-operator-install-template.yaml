@@ -4727,6 +4727,87 @@ spec:
                         Default "no". Needed on IPv6-only clusters, where ClickHouse skips the `127.0.0.1` alias.
                         Pods with an IPv6 address pick `::1`, so ClickHouse must listen on `::`. Changing it restarts all pods.
                         See docs/operator_configuration.md#pod
+                    securityContext:
+                      type: object
+                      description: |
+                        Pod securityContext of every ClickHouse and Keeper pod whose pod template has none.
+                        Look details in `pod.spec.securityContext`. Unset by default. A pod template that sets its own
+                        securityContext, even an empty one, keeps it. Changing it restarts the pods that take it.
+                        See docs/operator_configuration.md#pod
+                      properties:
+                        runAsUser:
+                          type: integer
+                          format: int64
+                        runAsGroup:
+                          type: integer
+                          format: int64
+                        runAsNonRoot:
+                          type: boolean
+                        fsGroup:
+                          type: integer
+                          format: int64
+                        fsGroupChangePolicy:
+                          type: string
+                          enum:
+                            - "OnRootMismatch"
+                            - "Always"
+                        supplementalGroups:
+                          type: array
+                          items:
+                            type: integer
+                            format: int64
+                        sysctls:
+                          type: array
+                          items:
+                            type: object
+                            required:
+                              - "name"
+                              - "value"
+                            properties:
+                              name:
+                                type: string
+                              value:
+                                type: string
+                        seLinuxOptions:
+                          type: object
+                          properties:
+                            user:
+                              type: string
+                            role:
+                              type: string
+                            type:
+                              type: string
+                            level:
+                              type: string
+                        seccompProfile:
+                          type: object
+                          required:
+                            - "type"
+                          properties:
+                            type:
+                              type: string
+                            localhostProfile:
+                              type: string
+                        appArmorProfile:
+                          type: object
+                          required:
+                            - "type"
+                          properties:
+                            type:
+                              type: string
+                            localhostProfile:
+                              type: string
+                        windowsOptions:
+                          type: object
+                          properties:
+                            gmsaCredentialSpecName:
+                              type: string
+                            gmsaCredentialSpec:
+                              type: string
+                            runAsUserName:
+                              type: string
+                            hostProcess:
+                              type: boolean
                 backup:
                   type: object
                   description: "EXPERIMENTAL. Defaults of operator-managed backup, see docs/backup.md"
@@ -8910,6 +8991,15 @@ data:
       # Needed on IPv6-only clusters, where ClickHouse skips the 127.0.0.1 alias.
       # Pods with an IPv6 address pick ::1, so ClickHouse must listen on ::. Changing it restarts all pods.
       localhostHostAliasIPv6: "no"
+      # Pod securityContext of every ClickHouse and Keeper pod whose pod template has none.
+      # Unset by default: the pod template, or the defaults of Kubernetes, decide. A pod template that sets
+      # its own securityContext, even an empty one, keeps it. Changing it restarts the pods that take it.
+      # See docs/operator_configuration.md#pod
+      # securityContext:
+      #   runAsUser: 101
+      #   runAsGroup: 101
+      #   fsGroup: 101
+      #   fsGroupChangePolicy: OnRootMismatch
     
     ################################################
     ##

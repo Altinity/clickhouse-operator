@@ -428,6 +428,9 @@
                                         "localhostHostAliasIPv6": {
                                             "type": "string"
                                         },
+                                        "securityContext": {
+                                            "type": "object"
+                                        },
                                         "terminationGracePeriod": {
                                             "type": "integer"
                                         }
