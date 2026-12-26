@@ -3,7 +3,7 @@ kind: CustomResourceDefinition
 metadata:
   name: clickhouserestores.clickhouse.altinity.com
   labels:
-    clickhouse.altinity.com/chop: 0.28.1
+    clickhouse.altinity.com/chop: 0.28.2
   annotations:
     helm.sh/resource-policy: keep
 spec:
