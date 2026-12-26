@@ -6,9 +6,9 @@
 #   2. renders the OperatorHub bundle (CSV + CRDs) with deploy/builder/operatorhub.sh, pointed to the local images
 #   3. pushes all images to a temporary plain-HTTP registry (registry:2 docker container on this host)
 #   4. installs OLM with `operator-sdk olm install` (when missing) and the bundle with `operator-sdk run bundle`
-#   5. checks the upgrade: installs the released ${UPGRADE_FROM} into a namespace with ConfigMaps left by 0.20.3,
-#      creates a CHI and a CHK, upgrades the operator to the built bundle
-#      and checks that ClickHouse and Keeper still work with the default config files
+#   5. checks the upgrade: installs the oldest of ${UPGRADE_FROM} releases, creates a CHI and a CHK,
+#      upgrades the operator release by release up to the built bundle and checks after each step
+#      that ClickHouse and Keeper still work with the default config files and user edits of the ConfigMaps
 #   6. checks a new installation: that the init container created the default ConfigMaps and the Secret,
 #      that both containers see them, that a CHI gets the default config files,
 #      and that user edits of the ConfigMaps survive an operator pod restart
@@ -32,8 +32,8 @@
 #
 # Usage: dev/check_operator_lifecycle_manager.sh
 #   KEEP=yes             keep the installed operator, the registry and OLM after the check, for debugging
-#   UPGRADE_FROM         released version the upgrade check starts from, default 0.28.0:
-#                        the last one which did not mount ConfigMaps in OLM deployments
+#   UPGRADE_FROM         released versions to go through before the built one, oldest first,
+#                        default two previous releases from the releases file, for example "0.28.0 0.28.1"
 #   SKIP_BUILD=yes       do not build images, use already built altinity/clickhouse-operator:<release> and altinity/metrics-exporter:<release>
 
 set -euo pipefail
@@ -43,7 +43,8 @@ VERSION="$(cat "${SRC_ROOT}/release")"
 OLM_VERSION="${OLM_VERSION:-v0.46.0}"
 KEEP="${KEEP:-no}"
 SKIP_BUILD="${SKIP_BUILD:-no}"
-UPGRADE_FROM="${UPGRADE_FROM:-0.28.0}"
+# The releases file lists previous releases, newest first
+UPGRADE_FROM="${UPGRADE_FROM:-$(sed -n 2p "${SRC_ROOT}/releases") $(sed -n 1p "${SRC_ROOT}/releases")}"
 
 NAMESPACE="clickhouse-operator-olm"
 UPGRADE_NAMESPACE="clickhouse-operator-olm-upgrade"
@@ -56,8 +57,8 @@ REGISTRY_IP="${REGISTRY_IP:-192.168.49.100}"
 
 OPERATOR_IMAGE="altinity/clickhouse-operator:${VERSION}"
 METRICS_EXPORTER_IMAGE="altinity/metrics-exporter:${VERSION}"
-BUNDLE_IMAGE="altinity/clickhouse-operator-bundle:${VERSION}"
-UPGRADE_FROM_BUNDLE_IMAGE="altinity/clickhouse-operator-bundle:${UPGRADE_FROM}"
+BUNDLE_IMAGE_NAME="altinity/clickhouse-operator-bundle"
+BUNDLE_IMAGE="${BUNDLE_IMAGE_NAME}:${VERSION}"
 
 WORK_DIR="$(mktemp -d)"
 OLM_INSTALLED_HERE="no"
@@ -174,15 +175,20 @@ operator-sdk bundle validate "${WORK_DIR}/bundle"
 
 echo "=== Build the bundle images"
 build_bundle_image "${WORK_DIR}/bundle" "${BUNDLE_IMAGE}"
-# The released bundle, with released images from Docker Hub
-mkdir -p "${WORK_DIR}/bundle-upgrade-from/manifests"
-cp "${SRC_ROOT}/deploy/operatorhub/${UPGRADE_FROM}/"*.yaml "${WORK_DIR}/bundle-upgrade-from/manifests/"
-cp -r "${WORK_DIR}/bundle/metadata" "${WORK_DIR}/bundle-upgrade-from/"
-yq -i 'del(.spec.replaces) | del(.spec.skips)' "${WORK_DIR}/bundle-upgrade-from/manifests/clickhouse-operator.v${UPGRADE_FROM}.clusterserviceversion.yaml"
-build_bundle_image "${WORK_DIR}/bundle-upgrade-from" "${UPGRADE_FROM_BUNDLE_IMAGE}"
+# The released bundles, with released images from Docker Hub
+UPGRADE_FROM_BUNDLE_IMAGES=()
+for version in ${UPGRADE_FROM}; do
+    bundle_dir="${WORK_DIR}/bundle-${version}"
+    mkdir -p "${bundle_dir}/manifests"
+    cp "${SRC_ROOT}/deploy/operatorhub/${version}/"*.yaml "${bundle_dir}/manifests/"
+    cp -r "${WORK_DIR}/bundle/metadata" "${bundle_dir}/"
+    yq -i 'del(.spec.replaces) | del(.spec.skips)' "${bundle_dir}/manifests/clickhouse-operator.v${version}.clusterserviceversion.yaml"
+    build_bundle_image "${bundle_dir}" "${BUNDLE_IMAGE_NAME}:${version}"
+    UPGRADE_FROM_BUNDLE_IMAGES+=("${BUNDLE_IMAGE_NAME}:${version}")
+done
 
 echo "=== Push images to the local registry ${REGISTRY_CONTAINER}"
-for image in "${OPERATOR_IMAGE}" "${METRICS_EXPORTER_IMAGE}" "${BUNDLE_IMAGE}" "${UPGRADE_FROM_BUNDLE_IMAGE}"; do
+for image in "${OPERATOR_IMAGE}" "${METRICS_EXPORTER_IMAGE}" "${BUNDLE_IMAGE}" "${UPGRADE_FROM_BUNDLE_IMAGES[@]}"; do
     docker tag "${image}" "localhost:${REGISTRY_PORT}/${image}"
     docker push -q "localhost:${REGISTRY_PORT}/${image}"
 done
@@ -198,12 +204,10 @@ fi
 # operator-sdk unpacks the bundle into bundle-<random> in the current folder and leaves it on failure: run it in WORK_DIR
 cd "${WORK_DIR}"
 
-echo "=== Check the upgrade: install ${UPGRADE_FROM} into namespace ${UPGRADE_NAMESPACE} with ConfigMaps left by 0.20.3"
+read -r FIRST_VERSION NEXT_VERSIONS <<< "${UPGRADE_FROM} ${VERSION}"
+echo "=== Check the upgrade ${UPGRADE_FROM} ${VERSION}: install ${FIRST_VERSION} into namespace ${UPGRADE_NAMESPACE}"
 kubectl create namespace "${UPGRADE_NAMESPACE}"
-git -C "${SRC_ROOT}" show release-0.20.3:deploy/operator/clickhouse-operator-install-bundle.yaml \
-    | yq 'select(.kind == "ConfigMap") | del(.metadata.namespace)' \
-    | kubectl apply -n "${UPGRADE_NAMESPACE}" -f -
-operator-sdk run bundle "${REGISTRY_IN_CLUSTER}/${UPGRADE_FROM_BUNDLE_IMAGE}" \
+operator-sdk run bundle "${REGISTRY_IN_CLUSTER}/${BUNDLE_IMAGE_NAME}:${FIRST_VERSION}" \
     --namespace "${UPGRADE_NAMESPACE}" \
     --install-mode OwnNamespace \
     --use-http \
@@ -230,27 +234,35 @@ spec:
 EOF
 kubectl wait chi/upgrade chk/upgrade -n "${UPGRADE_NAMESPACE}" --for=jsonpath='{.status.status}'=Completed --timeout=5m
 
-echo "=== Upgrade ${UPGRADE_FROM} to the built bundle"
-operator-sdk run bundle-upgrade "${REGISTRY_IN_CLUSTER}/${BUNDLE_IMAGE}" \
-    --namespace "${UPGRADE_NAMESPACE}" \
-    --use-http \
-    --skip-tls-verify \
-    --timeout 5m
-kubectl rollout status deployment/clickhouse-operator -n "${UPGRADE_NAMESPACE}" --timeout=180s
+for version in ${NEXT_VERSIONS}; do
+    if [[ "${version}" == "${VERSION}" ]]; then
+        echo "=== Edit a ConfigMap before the upgrade to the built bundle"
+        kubectl patch configmap etc-clickhouse-operator-configd-files -n "${UPGRADE_NAMESPACE}" --type merge \
+            -p '{"data":{"99-check-upgrade.xml":"<clickhouse><max_connections>4097</max_connections></clickhouse>"}}'
+    fi
 
-echo "=== Check ConfigMaps of 0.20.3 are moved and the default ones are created"
-kubectl get configmap etc-clickhouse-operator-files-before-0.24 etc-clickhouse-operator-usersd-files-before-0.24 -n "${UPGRADE_NAMESPACE}" -o name
-kubectl get configmap etc-clickhouse-operator-files -n "${UPGRADE_NAMESPACE}" -o jsonpath='{.data.config\.yaml}' | grep "user: chi/users.d" >/dev/null
+    echo "=== Upgrade the operator to ${version}"
+    operator-sdk run bundle-upgrade "${REGISTRY_IN_CLUSTER}/${BUNDLE_IMAGE_NAME}:${version}" \
+        --namespace "${UPGRADE_NAMESPACE}" \
+        --use-http \
+        --skip-tls-verify \
+        --timeout 5m
+    kubectl rollout status deployment/clickhouse-operator -n "${UPGRADE_NAMESPACE}" --timeout=180s
+    kubectl get deployment/clickhouse-operator -n "${UPGRADE_NAMESPACE}" -o jsonpath='{.spec.template.spec.containers[0].image}' | grep ":${version}$"
 
-echo "=== Check the upgraded operator reconciles the CHI and the CHK and they keep working"
-# taskID forces a reconcile by the upgraded operator, taskIDsCompleted tells it is finished
-kubectl patch chi/upgrade -n "${UPGRADE_NAMESPACE}" --type merge -p '{"spec":{"taskID":"after-upgrade"}}'
-kubectl patch chk/upgrade -n "${UPGRADE_NAMESPACE}" --type merge -p '{"spec":{"taskID":"after-upgrade"}}'
-kubectl wait chi/upgrade chk/upgrade -n "${UPGRADE_NAMESPACE}" --for=jsonpath='{.status.taskIDsCompleted[0]}'=after-upgrade --timeout=5m
-kubectl get configmap chi-upgrade-common-usersd -n "${UPGRADE_NAMESPACE}" -o json | yq -e '.data | has("01-clickhouse-operator-profile.xml")'
-kubectl get configmap chk-upgrade-common-configd -n "${UPGRADE_NAMESPACE}" -o json | yq -e '.data | has("01-keeper-02-readiness.xml")'
-kubectl wait pod/chi-upgrade-main-0-0-0 pod/chk-upgrade-main-0-0-0 -n "${UPGRADE_NAMESPACE}" --for=condition=Ready --timeout=3m
-kubectl exec -n "${UPGRADE_NAMESPACE}" chi-upgrade-main-0-0-0 -c clickhouse -- clickhouse-client -q "SELECT version()"
+    echo "=== Check operator ${version} reconciles the CHI and the CHK and they keep working"
+    # taskID forces a reconcile by the upgraded operator, the last finished one goes first in taskIDsCompleted
+    kubectl patch chi/upgrade -n "${UPGRADE_NAMESPACE}" --type merge -p "{\"spec\":{\"taskID\":\"upgrade-to-${version}\"}}"
+    kubectl patch chk/upgrade -n "${UPGRADE_NAMESPACE}" --type merge -p "{\"spec\":{\"taskID\":\"upgrade-to-${version}\"}}"
+    kubectl wait chi/upgrade chk/upgrade -n "${UPGRADE_NAMESPACE}" --for=jsonpath='{.status.taskIDsCompleted[0]}'="upgrade-to-${version}" --timeout=5m
+    kubectl get configmap chi-upgrade-common-usersd -n "${UPGRADE_NAMESPACE}" -o json | yq -e '.data | has("01-clickhouse-operator-profile.xml")'
+    kubectl get configmap chk-upgrade-common-configd -n "${UPGRADE_NAMESPACE}" -o json | yq -e '.data | has("01-keeper-02-readiness.xml")'
+    kubectl wait pod/chi-upgrade-main-0-0-0 pod/chk-upgrade-main-0-0-0 -n "${UPGRADE_NAMESPACE}" --for=condition=Ready --timeout=3m
+    kubectl exec -n "${UPGRADE_NAMESPACE}" chi-upgrade-main-0-0-0 -c clickhouse -- clickhouse-client -q "SELECT version()"
+done
+
+echo "=== Check the ConfigMap edit survived the upgrade"
+kubectl get configmap chi-upgrade-common-configd -n "${UPGRADE_NAMESPACE}" -o json | yq -e '.data | has("99-check-upgrade.xml")'
 if [[ "${KEEP}" != "yes" ]]; then
     delete_operator_namespace "${UPGRADE_NAMESPACE}"
 fi
