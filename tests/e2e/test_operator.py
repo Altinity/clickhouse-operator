@@ -596,6 +596,8 @@ def test_operator_upgrade(self, manifest, service, version_from, version_to=None
         )
 
         with When(f"upgrade operator to {version_to}"):
+            # Install the current version from the local manifest: its release branch may not exist yet
+            current().context.operator_version = version_to
             util.install_operator_version(version_to)
             time.sleep(15)
 
