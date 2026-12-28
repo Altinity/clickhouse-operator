@@ -5094,6 +5094,103 @@ def test_010036_2(self):
 
 
 @TestScenario
+@Requirements(RQ_SRS_026_ClickHouseOperator_Managing_ReprovisioningVolume("1.0"))
+@Name("test_010036_3. Replica with a lost volume is not served until it catches up")
+def test_010036_3(self):
+    """A replica rebuilt after a lost volume must stay out of the Services while it is fetching the data.
+    https://github.com/Altinity/clickhouse-operator/issues/2140
+
+    For the first replica of the cluster, and then for the other one:
+    1. The peer stops sending parts
+    2. Lose the volume of the replica and reconcile: the table is back, the data is not, no ready label
+    3. The peer sends parts again: the replica gets the data and the ready label
+    """
+    create_shell_namespace_clickhouse_template()
+
+    manifest = "manifests/chi/test-036-volume-re-provisioning-1.yaml"
+    chi = yaml_manifest.get_name(util.get_full_path(manifest))
+    cluster = "simple"
+
+    util.require_keeper(keeper_type=self.context.keeper_type)
+
+    with Given("CHI with two replicas is created"):
+        kubectl.create_and_check(
+            manifest=manifest,
+            check={
+                "apply_templates": {current().context.clickhouse_template},
+                "pod_count": 2,
+                "do_not_delete": 1,
+            },
+        )
+        wait_for_cluster(chi, cluster, 1, 2)
+
+    with And("I create a replicated table with some data"):
+        clickhouse.query(chi, "CREATE DATABASE IF NOT EXISTS test_036 ON CLUSTER '{cluster}'")
+        create_table = """
+            CREATE TABLE IF NOT EXISTS test_036.test_local_036 ON CLUSTER '{cluster}' (a UInt32)
+            Engine = ReplicatedMergeTree('/clickhouse/{installation}/tables/{shard}/{database}/{table}', '{replica}')
+            PARTITION BY tuple()
+            ORDER BY a
+            """.replace("\r", "").replace("\n", "")
+        clickhouse.query(chi, create_table)
+        clickhouse.query(chi, "INSERT INTO test_036.test_local_036 SELECT * FROM numbers(10000)")
+
+    for replica in [0, 1]:
+        sts = f"chi-{chi}-{cluster}-0-{replica}"
+        pvc = f"default-{sts}-0"
+        pod = f"{sts}-0"
+        peer = f"chi-{chi}-{cluster}-0-{1 - replica}-0"
+
+        with When(f"The peer of replica {replica} has the data and stops sending parts"):
+            clickhouse.query(chi, "SYSTEM SYNC REPLICA test_036.test_local_036", pod=peer)
+            clickhouse.query(chi, "SYSTEM STOP REPLICATED SENDS", pod=peer)
+
+        with And(f"The StatefulSet and PVC of replica {replica} are deleted"):
+            kubectl.launch(f"delete sts {sts}")
+            kubectl.launch(f"delete pvc {pvc}")
+            for i in range(1, 10):
+                if kubectl.get_count("sts", sts) == 0 and kubectl.get_count("pvc", pvc) == 0:
+                    break
+                retry_sleep(i, 5, "StatefulSet or PVC is not deleted")
+            assert kubectl.get_count("sts", sts) == 0, error("StatefulSet is not deleted")
+            assert kubectl.get_count("pvc", pvc) == 0, error("PVC is not deleted")
+
+        with And("Reconcile starts"):
+            reconcile_started = time.time()
+            kubectl.force_chi_reconcile(chi, f"reconcile-lost-volume-{replica}", status="InProgress")
+
+        with Then(f"Replica {replica} waits for the data out of the Services"):
+            waiting = False
+            for i in range(1, 30):
+                labels = kubectl.launch(f"get pod {pod} --show-labels", ok_to_fail=True)
+                assert "/ready=yes" not in labels, error("Replica is in the Service before it caught up")
+                waiting = check_operator_logs(
+                    ["Wait for host to catch replication lag - START"],
+                    since_s=int(time.time() - reconcile_started) + 1,
+                    is_assert=False,
+                )
+                if waiting:
+                    break
+                retry_sleep(i, 5, "Operator does not wait for the replica yet")
+            assert waiting, error("Operator did not wait for the replica to catch up")
+            r = clickhouse.query_with_error(chi, pod=pod, sql="SELECT count(*) FROM test_036.test_local_036")
+            assert r == "0", error()
+
+        with When("The peer sends parts again"):
+            clickhouse.query(chi, "SYSTEM START REPLICATED SENDS", pod=peer)
+            kubectl.wait_chi_status(chi, "Completed")
+
+        with Then(f"Replica {replica} has the data and is served again"):
+            r = clickhouse.query_with_error(chi, pod=pod, sql="SELECT count(*) FROM test_036.test_local_036")
+            assert r == "10000", error()
+            labels = kubectl.launch(f"get pod {pod} --show-labels")
+            assert "/ready=yes" in labels, error("Restored replica is not in the Service")
+
+    with Finally("I clean up"):
+        delete_test_namespace()
+
+
+@TestScenario
 @Requirements(RQ_SRS_026_ClickHouseOperator_Managing_StorageManagementSwitch("1.0"))
 @Name("test_010037. StorageManagement switch")
 def test_010037(self):
