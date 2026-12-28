@@ -287,19 +287,19 @@ def wait_operator_restart(chi, wait_objects, shell=None):
 
 
 def check_operator_restart(chi, wait_objects, pod, shell=None):
-    start_time = kubectl.get_field("pod", pod, ".status.startTime", shell=shell)
+    identity = kubectl.pod_identity(pod, shell=shell)
     with When("Restart operator"):
         util.restart_operator(shell=shell)
 
         kubectl.wait_objects(chi, wait_objects, shell=shell)
         kubectl.wait_chi_status(chi, "Completed", shell=shell)
 
-        new_start_time = kubectl.get_field("pod", pod, ".status.startTime", shell=shell)
+        new_identity = kubectl.pod_identity(pod, shell=shell)
 
         with Then("ClickHouse pods should not be restarted during operator's restart"):
-            print(f"pod start_time old: {start_time}")
-            print(f"pod start_time new: {new_start_time}")
-            assert start_time == new_start_time
+            print(f"pod identity old: {identity}")
+            print(f"pod identity new: {new_identity}")
+            assert identity == new_identity
 
 
 def wait_for_operator_pod_restart(old_pod_name, ns=None, timeout=180, shell=None):
@@ -557,7 +557,7 @@ def test_operator_upgrade(self, manifest, service, version_from, version_to=None
                 "do_not_delete": 1,
             },
         )
-        start_time = kubectl.get_field("pod", f"chi-{chi}-{cluster}-0-0-0", ".status.startTime")
+        identity = kubectl.pod_identity(f"chi-{chi}-{cluster}-0-0-0")
 
         with Then("Create tables"):
             for h in [f"chi-{chi}-{cluster}-0-0-0", f"chi-{chi}-{cluster}-1-0-0"]:
@@ -603,9 +603,9 @@ def test_operator_upgrade(self, manifest, service, version_from, version_to=None
             kubectl.wait_objects(chi, {"statefulset": 2, "pod": 2, "service": 3})
 
             with Then("ClickHouse pods should not be restarted during upgrade"):
-                new_start_time = kubectl.get_field("pod", f"chi-{chi}-{cluster}-0-0-0", ".status.startTime")
-                assert start_time == new_start_time, error(
-                    f"{start_time} != {new_start_time}, pod restarted after operator upgrade"
+                new_identity = kubectl.pod_identity(f"chi-{chi}-{cluster}-0-0-0")
+                assert identity == new_identity, error(
+                    f"{identity} != {new_identity}, pod restarted after operator upgrade"
         )
     finally:
         trigger_event.set()
@@ -624,7 +624,7 @@ def test_operator_upgrade(self, manifest, service, version_from, version_to=None
 @TestScenario
 @Name("test_010009. Test operator upgrade")
 @Tags("NO_PARALLEL")
-def test_010009(self, version_from="0.27.0", version_to=None):
+def test_010009(self, version_from="0.28.0", version_to=None):
     if version_to is None:
         version_to = self.context.operator_version
 
@@ -840,16 +840,14 @@ def test_010011(self):
                 assert f"password from_env=\"{user5_password_env}\"" in users_xml
 
         pod = f"chi-{chi}-default-0-0-0"
-        # ClickHouse is restarted in place, pod .status.startTime stays the same
-        started_at_field = ".status.containerStatuses[0].state.running.startedAt"
 
         with When("Reconcile is forced with no change in the CHI"):
-            started_at = kubectl.get_field("pod", pod, started_at_field)
+            identity = kubectl.pod_identity(pod)
             kubectl.force_chi_reconcile(chi, "no-restart")
 
             with Then("ClickHouse is not restarted, as settings from the secret are unchanged"):
-                new_started_at = kubectl.get_field("pod", pod, started_at_field)
-                assert started_at == new_started_at, error(f"{pod} was restarted by a reconcile with no change")
+                new_identity = kubectl.pod_identity(pod)
+                assert identity == new_identity, error(f"{pod} was restarted by a reconcile with no change")
 
         with When("A secret key reference of a setting is changed"):
             kubectl.launch(
@@ -861,8 +859,8 @@ def test_010011(self):
             kubectl.wait_chi_status(chi, "Completed")
 
             with Then("The pod is re-created and gets the new key"):
-                new_started_at = kubectl.get_field("pod", pod, started_at_field)
-                assert started_at != new_started_at, error(f"{pod} was not re-created after the secret key changed")
+                new_identity = kubectl.pod_identity(pod)
+                assert identity != new_identity, error(f"{pod} was not re-created after the secret key changed")
                 envs = kubectl.get_pod_spec(chi)["containers"][0]["env"]
                 keys = [e["valueFrom"]["secretKeyRef"]["key"] for e in envs if e["name"] == sasl_password_env]
                 assert keys == ["KAFKA_SASL_USERNAME"], error(f"{sasl_password_env} refers to {keys}")
@@ -1606,7 +1604,7 @@ def test_010013_1(self):
         for query in create_table_queries:
             clickhouse.query(chi, query)
 
-    start_time = kubectl.get_field("pod", f"chi-{chi}-{cluster}-0-0-0", ".status.startTime")
+    identity = kubectl.pod_identity(f"chi-{chi}-{cluster}-0-0-0")
     with When("I add 1 more shard"):
         kubectl.create_and_check(
             manifest="manifests/chi/test-013-1-2-schema-propagation.yaml",
@@ -1621,8 +1619,8 @@ def test_010013_1(self):
         )
 
     with Then("Unaffected pod should not be restarted"):
-        new_start_time = kubectl.get_field("pod", f"chi-{chi}-{cluster}-0-0-0", ".status.startTime")
-        assert start_time == new_start_time
+        new_identity = kubectl.pod_identity(f"chi-{chi}-{cluster}-0-0-0")
+        assert identity == new_identity
 
     with Then("remote_servers.xml should contain 2 shards"):
         assert get_shards_from_remote_servers(chi, cluster) == 2
@@ -1657,8 +1655,8 @@ def test_010013_1(self):
         )
 
     with Then("Unaffected pod should not be restarted"):
-        new_start_time = kubectl.get_field("pod", f"chi-{chi}-{cluster}-0-0-0", ".status.startTime")
-        assert start_time == new_start_time
+        new_identity = kubectl.pod_identity(f"chi-{chi}-{cluster}-0-0-0")
+        assert identity == new_identity
 
     with Then("remote_servers.xml should contain 1 shard"):
         assert get_shards_from_remote_servers(chi, cluster) == 1
@@ -1901,7 +1899,7 @@ def test_010014_0(self):
         timeout=600,
     )
 
-    start_time = kubectl.get_field("pod", f"chi-{chi_name}-{cluster}-0-0-0", ".status.startTime")
+    identity = kubectl.pod_identity(f"chi-{chi_name}-{cluster}-0-0-0")
 
     schema_objects = [
         "test_local_014",
@@ -2098,8 +2096,8 @@ def test_010014_0(self):
         # Give some time for replication to catch up
         time.sleep(10)
 
-        new_start_time = kubectl.get_field("pod", f"chi-{chi_name}-{cluster}-0-0-0", ".status.startTime")
-        assert start_time == new_start_time
+        new_identity = kubectl.pod_identity(f"chi-{chi_name}-{cluster}-0-0-0")
+        assert identity == new_identity
 
         check_schema_propagation(replicas)
 
@@ -2173,17 +2171,21 @@ def test_010014_0(self):
         with Then("Replica is removed from remote_servers.xml"):
             assert get_replicas_from_remote_servers(chi_name, cluster) == 1
 
-        new_start_time = kubectl.get_field("pod", f"chi-{chi_name}-{cluster}-0-0-0", ".status.startTime")
-        assert start_time == new_start_time
+        new_identity = kubectl.pod_identity(f"chi-{chi_name}-{cluster}-0-0-0")
+        assert identity == new_identity
 
         with And(f"Replica is removed from the {self.context.keeper_type}"):
-            for shard in shards:
+            def replica_dropped(shard):
+                # The operator drops the replica after it marks the CHI Completed
                 out = clickhouse.query(
                     chi_name,
                     f"SELECT max(total_replicas) FROM system.replicas",
                     host=f"chi-{chi_name}-{cluster}-{shard}-0",
                 )
                 assert out == "1"
+
+            for shard in shards:
+                retry_for(60, 2, f"Replica of shard {shard} is not dropped from {self.context.keeper_type} yet", lambda: replica_dropped(shard))
 
         util.check_query_log(chi_name, ['SYSTEM DROP REPLICA'], ['DROP TABLE', 'DROP DATABASE'], query_log_start)
 
@@ -2434,6 +2436,7 @@ def test_010015(self):
     RQ_SRS_026_ClickHouseOperator_ConfigurationFileControl_EmbeddedXML("1.0"),
     RQ_SRS_026_ClickHouseOperator_CustomResource_Spec_Configuration_Clusters("1.0"),
 )
+@Tags("HEAVY")
 def test_010016(self):
     create_shell_namespace_clickhouse_template()
 
@@ -2852,11 +2855,15 @@ def test_019(self, step=1):
                 assert kubectl.get_count("pv") < pv_count
 
             with And("Replica should be removed from ZooKeeper"):
-                out = clickhouse.query(
-                    chi,
-                    sql="select total_replicas from system.replicas where table='t2'",
-                )
-                assert out == "1"
+                def replica_dropped():
+                    # The operator drops the replica after it marks the CHI Completed
+                    out = clickhouse.query(
+                        chi,
+                        sql="select total_replicas from system.replicas where table='t2'",
+                    )
+                    assert out == "1"
+
+                retry_for(60, 2, "Replica is not dropped from ZooKeeper yet", replica_dropped)
 
     with When("Delete chi"):
         kubectl.delete_chi(chi, ok_undeleted=True)
@@ -2873,6 +2880,7 @@ def test_019(self, step=1):
 @TestScenario
 @Name("test_010019_1. Test that volume is correctly retained and can be re-attached. Provisioner: StatefulSet")
 @Requirements(RQ_SRS_026_ClickHouseOperator_RetainingVolumeClaimTemplates("1.0"))
+@Tags("HEAVY")
 def test_010019_1(self):
     create_shell_namespace_clickhouse_template()
 
@@ -2882,6 +2890,7 @@ def test_010019_1(self):
 @TestScenario
 @Name("test_010019_2. Test that volume is correctly retained and can be re-attached. Provisioner: Operator")
 @Requirements(RQ_SRS_026_ClickHouseOperator_RetainingVolumeClaimTemplates("1.0"))
+@Tags("HEAVY")
 def test_010019_2(self):
     create_shell_namespace_clickhouse_template()
 
@@ -2919,7 +2928,7 @@ def test_021(self, step=1):
         clickhouse.query(chi, "create table test_local_021(a Int8) Engine = MergeTree() order by a")
         clickhouse.query(chi, "insert into test_local_021 values (1)")
 
-    start_time = kubectl.get_field("pod", f"chi-{chi}-{cluster}-0-0-0", ".status.startTime")
+    identity = kubectl.pod_identity(f"chi-{chi}-{cluster}-0-0-0")
 
     with When("Upscale disk1 size to 2Gi"):
         pause()
@@ -2947,13 +2956,13 @@ def test_021(self, step=1):
             assert out == "1"
 
         with And("Check if pod has been restarted"):
-            new_start_time = kubectl.get_field("pod", f"chi-{chi}-{cluster}-0-0-0", ".status.startTime")
+            new_identity = kubectl.pod_identity(f"chi-{chi}-{cluster}-0-0-0")
             if step == 1:
                 with Then("Storage provisioner is StatefulSet. Pod should be restarted"):
-                    assert start_time != new_start_time
+                    assert identity != new_identity
             if step == 2:
                 with Then("Storage provisioner is Operator. Pod should not be restarted"):
-                    assert start_time == new_start_time
+                    assert identity == new_identity
 
     with When("Add disk2"):
         pause()
@@ -3610,6 +3619,7 @@ def test_010027(self):
 @TestScenario
 @Name("test_010028. Test restart scenarios")
 @Requirements(RQ_SRS_026_ClickHouseOperator_Managing_RestartingOperator("1.0"))
+@Tags("HEAVY")
 def test_010028(self):
     create_shell_namespace_clickhouse_template()
     util.require_keeper(keeper_type=self.context.keeper_type)
@@ -3643,7 +3653,7 @@ def test_010028(self):
             out = clickhouse.query_with_error(chi, "SELECT count(sleepEachRow(1)) FROM numbers(30) SETTINGS function_sleep_max_microseconds_per_block=0")
             assert out == "30"
 
-        pod_start_time = kubectl.get_field("pod", f"chi-{chi}-default-0-0-0", ".status.containerStatuses[0].state.running.startedAt")
+        identity = kubectl.pod_identity(f"chi-{chi}-default-0-0-0")
         with Then("Operator should start processing a change"):
             # TODO: Test needs to be improved
             kubectl.wait_chi_status(chi, "InProgress")
@@ -3680,13 +3690,13 @@ def test_010028(self):
                     # print("Waiting 5 seconds")
                     time.sleep(5)
             end_time = time.time()
-            new_pod_start_time = kubectl.get_field("pod", f"chi-{chi}-default-0-0-0", ".status.containerStatuses[0].state.running.startedAt")
+            new_identity = kubectl.pod_identity(f"chi-{chi}-default-0-0-0")
             print(f"Total restart time: {str(round(end_time - start_time))}")
             print(f"First replica downtime: {ch1_downtime}")
             print(f"Second replica downtime: {ch2_downtime}")
             print(f"CHI downtime: {chi_downtime}")
             with Then("Cluster was restarted"):
-                assert pod_start_time != new_pod_start_time
+                assert identity != new_identity
             with Then("There was no service downtime"):
                 assert chi_downtime == 0
 
@@ -3696,7 +3706,7 @@ def test_010028(self):
                 note("Restart is cleaned automatically")
             else:
                 note("Restart needs to be cleaned")
-                start_time = kubectl.get_field("pod", f"chi-{chi}-default-0-0-0", ".status.containerStatuses[0].state.running.startedAt")
+                identity = kubectl.pod_identity(f"chi-{chi}-default-0-0-0")
 
         # We need to clear RollingUpdate restart policy because of new operator's IP address emerging sometimes
         with Then("Clear RollingUpdate restart policy"):
@@ -3718,10 +3728,10 @@ def test_010028(self):
 
         with Then("Re-apply the original config. CHI should not be restarted"):
             kubectl.create_and_check(manifest=manifest, check={"do_not_delete": 1})
-            new_start_time = kubectl.get_field("pod", f"chi-{chi}-default-0-0-0", ".status.containerStatuses[0].state.running.startedAt")
-            print(f"old_start_time: {start_time}")
-            print(f"new_start_time: {new_start_time}")
-            assert start_time == new_start_time
+            new_identity = kubectl.pod_identity(f"chi-{chi}-default-0-0-0")
+            print(f"old identity: {identity}")
+            print(f"new identity: {new_identity}")
+            assert identity == new_identity
 
     with When("Stop installation"):
         cmd = f'patch chi {chi} --type=\'json\' --patch=\'[{{"op":"add","path":"/spec/stop","value":"yes"}}]\''
@@ -3812,7 +3822,7 @@ def test_090099(self):
                 assert kubectl.count_objects(label=f"-l clickhouse.altinity.com/chi={chi}") == object_counts
 
     pod = kubectl.get_pod_names(chi)[0]
-    start_time = kubectl.get_field("pod", pod, ".status.startTime")
+    identity = kubectl.pod_identity(pod)
 
     with When("Reinstall the operator"):
         util.install_operator_if_not_exist(reinstall=True)
@@ -3825,8 +3835,8 @@ def test_090099(self):
                 }
             )
         with Then("Pods should not be restarted"):
-            new_start_time = kubectl.get_field("pod", pod, ".status.startTime")
-            assert start_time == new_start_time
+            new_identity = kubectl.pod_identity(pod)
+            assert identity == new_identity
 
     with Finally("I clean up"):
         delete_test_namespace()
@@ -3998,6 +4008,7 @@ def run_insert_query(self, host, user, password, query, trigger_event, shell=Non
 
 @TestScenario
 @Name("test_010032. Test rolling update logic")
+@Tags("HEAVY")
 def test_010032(self):
     """Test rolling update logic."""
     create_shell_namespace_clickhouse_template()
@@ -4125,7 +4136,6 @@ def test_010033(self):
 
 
 @TestScenario
-@Tags("HEAVY")
 @Name("test_010035. Auto-recovery from aborted reconcile when pod becomes Ready")
 def test_010035(self):
     """Verify that when a CHI reconcile is aborted because a pod did not become
@@ -4185,7 +4195,6 @@ def test_010035(self):
 
 
 @TestScenario
-@Tags("HEAVY")
 @Name("test_010035_1. Opt-out: CHI stays Aborted when auto-recovery onPodReady=none")
 def test_010035_1(self):
     """Opt-out path: Verify that when the operator is configured with
@@ -4230,7 +4239,6 @@ def test_010035_1(self):
 
 
 @TestScenario
-@Tags("HEAVY")
 @Name("test_010035_2. Auto-recovery from sustained NotReady pod")
 def test_010035_2(self):
     """Verify that a Completed CHI is recovered when one of its pod containers
@@ -4322,7 +4330,6 @@ def test_010035_2(self):
 
 
 @TestScenario
-@Tags("HEAVY")
 @Name("test_010035_3. Opt-out: pod left alone when sustained-NotReady recovery onPodNotReady=none")
 def test_010035_3(self):
     """Verify that a Completed CHI's sustained-NotReady pod is NOT recreated when
@@ -4413,6 +4420,7 @@ def test_010035_3(self):
 @TestScenario
 @Requirements(RQ_SRS_026_ClickHouseOperator_EnableHttps("1.0"))
 @Name("test_010034. Check HTTPS support for health check")
+@Tags("HEAVY")
 def test_010034(self):
     """Check ClickHouse-Operator HTTPS support by switching configuration to HTTPS using the chopconf file and
     creating a ClickHouse-Installation with HTTPS enabled and confirming the secure connectivity between them by
@@ -5123,7 +5131,7 @@ def test_010037(self):
         assert pvc_templates != None
 
     with And("I time up pod start time"):
-        start_time = kubectl.get_field("pod", f"chi-{chi}-{cluster}-0-0-0", ".status.startTime")
+        identity = kubectl.pod_identity(f"chi-{chi}-{cluster}-0-0-0")
 
     with And("I create a table with some data"):
         create_table = """
@@ -5155,9 +5163,9 @@ def test_010037(self):
         assert pvc_templates == "<none>"
 
     with And("I check cluster is restarted and time up new pod start time"):
-        start_time_new = kubectl.get_field("pod", f"chi-{chi}-{cluster}-0-0-0", ".status.startTime")
-        assert start_time != start_time_new, error()
-        start_time = start_time_new
+        new_identity = kubectl.pod_identity(f"chi-{chi}-{cluster}-0-0-0")
+        assert identity != new_identity, error()
+        identity = new_identity
 
     with And("I rescale volume configuration to 2Gi to check that storage management is switched"):
         kubectl.create_and_check(
@@ -5182,9 +5190,9 @@ def test_010037(self):
         assert size == "2Gi", error()
 
     with And("check the pod's start time to see if it has been restarted"):
-        start_time_new = kubectl.get_field("pod", f"chi-{chi}-{cluster}-0-0-0", ".status.startTime")
+        new_identity = kubectl.pod_identity(f"chi-{chi}-{cluster}-0-0-0")
         with Then("storage provisioner is operator, pod should not be restarted"):
-            assert start_time == start_time_new, error()
+            assert identity == new_identity, error()
 
     with And("check data in the table"):
         r = clickhouse.query(
@@ -5201,6 +5209,7 @@ def test_010037(self):
 @TestScenario
 @Requirements(RQ_SRS_026_ClickHouseOperator_InterClusterCommunicationWithSecret("1.0"))
 @Name("test_010039. Inter-cluster communications with secret")
+@Tags("HEAVY")
 def test_010039(self):
     """Check clickhouse-operator support inter-cluster communications with secrets."""
     create_shell_namespace_clickhouse_template()
@@ -5589,7 +5598,6 @@ def test_010042_2(self):
 
 
 @TestScenario
-@Tags("HEAVY")
 @Name("test_010042_3. Recreate of a wedged pod finishes in one pass")
 def test_010042_3(self):
     """A pod that will not terminate used to abort Recreate and leave the host at
@@ -5732,7 +5740,6 @@ def test_010043_1(self):
 
 
 @TestScenario
-@Tags("HEAVY")
 @Requirements(RQ_SRS_026_ClickHouseOperator_ReconcilingCycle("1.0"),
               RQ_SRS_026_ClickHouseOperator_Managing_ClusterScaling_SchemaPropagation("1.0"))
 @Name("test_010044. Schema and data propagation with slow replica")
@@ -5846,7 +5853,6 @@ def test_010045_1(self):
 
 
 @TestScenario
-@Tags("HEAVY")
 @Requirements(RQ_SRS_026_ClickHouseOperator_Configuration_Spec_ReconcileWaitQueries("1.0"))
 @Name("test_010045_2. Reconcile wait queries property specified by clickhouse-operator config")
 def test_010045_2(self):
@@ -6246,12 +6252,12 @@ def test_010053(self):
         with And("PodTemplate annotation kubectl.kubernetes.io/restartedAt should be populated"):
             assert kubectl.get_field("statefulset", sts, r".spec.template.metadata.annotations.kubectl\.kubernetes\.io/restartedAt") != "<none>"
 
-        start_time = kubectl.get_field("pod", pod, ".status.startTime")
+        identity = kubectl.pod_identity(pod)
 
         def check_restart():
             with Then("ClickHouse pods should not be restarted"):
-                new_start_time = kubectl.get_field("pod", pod, ".status.startTime")
-                assert start_time == new_start_time
+                new_identity = kubectl.pod_identity(pod)
+                assert identity == new_identity
 
         with Then("Trigger reconcile"):
             kubectl.force_chi_reconcile(chi)
@@ -6345,7 +6351,6 @@ def test_010054(self):
 
 
 @TestScenario
-@Tags("HEAVY")
 @Name("test_010055. Test that restart rules can be merged from CHOP configuration")
 def test_010055(self):
     create_shell_namespace_clickhouse_template()
@@ -6557,7 +6562,6 @@ def test_010057(self):
 
 
 @TestScenario
-@Tags("HEAVY")
 @Name("test_010058. Check ClickHouse with rootCA")
 def test_010058(self):  # Can be merged with test_034 potentially
     create_shell_namespace_clickhouse_template()
@@ -7155,7 +7159,6 @@ def test_010063(self):
 
 
 @TestScenario
-@Tags("HEAVY")
 @Name("test_010064. Test CHK watch triggers CHI reconcile on keeper resource update")
 @Requirements(RQ_SRS_026_ClickHouseOperator_Create("1.0"))
 def test_010064(self):
@@ -7413,7 +7416,6 @@ def test_010065_0(self):
 
 
 @TestScenario
-@Tags("HEAVY")
 @Name("test_010065. FIPS IPC Secure mode: operator↔exporter token-protected channel")
 @Requirements(RQ_SRS_026_ClickHouseOperator_Create("1.0"))
 def test_010065(self):
@@ -7588,7 +7590,6 @@ def test_010066(self):
 
 
 @TestScenario
-@Tags("HEAVY")
 @Name("test_010067. 3-level security inheritance: chopconf → CHI → cluster precedence")
 @Requirements(RQ_SRS_026_ClickHouseOperator_Create("1.0"))
 def test_010067(self):
@@ -7867,7 +7868,6 @@ def test_010070(self):
 
 
 @TestScenario
-@Tags("HEAVY")
 @Name("test_010071. IPC Secure mode: operator-pod restart preserves token + exporter waitForToken tolerates race")
 @Requirements(RQ_SRS_026_ClickHouseOperator_Create("1.0"))
 def test_010071(self):
@@ -7943,7 +7943,6 @@ def test_010071(self):
 
 
 @TestScenario
-@Tags("HEAVY")
 @Name("test_010072. IPC Secure mode: /metrics remains accessible from another pod")
 @Requirements(RQ_SRS_026_ClickHouseOperator_Create("1.0"))
 def test_010072(self):
@@ -8022,7 +8021,6 @@ def test_010072(self):
         delete_test_namespace()
 
 @TestScenario
-@Tags("HEAVY")
 @Requirements(RQ_SRS_026_ClickHouseOperator_EnableHttps("1.0"))
 @Name("test_010080. Operator clickhouse.access.rootCASecretRef sources ClickHouse-TLS rootCA from a Secret")
 def test_010080(self):
@@ -8149,7 +8147,6 @@ def test_010080(self):
 
 
 @TestScenario
-@Tags("HEAVY")
 @Name("test_010081. Scale-up restart gate and scaled-up replica Distributed table")
 def test_010081(self):
     """A replica added to an existing cluster used to boot before the full remote_servers
@@ -8237,7 +8234,6 @@ def test_010081(self):
 
 
 @TestScenario
-@Tags("HEAVY")
 @Name("test_010082. Canary deployment")
 def test_010082(self):
     create_shell_namespace_clickhouse_template()
@@ -8258,12 +8254,12 @@ def test_010082(self):
             },
         )
 
-        pod_start_times = {}
+        pod_identities = {}
         pod_restart_counts = {}
         for shard in (0, 1):
             for replica in (0, 1):
                 pod = f"chi-{chi}-{cluster}-{shard}-{replica}-0"
-                pod_start_times[pod] = kubectl.get_field("pod", pod, ".status.startTime")
+                pod_identities[pod] = kubectl.pod_identity(pod)
 
     with When("Canary deployment is applied to 1-0 host"):
         kubectl.create_and_check(
@@ -8287,17 +8283,17 @@ def test_010082(self):
             )
 
         with And("Other pods run the same version as before and were not restarted"):
-            for pod, start_time in pod_start_times.items():
+            for pod, identity in pod_identities.items():
                 if pod == canary_node:
                     continue
                 image = kubectl.get_pod_image(chi, pod_name=pod)
                 assert image == default_version, error(
                     f"non-canary pod {pod} must keep default image {default_version}, but image={image}"
                 )
-                new_start_time = kubectl.get_field("pod", pod, ".status.startTime")
-                assert start_time == new_start_time, error(
+                new_identity = kubectl.pod_identity(pod)
+                assert identity == new_identity, error(
                     f"non-canary pod {pod} must not be recreated, "
-                    f"but startTime changed from {start_time} to {new_start_time}"
+                    f"but pod identity changed from {identity} to {new_identity}"
                 )
                 restarts = kubectl.get_container_restart_count(pod) or 0
                 assert restarts == 0, error(
@@ -8310,7 +8306,6 @@ def test_010082(self):
         delete_test_namespace()
 
 @TestScenario
-@Tags("HEAVY")
 @Name("test_010082_1. Canary deployment using CHIT injection")
 def test_010082_1(self):
     create_shell_namespace_clickhouse_template()
@@ -8331,11 +8326,11 @@ def test_010082_1(self):
             },
         )
 
-        pod_start_times = {}
+        pod_identities = {}
         for shard in (0, 1):
             for replica in (0, 1):
                 pod = f"chi-{chi}-{cluster}-{shard}-{replica}-0"
-                pod_start_times[pod] = kubectl.get_field("pod", pod, ".status.startTime")
+                pod_identities[pod] = kubectl.pod_identity(pod)
 
     with When("Canary deployment is applied to 1-0 host using CHIT injection"):
         with Then("Apply CHIT with canary update"):
@@ -8361,17 +8356,17 @@ def test_010082_1(self):
             )
 
         with And("Other pods run the same version as before and were not restarted"):
-            for pod, start_time in pod_start_times.items():
+            for pod, identity in pod_identities.items():
                 if pod == canary_node:
                     continue
                 image = kubectl.get_pod_image(chi, pod_name=pod)
                 assert image == default_version, error(
                     f"non-canary pod {pod} must keep default image {default_version}, but image={image}"
                 )
-                new_start_time = kubectl.get_field("pod", pod, ".status.startTime")
-                assert start_time == new_start_time, error(
+                new_identity = kubectl.pod_identity(pod)
+                assert identity == new_identity, error(
                     f"non-canary pod {pod} must not be recreated, "
-                    f"but startTime changed from {start_time} to {new_start_time}"
+                    f"but pod identity changed from {identity} to {new_identity}"
                 )
                 restarts = kubectl.get_container_restart_count(pod) or 0
                 assert restarts == 0, error(
@@ -8384,7 +8379,6 @@ def test_010082_1(self):
 
 
 @TestScenario
-@Tags("HEAVY")
 @Name("test_010083. Interrupted roll must keep a healthy shard replica")
 def test_010083(self):
     """Operator restart mid-roll must not take down the last
@@ -8420,8 +8414,8 @@ def test_010083(self):
                 "do_not_delete": 1,
             },
         )
-        healthy_start_time = kubectl.get_field("pod", healthy_pod, ".status.startTime")
-        down_start_time    = kubectl.get_field("pod", down_pod, ".status.startTime")
+        healthy_identity = kubectl.pod_identity(healthy_pod)
+        down_identity    = kubectl.pod_identity(down_pod)
 
     with When("Rolling update to a broken image is started"):
         kubectl.create_and_check(
@@ -8446,10 +8440,10 @@ def test_010083(self):
         assert kubectl.get_condition_status(healthy_pod, "Ready") == "True", error(
             f"healthy replica {healthy_pod} must stay Ready while {down_pod} is pulling the broken image"
         )
-        cur_start = kubectl.get_field("pod", healthy_pod, ".status.startTime")
-        assert cur_start == healthy_start_time, error(
+        cur_identity = kubectl.pod_identity(healthy_pod)
+        assert cur_identity == healthy_identity, error(
             f"healthy replica {healthy_pod} must not be restarted during the broken-image roll, "
-            f"but startTime changed from {healthy_start_time} to {cur_start}"
+            f"but pod identity changed from {healthy_identity} to {cur_identity}"
         )
 
     with And("Operator is restarted while the first replica is still down"):
@@ -8468,10 +8462,10 @@ def test_010083(self):
             f"healthy replica {healthy_pod} must stay Ready while {down_pod} is down "
             f"(simultaneous shard outage)"
         )
-        cur_start = kubectl.get_field("pod", healthy_pod, ".status.startTime")
-        assert cur_start == healthy_start_time, error(
+        cur_identity = kubectl.pod_identity(healthy_pod)
+        assert cur_identity == healthy_identity, error(
             f"healthy replica {healthy_pod} must never be restarted while peer is down, "
-            f"but startTime changed from {healthy_start_time} to {cur_start}"
+            f"but pod identity changed from {healthy_identity} to {cur_identity}"
         )
 
     with When("New image is applied"):
@@ -8556,7 +8550,7 @@ def test_010083_1(self):
         assert kubectl.get_condition_status(protected_pod, "Ready") == "True", error(
             f"{protected_pod} must be Ready - it is the only healthy replica of shard 0"
         )
-        protected_start_time = kubectl.get_field("pod", protected_pod, ".status.startTime")
+        protected_identity = kubectl.pod_identity(protected_pod)
         # Captured before the roll: a deferring pass must not run finalizeReconcileAndMarkCompleted,
         # because that advances the ancestor past a host that was never rolled and the pending
         # restart is then diffed away for good. Compared as a whole document rather than by
@@ -8580,10 +8574,10 @@ def test_010083_1(self):
             f"{protected_pod} is the last healthy replica of its shard and must not be rolled, "
             f"but image={image}"
         )
-        cur_start = kubectl.get_field("pod", protected_pod, ".status.startTime")
-        assert cur_start == protected_start_time, error(
+        cur_identity = kubectl.pod_identity(protected_pod)
+        assert cur_identity == protected_identity, error(
             f"{protected_pod} must not be restarted while its peer is down, "
-            f"but startTime changed from {protected_start_time} to {cur_start}"
+            f"but pod identity changed from {protected_identity} to {cur_identity}"
         )
 
     with And("The deferral is reported, not swallowed"):
@@ -10142,7 +10136,6 @@ def test_010087(self):
 
 @TestScenario
 @Name("test_010088. Operator-managed recovery of a new installation from a backup")
-@Tags("HEAVY")
 def test_010088(self):
     """A new installation names in spec.backup.recovery.backupName the backup of another installation it is
     to be recovered from, against an S3 store started inside the test namespace.
@@ -11125,7 +11118,6 @@ def test_020002(self):
 
 @TestScenario
 @Name("test_020003. Clickhouse-keeper upgrade")
-@Tags("HEAVY")
 def test_020003(self):
     """Check that clickhouse-operator support upgrading clickhouse-keeper version
      when clickhouse-keeper defined with ClickHouseKeeperInstallation."""
@@ -11300,8 +11292,8 @@ def test_020003_3(self):
 
     check_replication(chi, {0, 1}, 1)
 
-    healthy_start_times = {
-        pod: kubectl.get_field("pod", pod, ".status.startTime")
+    healthy_identities = {
+        pod: kubectl.pod_identity(pod)
         for pod in healthy_pods
     }
 
@@ -11330,10 +11322,10 @@ def test_020003_3(self):
             assert kubectl.get_condition_status(pod, "Ready") == "True", error(
                 f"healthy replica {pod} must stay Ready while {down_pod} is pulling the broken image"
             )
-            cur_start = kubectl.get_field("pod", pod, ".status.startTime")
-            assert cur_start == healthy_start_times[pod], error(
+            cur_identity = kubectl.pod_identity(pod)
+            assert cur_identity == healthy_identities[pod], error(
                 f"healthy replica {pod} must not be restarted during the broken-image roll, "
-                f"but startTime changed from {healthy_start_times[pod]} to {cur_start}"
+                f"but pod identity changed from {healthy_identities[pod]} to {cur_identity}"
             )
 
     with And("ClickHouse still reaches Keeper while the first replica is down"):
@@ -11367,10 +11359,10 @@ def test_020003_3(self):
                     f"healthy replica {pod} must stay Ready while {down_pod} is down, "
                     f"not Ready at sample {sample} (Raft quorum safety)"
                 )
-                cur_start = kubectl.get_field("pod", pod, ".status.startTime")
-                assert cur_start == healthy_start_times[pod], error(
+                cur_identity = kubectl.pod_identity(pod)
+                assert cur_identity == healthy_identities[pod], error(
                     f"healthy replica {pod} must never be restarted while peer is down, "
-                    f"but startTime changed from {healthy_start_times[pod]} to {cur_start} "
+                    f"but pod identity changed from {healthy_identities[pod]} to {cur_identity} "
                     f"at sample {sample}"
                 )
             if sample < soak_samples - 1:
@@ -11509,7 +11501,7 @@ def test_020005_2(self):
         )
 
     keeper0 = "chk-test-052-chk-keeper-0-0-0"
-    keeper0_started = kubectl.get_field("pod", keeper0, ".status.containerStatuses[0].state.running.startedAt")
+    keeper0_identity = kubectl.pod_identity(keeper0)
 
     with When("Scale CHK to 3 replicas"):
         kubectl.create_and_check(
@@ -11545,12 +11537,10 @@ def test_020005_2(self):
         assert saw_three_sts or kubectl.get_count("sts", chk=chk) >= 3, error(
             "1→3 completed Ready without three StatefulSets"
         )
-        keeper0_started_after = kubectl.get_field(
-            "pod", keeper0, ".status.containerStatuses[0].state.running.startedAt",
-        )
+        keeper0_identity_after = kubectl.pod_identity(keeper0)
         with Then(f"{keeper0} should not be restarted"):
-            assert keeper0_started_after == keeper0_started, error(
-                f"original Keeper restarted during 1→3: startedAt {keeper0_started} -> {keeper0_started_after}"
+            assert keeper0_identity_after == keeper0_identity, error(
+                f"original Keeper restarted during 1→3: {keeper0_identity} -> {keeper0_identity_after}"
             )
 
     with Finally("I clean up"):
@@ -11978,7 +11968,6 @@ def test_020017(self):
 
 
 @TestScenario
-@Tags("HEAVY")
 @Name("test_030001. FIPS build: shipped image binaries embed GOFIPS140=v1.0.0")
 @Requirements(
     RQ_SRS_026_ClickHouseOperator_FIPS_OperatorBuild_ShippedBinaries("1.0")
@@ -12256,7 +12245,6 @@ def test_030003(self):
 
 
 @TestScenario
-@Tags("HEAVY")
 @Name("test_030004. FIPS CHI/CHK: OpenSSL cipher-suite config update")
 @Requirements(
     RQ_SRS_026_ClickHouseOperator_FIPS_CH_ConfigUpdate("1.0"),
@@ -12355,7 +12343,6 @@ def test_030004(self):
 
 
 @TestScenario
-@Tags("HEAVY")
 @Name("test_030006. FIPS enforced: coerces verify, minVersion, and IPC")
 @Requirements(
     RQ_SRS_026_ClickHouseOperator_FIPS_Enforced_SecurityCoercion("1.0"),
@@ -12385,7 +12372,6 @@ def test_030006(self):
 
 
 @TestScenario
-@Tags("HEAVY")
 @Name("test_030007. FIPS enforced: invalid CHI/CHK specs are rejected")
 @Requirements(
     RQ_SRS_026_ClickHouseOperator_FIPS_Enforced_RejectNonCompliantSpecs("1.0"),
@@ -12506,7 +12492,6 @@ def test_030007(self):
 
 
 @TestScenario
-@Tags("HEAVY")
 @Name("test_030008. FIPS image policy: Required admission/runtime checks and Permissive default")
 @Requirements(
     RQ_SRS_026_ClickHouseOperator_FIPS_Images_Required_RejectNonFIPS("1.0"),
@@ -12737,7 +12722,6 @@ def test_030008(self):
 
 
 @TestScenario
-@Tags("HEAVY")
 @Name("test_030009. FIPS enforced: operator TLS clients reject servers without TLS 1.3")
 @Requirements(
     RQ_SRS_026_ClickHouseOperator_FIPS_Enforced_SecurityCoercion("1.0"),
@@ -12808,7 +12792,6 @@ def test_030009(self):
         )
 
 @TestScenario
-@Tags("HEAVY")
 @Name("test_030017. FIPS host-run TLS cipher probes against local openssl s_server")
 @Requirements(
     RQ_SRS_026_ClickHouseOperator_FIPS_TLS_ApprovedCiphers("1.0"),
@@ -12983,7 +12966,6 @@ def test_030015(self):
                 )
 
 @TestScenario
-@Tags("HEAVY")
 @Name("test_030016. FIPS ClickHouse server TLS 1.2 cipher suites for external client")
 @Requirements(
     RQ_SRS_026_ClickHouseOperator_FIPS_CH_FIPSConfig("1.0"),
