@@ -6,6 +6,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.28.2](https://github.com/Altinity/clickhouse-operator/compare/release-0.28.1...0.28.2)
 
+### Fixed
+
+* **OLM / OperatorHub upgrades no longer break clusters when ConfigMaps of an old operator exist.** If the operator namespace contained `etc-clickhouse-operator-*` ConfigMaps left by an operator older than 0.24.0, the upgrade to 0.28.1 started to use them, and the operator lost its default configuration files: ClickHouse failed with `THERE_IS_NO_PROFILE` and Keeper Pods did not become ready. The operator now moves such ConfigMaps to `*-before-0.24` copies and creates the default ones. **Caution:** settings from the old ConfigMaps are not merged into the new ones; copy the ones you still need by hand. ConfigMaps of 0.24.0 and newer, including user changes, are kept as is. by [@Slach](https://github.com/Slach) in [#2262](https://github.com/Altinity/clickhouse-operator/pull/2262)
+
 ## [0.28.1](https://github.com/Altinity/clickhouse-operator/compare/release-0.28.0...0.28.1)
 
 ### Added
