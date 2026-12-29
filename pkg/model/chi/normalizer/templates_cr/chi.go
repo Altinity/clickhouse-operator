@@ -113,7 +113,7 @@ func findApplicableTemplate(templateRef *api.TemplateRef, templatesSrc TemplateR
 	defaultNamespace := templatesSrc.GetNamespace()
 	if !IsTemplateRefAllowed(templateRef, templatesSrc) {
 		log.V(1).M(templateRef).F().Info(
-			"Skip template: '%s/%s'. Its namespace is not trusted by installations of namespace: '%s'",
+			"Skip template: '%s/%s'. Its namespace is not available to installations of namespace: '%s'",
 			templateRef.Namespace, templateRef.Name, defaultNamespace)
 		// Template is not applied
 		return nil

@@ -604,12 +604,6 @@
                                                 },
                                                 "policy": {
                                                     "type": "string"
-                                                },
-                                                "trustedNamespaces": {
-                                                    "type": "array",
-                                                    "items": {
-                                                        "type": "string"
-                                                    }
                                                 }
                                             }
                                         },

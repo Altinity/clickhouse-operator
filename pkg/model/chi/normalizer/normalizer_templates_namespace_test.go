@@ -20,7 +20,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	chi "github.com/altinity/clickhouse-operator/pkg/apis/clickhouse.altinity.com/v1"
-	"github.com/altinity/clickhouse-operator/pkg/apis/common/types"
 	"github.com/altinity/clickhouse-operator/pkg/chop"
 	commonNormalizer "github.com/altinity/clickhouse-operator/pkg/model/common/normalizer"
 )
@@ -31,16 +30,13 @@ const (
 	templateUser          = "template_user"
 )
 
-// setTemplateNamespaces sets the operator's namespace and trusted namespaces for the duration of the test.
-func setTemplateNamespaces(t *testing.T, trusted ...string) {
+// setOperatorNamespace sets the operator's namespace for the duration of the test.
+func setOperatorNamespace(t *testing.T) {
 	t.Helper()
 	config := chop.Config()
-	namespace, trustedNamespaces := config.Runtime.Namespace, config.Template.CHI.TrustedNamespaces
-	t.Cleanup(func() {
-		config.Runtime.Namespace, config.Template.CHI.TrustedNamespaces = namespace, trustedNamespaces
-	})
+	namespace := config.Runtime.Namespace
+	t.Cleanup(func() { config.Runtime.Namespace = namespace })
 	config.Runtime.Namespace = operatorNamespace
-	config.Template.CHI.TrustedNamespaces = types.NewStrings(trusted)
 }
 
 // normalizeWithTemplate normalizes an installation of installationNamespace, optionally naming the template explicitly.
@@ -67,23 +63,15 @@ func hasTemplateUser(cr *chi.ClickHouseInstallation) bool {
 func TestTemplateNamespaceScope(t *testing.T) {
 	for name, tc := range map[string]struct {
 		templateNamespace string
-		trusted           []string
 		allowed           bool
 	}{
-		"another namespace":                  {templateNamespace: "ns-a", allowed: false},
-		"own namespace":                      {templateNamespace: installationNamespace, allowed: true},
-		"operator namespace":                 {templateNamespace: operatorNamespace, allowed: true},
-		"operator configuration file":        {templateNamespace: "", allowed: true},
-		"trusted by name":                    {templateNamespace: "shared", trusted: []string{"shared"}, allowed: true},
-		"trusted by regexp":                  {templateNamespace: "shared-1", trusted: []string{"shared-[0-9]+"}, allowed: true},
-		"everything trusted":                 {templateNamespace: "ns-a", trusted: []string{".*"}, allowed: true},
-		"trusted name is only a prefix":      {templateNamespace: "shared-not", trusted: []string{"shared"}, allowed: false},
-		"trusted name is only a suffix":      {templateNamespace: "not-shared", trusted: []string{"shared"}, allowed: false},
-		"alternation is anchored as a whole": {templateNamespace: "a-not", trusted: []string{"a|b"}, allowed: false},
-		"broken regexp trusts nothing":       {templateNamespace: "ns-a", trusted: []string{"("}, allowed: false},
+		"another namespace":           {templateNamespace: "ns-a", allowed: false},
+		"own namespace":               {templateNamespace: installationNamespace, allowed: true},
+		"operator namespace":          {templateNamespace: operatorNamespace, allowed: true},
+		"operator configuration file": {templateNamespace: "", allowed: true},
 	} {
 		t.Run("auto template: "+name, func(t *testing.T) {
-			setTemplateNamespaces(t, tc.trusted...)
+			setOperatorNamespace(t)
 			cr := normalizeWithTemplate(t, tc.templateNamespace, "auto")
 			require.Equal(t, tc.allowed, hasTemplateUser(cr))
 			require.Equal(t, tc.allowed, cr.EnsureStatus().GetUsedTemplatesCount() == 1)
@@ -92,7 +80,7 @@ func TestTemplateNamespaceScope(t *testing.T) {
 		})
 
 		t.Run("useTemplates: "+name, func(t *testing.T) {
-			setTemplateNamespaces(t, tc.trusted...)
+			setOperatorNamespace(t)
 			cr := normalizeWithTemplate(t, tc.templateNamespace, "manual",
 				&chi.TemplateRef{Name: "tpl", Namespace: tc.templateNamespace})
 			require.Equal(t, tc.allowed, hasTemplateUser(cr))
@@ -108,7 +96,7 @@ func TestTemplateNamespaceScope(t *testing.T) {
 
 // The verdict depends on the namespace only, not on whether the template exists.
 func TestTemplateNamespaceScopeRejectsMissingTemplateAlike(t *testing.T) {
-	setTemplateNamespaces(t)
+	setOperatorNamespace(t)
 	existing := normalizeWithTemplate(t, "ns-a", "manual", &chi.TemplateRef{Name: "tpl", Namespace: "ns-a"})
 	missing := normalizeWithTemplate(t, "ns-c", "manual", &chi.TemplateRef{Name: "tpl", Namespace: "ns-a"})
 	require.Equal(t, existing.EnsureStatus().GetErrors()[0], missing.EnsureStatus().GetErrors()[0])
@@ -116,7 +104,7 @@ func TestTemplateNamespaceScopeRejectsMissingTemplateAlike(t *testing.T) {
 
 // Without a namespace the reference means the installation's own namespace or a configuration file.
 func TestTemplateReferenceWithoutNamespace(t *testing.T) {
-	setTemplateNamespaces(t)
+	setOperatorNamespace(t)
 	ref := func() *chi.TemplateRef { return &chi.TemplateRef{Name: "tpl"} }
 
 	require.False(t, hasTemplateUser(normalizeWithTemplate(t, "ns-a", "manual", ref())))

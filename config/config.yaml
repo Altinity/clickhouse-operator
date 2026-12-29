@@ -398,13 +398,6 @@ template:
     # Templates are added to the list of all templates and used when CHI is reconciled.
     # Templates are applied in sorted alpha-numeric order.
     path: chi/templates.d
-
-    # Namespaces whose ClickHouseInstallationTemplate resources installations of any namespace may use.
-    # Accepts literal namespace names or regexp patterns, matched against the whole name.
-    # Templates from the folder above and from the operator's own namespace are available everywhere;
-    # all other templates only within their own namespace, unless it is listed here.
-    # Templates of a listed namespace may set pods and users of all installations. [".*"] lists every namespace.
-    trustedNamespaces: []
   # NB there is deliberately no `chk:` section here. OperatorConfigTemplate declares only a CHI
   # field, so any template.chk.* key unmarshals into nothing and is pruned by the chopconf CRD -
   # it read as a supported knob while doing nothing. CHK templating is not implemented; adding

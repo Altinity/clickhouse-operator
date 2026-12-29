@@ -110,7 +110,7 @@ const (
 	// StatusReasonTemplateNamespaceNotAllowed: useTemplates names a template of a namespace this
 	// installation may not use templates of. Aborts rather than skipping the template: the installation
 	// would be rolled out without the storage, images or users it takes from there. Requires an edit of
-	// the CR, or of template.chi.trustedNamespaces in the operator's configuration.
+	// the CR.
 	StatusReasonTemplateNamespaceNotAllowed = "TemplateNamespaceNotAllowed"
 )
 

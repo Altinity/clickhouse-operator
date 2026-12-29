@@ -519,10 +519,6 @@ spec:
       # Templates are applied in sorted alpha-numeric order.
       path: chi/templates.d
 
-      # Namespaces whose ClickHouseInstallationTemplate resources installations of any namespace may use.
-      # Accepts literal namespace names or regexp patterns, matched against the whole name.
-      trustedNamespaces: []
-
   ################################################
   ##
   ## Reconcile section

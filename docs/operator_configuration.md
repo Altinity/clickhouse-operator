@@ -178,24 +178,16 @@ spec:
 
 #### Template scope
 
-A template sets the pods, users and settings of the installations it applies to, so by default it works only within its own namespace. This holds both for templates with `templating.policy: auto` and for templates listed in `useTemplates` with an explicit `namespace`. An installation can use templates from:
+A template sets the pods, users and settings of the installations it applies to, so it works only within its own namespace. This holds both for templates with `templating.policy: auto` and for templates listed in `useTemplates` with an explicit `namespace`. An installation can use templates from:
 * the operator's configuration files (`etc-clickhouse-operator-templatesd-files` configmap), unless a file sets `metadata.namespace` - then it is treated as a template of that namespace;
 * the operator's own namespace;
-* the installation's own namespace;
-* namespaces listed in `template.chi.trustedNamespaces` of the operator's configuration - `config.yaml` or a `ClickHouseOperatorConfiguration` resource.
+* the installation's own namespace.
 
-```yaml
-template:
-  chi:
-    trustedNamespaces:
-      - clickhouse-templates
-```
-
-`trustedNamespaces` accepts namespace names and regexp patterns, matched against the whole name, and is empty by default. Restart the operator after changing it. Namespaces listed in a `ClickHouseOperatorConfiguration` are added to those of `config.yaml`. To set it there, the operator's CRDs have to be up to date: the Helm chart updates them by default (`crdHook.enabled`), otherwise apply them with `kubectl`. The operator also has to watch a namespace to see its templates, the operator's own namespace included.
+To share a template between namespaces, put it in the operator's namespace. The operator has to watch a namespace to see its templates, its own namespace included.
 
 An `auto` template of any other namespace is skipped. An installation which names such a template in `useTemplates` is not reconciled: its status becomes `Aborted` with the reason `TemplateNamespaceNotAllowed`, and its pods keep running as they are.
 
-> Note, templates of the operator's namespace and of trusted namespaces may set the pods and users of all installations, so limit who can create templates there. `trustedNamespaces: [".*"]` lists every namespace; use it only when all namespaces are equally trusted.
+> Note, templates of the operator's namespace may set the pods and users of all installations, so limit who can create templates there.
 
 #### Template precedence
 

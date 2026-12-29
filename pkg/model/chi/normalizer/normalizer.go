@@ -123,8 +123,7 @@ func (n *Normalizer) rejectNotAllowedTemplates(subj *chi.ClickHouseInstallation)
 				chi.StatusReasonTemplateNamespaceNotAllowed,
 				fmt.Sprintf(
 					"useTemplates: template %s/%s belongs to another namespace - move it to the namespace of the "+
-						"installation or of the operator, or add its namespace to template.chi.trustedNamespaces "+
-						"in the operator's configuration, see docs/operator_configuration.md",
+						"installation or of the operator, see docs/operator_configuration.md",
 					templateRef.Namespace, templateRef.Name,
 				),
 			)

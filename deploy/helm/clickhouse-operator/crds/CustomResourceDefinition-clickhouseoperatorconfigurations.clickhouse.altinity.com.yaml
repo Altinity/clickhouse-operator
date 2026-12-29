@@ -340,14 +340,6 @@ spec:
                         path:
                           type: string
                           description: "Path to folder where ClickHouseInstallationTemplate .yaml manifests are located."
-                        trustedNamespaces:
-                          type: array
-                          description: |
-                            Namespaces whose ClickHouseInstallationTemplate resources installations of any namespace may use.
-                            Accepts literal namespace names or regexp patterns, matched against the whole name.
-                            Templates of the operator's own namespace are available to all installations without being listed.
-                          items:
-                            type: string
                 reconcile:
                   type: object
                   description: "allow tuning reconciling process"
