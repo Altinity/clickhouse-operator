@@ -182,7 +182,7 @@ A template sets the pods, users and settings of the installations it applies to,
 * the operator's configuration files (`etc-clickhouse-operator-templatesd-files` configmap), unless a file sets `metadata.namespace` - then it is treated as a template of that namespace;
 * the operator's own namespace;
 * the installation's own namespace;
-* namespaces listed in `template.chi.trustedNamespaces` of the operator's `config.yaml`.
+* namespaces listed in `template.chi.trustedNamespaces` of the operator's configuration - `config.yaml` or a `ClickHouseOperatorConfiguration` resource.
 
 ```yaml
 template:
@@ -191,7 +191,7 @@ template:
       - clickhouse-templates
 ```
 
-`trustedNamespaces` accepts namespace names and regexp patterns, matched against the whole name, and is empty by default. Restart the operator after changing it. In this version it can be set in the configuration file only, not in a `ClickHouseOperatorConfiguration` resource. The operator also has to watch a namespace to see its templates, the operator's own namespace included.
+`trustedNamespaces` accepts namespace names and regexp patterns, matched against the whole name, and is empty by default. Restart the operator after changing it. Namespaces listed in a `ClickHouseOperatorConfiguration` are added to those of `config.yaml`. To set it there, the operator's CRDs have to be up to date: the Helm chart updates them by default (`crdHook.enabled`), otherwise apply them with `kubectl`. The operator also has to watch a namespace to see its templates, the operator's own namespace included.
 
 An `auto` template of any other namespace is skipped. An installation which names such a template in `useTemplates` is not reconciled: its status becomes `Aborted` with the reason `TemplateNamespaceNotAllowed`, and its pods keep running as they are.
 
