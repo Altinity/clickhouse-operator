@@ -14,7 +14,7 @@ metadata:
     capabilities: Full Lifecycle
     categories: Database
     containerImage: docker.io/altinity/clickhouse-operator:0.28.2
-    createdAt: '2026-12-26T08:25:12Z'
+    createdAt: '2026-12-29T17:04:01Z'
     support: Altinity Ltd. https://altinity.com
     description: The Altinity® Kubernetes Operator for ClickHouse® manages the full lifecycle of ClickHouse clusters.
     repository: https://github.com/altinity/clickhouse-operator
@@ -1860,9 +1860,7 @@ spec:
                 - replicasets
               verbs:
                 - get
-                - patch
                 - update
-                - delete
             # The operator deployment personally, identified by name
             - apiGroups:
                 - apps
@@ -1872,9 +1870,7 @@ spec:
                 - clickhouse-operator
               verbs:
                 - get
-                - patch
                 - update
-                - delete
             #
             # policy.* resources
             #
@@ -1910,7 +1906,6 @@ spec:
                 - customresourcedefinitions
               verbs:
                 - get
-                - list
             # clickhouse - related resources
             - apiGroups:
                 - clickhouse.altinity.com
@@ -1926,7 +1921,6 @@ spec:
                 - watch
                 - patch
                 - update
-                - delete
             - apiGroups:
                 - clickhouse.altinity.com
               resources:
@@ -1954,8 +1948,6 @@ spec:
                 - get
                 - update
                 - patch
-                - create
-                - delete
             # clickhouse-keeper - related resources
             - apiGroups:
                 - clickhouse-keeper.altinity.com
@@ -1967,7 +1959,6 @@ spec:
                 - watch
                 - patch
                 - update
-                - delete
             - apiGroups:
                 - clickhouse-keeper.altinity.com
               resources:
@@ -1982,8 +1973,6 @@ spec:
                 - get
                 - update
                 - patch
-                - create
-                - delete
             # clickhouse backup - related resources
             # The operator sets and removes its finalizers on the backups, schedules and restores
             - apiGroups:
