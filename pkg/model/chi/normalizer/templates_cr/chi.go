@@ -95,8 +95,13 @@ func prepareListOfManualTemplates(templatesSrc TemplateRefListSource) (templates
 	return templates
 }
 
-// findApplicableTemplate returns the template 'templateRef' points to when its selector matches
-// the labels of 'templatesSrc', and nil otherwise
+// IsTemplateRefAllowed checks whether 'templatesSrc' may use templates of the namespace 'templateRef' points to
+func IsTemplateRefAllowed(templateRef *api.TemplateRef, templatesSrc TemplateRefListSource) bool {
+	return chop.Config().IsTemplateNamespaceAllowed(templateRef.Namespace, templatesSrc.GetNamespace())
+}
+
+// findApplicableTemplate returns the template 'templateRef' points to when 'templatesSrc' may use it
+// and its selector matches the labels of 'templatesSrc', and nil otherwise
 func findApplicableTemplate(templateRef *api.TemplateRef, templatesSrc TemplateRefListSource) *api.ClickHouseInstallation {
 	if templateRef == nil {
 		log.Warning("unable to apply template - nil templateRef provided")
@@ -106,6 +111,13 @@ func findApplicableTemplate(templateRef *api.TemplateRef, templatesSrc TemplateR
 
 	// What template are we going to apply?
 	defaultNamespace := templatesSrc.GetNamespace()
+	if !IsTemplateRefAllowed(templateRef, templatesSrc) {
+		log.V(1).M(templateRef).F().Info(
+			"Skip template: '%s/%s'. Its namespace is not trusted by installations of namespace: '%s'",
+			templateRef.Namespace, templateRef.Name, defaultNamespace)
+		// Template is not applied
+		return nil
+	}
 	template := getTemplate(templateRef, defaultNamespace)
 	if template == nil {
 		log.V(1).M(templateRef).F().Warning(

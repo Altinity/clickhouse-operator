@@ -176,6 +176,27 @@ spec:
 ...
 ```
 
+#### Template scope
+
+A template sets the pods, users and settings of the installations it applies to, so by default it works only within its own namespace. This holds both for templates with `templating.policy: auto` and for templates listed in `useTemplates` with an explicit `namespace`. An installation can use templates from:
+* the operator's configuration files (`etc-clickhouse-operator-templatesd-files` configmap), unless a file sets `metadata.namespace` - then it is treated as a template of that namespace;
+* the operator's own namespace;
+* the installation's own namespace;
+* namespaces listed in `template.chi.trustedNamespaces` of the operator's `config.yaml`.
+
+```yaml
+template:
+  chi:
+    trustedNamespaces:
+      - clickhouse-templates
+```
+
+`trustedNamespaces` accepts namespace names and regexp patterns, matched against the whole name, and is empty by default. Restart the operator after changing it. In this version it can be set in the configuration file only, not in a `ClickHouseOperatorConfiguration` resource. The operator also has to watch a namespace to see its templates, the operator's own namespace included.
+
+An `auto` template of any other namespace is skipped. An installation which names such a template in `useTemplates` is not reconciled: its status becomes `Aborted` with the reason `TemplateNamespaceNotAllowed`, and its pods keep running as they are.
+
+> Note, templates of the operator's namespace and of trusted namespaces may set the pods and users of all installations, so limit who can create templates there. `trustedNamespaces: [".*"]` lists every namespace; use it only when all namespaces are equally trusted.
+
 #### Template precedence
 
 A `ClickHouseInstallation` is applied on top of every template it uses, so when both set the same field the installation's own value wins and template values fill what the installation leaves unset. Templates applied with `templating.policy: auto` come before the ones listed in `useTemplates`, and a later template wins over an earlier one the same way. A template's `clusters` are never merged - the installation's replace them - so cluster-, shard- and host-level settings are the installation's. The operator's own configuration rules (`clickhouse.addons.rules` in its configuration) are the bottom layer, beneath every template, and like any default lose to a template or the installation that sets the same key. The default rules supply the grants the operator's own user needs to manage the installation, and server settings such as `display_secrets_in_show_and_select`. A template or the installation that turns off `display_secrets_in_show_and_select`, or the `clickhouse_operator` profile's `format_display_secrets_in_show_and_select`, has the operator copy definitions to a new or recovered host with `'[HIDDEN]'` in place of their credentials, so the copied tables, dictionaries and databases that carry credentials do not work there. On the operator's own user, a key written with the `{clickhouseOperatorUser}` placeholder - as the rules write the grants - overrides the same key written with the user's name, whichever layer sets either, since the placeholder is expanded after the merge.

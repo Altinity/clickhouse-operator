@@ -78,6 +78,9 @@ var crdParityAllowlist = map[string]string{
 	// Runtime-only state, populated by the operator at load time and never user-settable.
 	"runtime": "operator runtime state, not user configuration",
 
+	// CRDs change only in minor versions
+	"template.chi.trustedNamespaces": "configuration file only until the CRD gets the field in 0.29.0",
+
 	// Read from template files on disk (template.chi.path), not from the CR body.
 	"chiTemplates": "populated from template files on disk, not a CR field",
 }

@@ -109,6 +109,28 @@ func (n *Normalizer) buildTargetFromTemplates(subj *chi.ClickHouseInstallation) 
 
 	// After all CR templates applied, place provided 'subject' on top of the whole target stack
 	n.applyCROnTarget(subj)
+
+	// Without a template it asks for, the target is not what the 'subject' describes
+	n.rejectNotAllowedTemplates(subj)
+}
+
+// rejectNotAllowedTemplates aborts the reconcile when 'subj' explicitly requests a template of a namespace
+// it may not use templates of
+func (n *Normalizer) rejectNotAllowedTemplates(subj *chi.ClickHouseInstallation) {
+	for _, templateRef := range subj.GetUsedTemplates() {
+		if !crTemplatesNormalizer.IsTemplateRefAllowed(templateRef, subj) {
+			n.req.GetTarget().EnsureStatus().ReconcileAbortWithReason(
+				chi.StatusReasonTemplateNamespaceNotAllowed,
+				fmt.Sprintf(
+					"useTemplates: template %s/%s belongs to another namespace - move it to the namespace of the "+
+						"installation or of the operator, or add its namespace to template.chi.trustedNamespaces "+
+						"in the operator's configuration, see docs/operator_configuration.md",
+					templateRef.Namespace, templateRef.Name,
+				),
+			)
+			return
+		}
+	}
 }
 
 func (n *Normalizer) applyInternalCRTemplatesOnTarget() {

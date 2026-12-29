@@ -585,6 +585,9 @@ type OperatorConfigCHI struct {
 	Policy OperatorConfigCHIPolicy `json:"policy" yaml:"policy"`
 	// Path where to look for ClickHouseInstallation templates .yaml files
 	Path string `json:"path" yaml:"path"`
+	// TrustedNamespaces lists namespaces - names or regexps matching the whole name - whose templates
+	// installations of any namespace may use. See IsTemplateNamespaceAllowed
+	TrustedNamespaces *types.Strings `json:"trustedNamespaces,omitempty" yaml:"trustedNamespaces,omitempty"`
 
 	Runtime OperatorConfigCHIRuntime `json:"runtime,omitempty" yaml:"runtime,omitempty"`
 }
@@ -1181,6 +1184,28 @@ func (c *OperatorConfig) FindTemplate(templateRef *TemplateRef, fallbackNamespac
 	}
 
 	return nil
+}
+
+// IsTemplateNamespaceAllowed checks whether an installation of 'installationNamespace' may use templates
+// of 'templateNamespace'. Templates are namespaced: which of them are shared between namespaces is up to the
+// operator's administrator.
+func (c *OperatorConfig) IsTemplateNamespaceAllowed(templateNamespace, installationNamespace string) bool {
+	switch templateNamespace {
+	case
+		"",                    // Template files of the operator's own configuration have no namespace
+		installationNamespace, // The installation's own namespace
+		c.Runtime.Namespace:   // The operator's namespace
+		return true
+	}
+
+	for _, trusted := range c.Template.CHI.TrustedNamespaces.Value() {
+		// Anchored, so that trusting 'shared' does not trust 'not-shared' as well
+		if matched, _ := regexp.MatchString("^(?:"+trusted+")$", templateNamespace); matched {
+			return true
+		}
+	}
+
+	return false
 }
 
 // GetAutoTemplates gets all auto templates.
