@@ -309,6 +309,29 @@ expect_contains "binds the operator ServiceAccount" "name: ${RELEASE}-altinity-c
 expect_contains "binds in the release namespace" "namespace: ${NS}" "${CRD_READ_ONLY[@]}"
 expect_contains "binds a named ServiceAccount" "name: custom-sa" \
     "${CRD_READ_ONLY[@]}" --set serviceAccount.name=custom-sa
+# Release names are unique per namespace, not per cluster. The cluster-scoped names must carry the namespace,
+# or a release of the same name in another namespace takes over the binding.
+# crd_read_names prints the ClusterRole name, the ClusterRoleBinding name and its roleRef name.
+crd_read_names() {
+    helm template "${RELEASE}" "${CHART}" -n "$1" "${CRD_READ_ONLY[@]}" 2>&1 | sed -n 's/^  name: //p'
+}
+names_a="$(crd_read_names team-a)"
+names_b="$(crd_read_names team-b)"
+if [[ "$(wc -l <<<"${names_a}")" -eq 3 && "$(sort -u <<<"${names_a}" | wc -l)" -eq 1 ]]; then
+    report "the roleRef names the ClusterRole" yes
+else
+    report "the roleRef names the ClusterRole" no "names: $(tr '\n' ' ' <<<"${names_a}")"
+fi
+if [[ "$(sort -u <<<"${names_a}")" == *-team-a-crd-read ]]; then
+    report "the names carry the release namespace" yes
+else
+    report "the names carry the release namespace" no "names: $(tr '\n' ' ' <<<"${names_a}")"
+fi
+if [[ -n "${names_a}" && "$(sort -u <<<"${names_a}")" != "$(sort -u <<<"${names_b}")" ]]; then
+    report "same release name in two namespaces gives different names" yes
+else
+    report "same release name in two namespaces gives different names" no "team-a and team-b: $(sort -u <<<"${names_a}")"
+fi
 
 echo
 echo "schema"

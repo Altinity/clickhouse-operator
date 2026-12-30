@@ -956,7 +956,7 @@
                     "type": "boolean"
                 },
                 "namespaceScoped": {
-                    "description": "specifies whether to create roles and rolebindings at the cluster level or namespace level",
+                    "description": "specifies whether to create roles and rolebindings at the cluster level or namespace level. WARNING: when `true`, deleting a CRD also deletes the PVCs of its CRs (unless their reclaim policy is `Retain`), set `rbac.namespaceScopedCRDRead` to prevent this",
                     "type": "boolean"
                 },
                 "namespaceScopedCRDRead": {
