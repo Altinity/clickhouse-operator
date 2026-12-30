@@ -6,7 +6,7 @@
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: {{ include "altinity-clickhouse-operator.fullname" . }}-crd-read
+  name: {{ include "altinity-clickhouse-operator.fullname" . }}-{{ include "altinity-clickhouse-operator.namespace" . }}-crd-read
   labels: {{ include "altinity-clickhouse-operator.labels" . | nindent 4 }}
   annotations: {{ include "altinity-clickhouse-operator.annotations" . | nindent 4 }}
 rules:
