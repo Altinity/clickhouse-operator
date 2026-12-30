@@ -320,7 +320,7 @@ func (s *Setting) IsEmbed() bool {
 
 // UnmarshalJSON unmarshal JSON
 func (s *Setting) UnmarshalJSON(data []byte) error {
-	return s.Unmarshal(data, json.Unmarshal)
+	return s.Unmarshal(data, unmarshalUseNumber)
 }
 
 // MarshalJSON marshals JSON
