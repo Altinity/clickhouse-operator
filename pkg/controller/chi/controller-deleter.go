@@ -44,40 +44,41 @@ func (c *Controller) deleteHost(ctx context.Context, host *api.Host) error {
 
 // deleteConfigMapsCHI
 func (c *Controller) deleteConfigMapsCHI(ctx context.Context, chi *api.ClickHouseInstallation) error {
-	// Delete common ConfigMap's
-	//
-	// chi-b3d29f-common-configd   2      61s
-	// chi-b3d29f-common-usersd    0      61s
-	// service/clickhouse-example-01         LoadBalancer   10.106.183.200   <pending>     8123:31607/TCP,9000:31492/TCP,9009:31357/TCP   33s   clickhouse.altinity.com/chi=example-01
-
-	var err error
-
-	configMapCommon := c.namer.Name(interfaces.NameConfigMapCommon, chi)
-	configMapCommonUsersName := c.namer.Name(interfaces.NameConfigMapCommonUsers, chi)
-
-	// Delete ConfigMap
-	err = c.kube.ConfigMap().Delete(ctx, chi.GetNamespace(), configMapCommon)
-	switch {
-	case err == nil:
-		log.V(1).M(chi).Info("OK delete ConfigMap %s/%s", chi.Namespace, configMapCommon)
-	case apiErrors.IsNotFound(err):
-		log.V(1).M(chi).Info("NEUTRAL not found ConfigMap %s/%s", chi.Namespace, configMapCommon)
-	default:
-		log.V(1).M(chi).F().Error("FAIL delete ConfigMap %s/%s err:%v", chi.Namespace, configMapCommon, err)
+	var lastErr error
+	// Both users ConfigMaps can exist when deletion interrupts a rollout.
+	for _, kind := range []interfaces.NameType{
+		interfaces.NameConfigMapCommon,
+		interfaces.NameConfigMapCommonUsers,
+		interfaces.NameConfigMapHotUsers,
+	} {
+		name := c.namer.Name(kind, chi)
+		// A CHI that never enabled hot reload has no claim on this extra name.
+		if kind == interfaces.NameConfigMapHotUsers {
+			cm, err := c.kube.ConfigMap().Get(ctx, chi.Namespace, name)
+			if apiErrors.IsNotFound(err) {
+				continue
+			}
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			if chi.UID == "" || !meta.IsControlledBy(cm, chi) {
+				log.V(1).M(chi).Info("Leave ConfigMap %s/%s in place: this CHI does not own it", chi.Namespace, name)
+				continue
+			}
+		}
+		err := c.kube.ConfigMap().Delete(ctx, chi.Namespace, name)
+		switch {
+		case err == nil:
+			log.V(1).M(chi).Info("OK delete ConfigMap %s/%s", chi.Namespace, name)
+		case apiErrors.IsNotFound(err):
+			log.V(1).M(chi).Info("NEUTRAL not found ConfigMap %s/%s", chi.Namespace, name)
+		default:
+			log.V(1).M(chi).F().Error("FAIL delete ConfigMap %s/%s err:%v", chi.Namespace, name, err)
+			lastErr = err
+		}
 	}
-
-	err = c.kube.ConfigMap().Delete(ctx, chi.Namespace, configMapCommonUsersName)
-	switch {
-	case err == nil:
-		log.V(1).M(chi).Info("OK delete ConfigMap %s/%s", chi.Namespace, configMapCommonUsersName)
-	case apiErrors.IsNotFound(err):
-		log.V(1).M(chi).Info("NEUTRAL not found ConfigMap %s/%s", chi.Namespace, configMapCommonUsersName)
-		err = nil
-	default:
-		log.V(1).M(chi).F().Error("FAIL delete ConfigMap %s/%s err:%v", chi.Namespace, configMapCommonUsersName, err)
-	}
-
-	return err
+	return lastErr
 }
 
 // statefulSetDeletePod delete a pod of a StatefulSet. This requests StatefulSet to relaunch deleted pod

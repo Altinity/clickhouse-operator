@@ -58,7 +58,8 @@ func (m *Manager) SetCR(cr api.ICustomResource) {
 // stsSetupVolumesForConfigMaps adds to each container in the Pod VolumeMount objects
 func (m *Manager) stsSetupVolumesForConfigMaps(statefulSet *apps.StatefulSet, host *api.Host) {
 	configMapCommonName := m.namer.Name(interfaces.NameConfigMapCommon, m.cr)
-	configMapCommonUsersName := m.namer.Name(interfaces.NameConfigMapCommonUsers, m.cr)
+	usersKind := namer.UsersConfigMapType(m.cr)
+	configMapCommonUsersName := m.namer.Name(usersKind, m.cr)
 	configMapHostName := m.namer.Name(interfaces.NameConfigMapHost, host)
 
 	// Add all ConfigMap objects as Volume objects of type ConfigMap
@@ -77,7 +78,7 @@ func (m *Manager) stsSetupVolumesForConfigMaps(statefulSet *apps.StatefulSet, ho
 		k8s.CreateVolumeMount(configMapCommonName, config.DirPathConfigCommon),
 	)
 
-	if m.cr.GetRuntime().GetAttributes().GetHotReloadUsers() {
+	if usersKind == interfaces.NameConfigMapHotUsers {
 		secretName := m.namer.Name(interfaces.NameSecretCommonUsers, m.cr)
 		if err := appendHotReloadUsersVolume(statefulSet, configMapCommonUsersName, secretName); err != nil {
 			log.New().F().Error("unable to mount hot-reload users configuration: %s", err)

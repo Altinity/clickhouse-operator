@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import subprocess
 import time
 import threading
@@ -8,7 +9,7 @@ from testflows.core import *
 from testflows.asserts import error
 # from testflows.connect import Shell
 
-from e2e.retry_sleep import retry_sleep
+from e2e.retry_sleep import retry_sleep, _max_retry_delay_sec
 
 import e2e.settings as settings
 import e2e.yaml_manifest as yaml_manifest
@@ -503,8 +504,8 @@ def delete_all(kind, ns=None):
                     force_clear_finalizers(kind, name, ns=ns, hard_timeout=True)
                     force_clear_finalizers(kind, name, ns=ns, hard_timeout=True)
             # Wait until each CR is gone. An empty get is not proof: a killed kubectl produces
-            # no output. Only NotFound is. One retry_sleep covers whatever is still present.
-            # Leftovers are reported and do not stop namespace deletion.
+            # no output. Only NotFound is. Retry deletion and finalizer clearing because the
+            # operator can re-attach a finalizer while it is restarting.
             pending = list(names)
             for i in range(1, 5):
                 if not pending:
@@ -512,11 +513,19 @@ def delete_all(kind, ns=None):
                 still = []
                 for name in pending:
                     out = launch(f"get {kind} {name}", ns=ns, ok_to_fail=True, hard_timeout=True) or ""
-                    if "NotFound" not in out:
-                        still.append(name)
+                    if "NotFound" in out:
+                        continue
+                    obj = get(kind, name, ns=ns, ok_to_fail=True, hard_timeout=True) or {}
+                    if (obj.get("metadata") or {}).get("deletionTimestamp"):
+                        force_clear_finalizers(kind, name, ns=ns, hard_timeout=True)
+                    launch(f"delete {kind} {name} --wait=false", ns=ns, ok_to_fail=True, hard_timeout=True)
+                    obj = get(kind, name, ns=ns, ok_to_fail=True, hard_timeout=True) or {}
+                    if (obj.get("metadata") or {}).get("deletionTimestamp"):
+                        force_clear_finalizers(kind, name, ns=ns, hard_timeout=True)
+                    still.append(name)
                 pending = still
                 if pending:
-                    retry_sleep(i, 5, f"{kind} still present: {', '.join(pending)}")
+                    retry_sleep(i, 2, f"{kind} still present: {', '.join(pending)}")
             if pending:
                 print(
                     f"WARNING: {kind} still present after deleting and clearing operator finalizers: {', '.join(pending)}"
@@ -735,10 +744,17 @@ def get_count(kind, name="", label="", chi="", chk ="", ns=None, shell=None):
 
 
 def count_objects(label="", ns=None, shell=None):
+    out = launch(
+        f"get sts,pod,service -o=custom-columns=kind:kind,name:.metadata.name {label}",
+        ns=ns,
+        ok_to_fail=True,
+        shell=shell,
+    )
+    kinds = [line.split()[0] for line in (out or "").splitlines()[1:] if line.strip()]
     return {
-        "statefulset": get_count("sts", ns=ns, label=label, shell=shell),
-        "pod": get_count("pod", ns=ns, label=label, shell=shell),
-        "service": get_count("service", ns=ns, label=label, shell=shell),
+        "statefulset": kinds.count("StatefulSet"),
+        "pod": kinds.count("Pod"),
+        "service": kinds.count("Service"),
     }
 
 
@@ -877,6 +893,37 @@ def get_condition_status(pod_name, condition_type, shell=None, ns=None):
             return condition.get("status")
     return None
 
+# A wait for one value is handed to `kubectl wait`, which returns the moment the field gets there, in slices
+# of this many seconds. Between slices wait_field still reads the field and runs its fail-fast checks.
+_WAIT_SLICE_SEC = 30
+
+
+def _wait_jsonpath(kind, name, field, accepted):
+    """The `--for=jsonpath` argument of `kubectl wait` for this wait, or None when it has to stay a poll.
+
+    Only a single plain value can be watched. A set of values, an empty or `<none>` value, a field that is
+    not a plain jsonpath and a missing name keep polling with get_field.
+    """
+    if not name or len(accepted) != 1 or not field.startswith("."):
+        return None
+    (value,) = accepted
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", value):
+        return None
+    return f"jsonpath='{{{field}}}'={value}"
+
+
+def _wait_slice(kind, name, wait_jsonpath, seconds, ns, shell):
+    """Block until the field reaches the value or `seconds` pass. True when it reached it."""
+    out = launch(
+        f"wait {kind}/{name} --for={wait_jsonpath} --timeout={seconds}s",
+        ns=ns,
+        ok_to_fail=True,
+        timeout=seconds + 60,
+        shell=shell,
+    )
+    return "condition met" in (out or "")
+
+
 def wait_field(
     kind,
     name,
@@ -908,9 +955,13 @@ def wait_field(
 
     fail_on = _terminal_fail_on(kind, field, accepted)
     pod_fail_on = _terminal_pod_fail_on(kind, field)
+    wait_jsonpath = _wait_jsonpath(kind, name, field, accepted)
+    # The time the polling below would spend sleeping, which a watched wait must not exceed
+    budget = sum(min(_max_retry_delay_sec, k * backoff) for k in range(1, retries))
 
     with Then(f"{kind} {name} {field} should be {desc}"):
         cur_value = get_field(kind, name, field, ns, shell=shell)
+        deadline = time.time() + budget
         watch = _TerminalStatusWatch(fail_on)
         pod_watch = _TerminalStatusWatch(pod_fail_on, known=_KNOWN_POD_WAITING_REASONS)
         for i in range(1, retries):
@@ -951,7 +1002,21 @@ def wait_field(
                             kind, name, field, cur_value, desc, watch.polls, held, ns, shell
                         )
                     )
-            retry_sleep(i, backoff, f"Not ready ({cur_value})")
+            if wait_jsonpath:
+                if time.time() >= deadline:
+                    break
+                seconds = max(1, min(_WAIT_SLICE_SEC, int(deadline - time.time())))
+                started = time.time()
+                with Then(f"Not ready ({cur_value}). Watch for up to {seconds} seconds"):
+                    reached = _wait_slice(kind, name, wait_jsonpath, seconds, ns, shell)
+                if reached:
+                    cur_value = value
+                    continue
+                if time.time() - started < seconds / 2:
+                    # kubectl wait gave up at once, with no such object yet or an API error: do not spin
+                    retry_sleep(i, backoff, f"Not ready ({cur_value})")
+            else:
+                retry_sleep(i, backoff, f"Not ready ({cur_value})")
             cur_value = get_field(kind, name, field, ns, shell=shell)
         assert match(cur_value) or throw_error is False, error()
 
@@ -1044,6 +1109,27 @@ def get_pod_status_full(chi_name, pod_name="", ns=None, shell=None):
     else:
         pod = get("pod", pod_name, ns=ns, shell=shell)
     return pod["status"]
+
+
+def pod_identity(pod_name, ns=None, shell=None):
+    """Identity of a pod and its containers, to tell whether the pod was restarted.
+
+    The operator re-creates pods and also restarts ClickHouse in place (SYSTEM SHUTDOWN). An in-place
+    restart leaves pod .status.startTime untouched, only the container startedAt and restartCount change.
+    Two equal identities mean no restart of any kind, different ones mean the pod or a container restarted.
+    """
+    pod = get("pod", pod_name, ns=ns, shell=shell)
+    return {
+        "uid": pod["metadata"]["uid"],
+        "startTime": pod["status"].get("startTime"),
+        "containers": {
+            c["name"]: {
+                "restartCount": c.get("restartCount", 0),
+                "startedAt": c.get("state", {}).get("running", {}).get("startedAt"),
+            }
+            for c in pod["status"].get("containerStatuses", [])
+        },
+    }
 
 
 def get_clickhouse_start(chi_name, ns=None, shell=None):

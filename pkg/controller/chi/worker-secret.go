@@ -26,6 +26,7 @@ import (
 	a "github.com/altinity/clickhouse-operator/pkg/controller/common/announcer"
 	"github.com/altinity/clickhouse-operator/pkg/interfaces"
 	"github.com/altinity/clickhouse-operator/pkg/model/chi/config"
+	"github.com/altinity/clickhouse-operator/pkg/model/chi/namer"
 	"github.com/altinity/clickhouse-operator/pkg/model/chi/normalizer"
 	"github.com/altinity/clickhouse-operator/pkg/util"
 )
@@ -180,7 +181,7 @@ func (w *worker) reconcileSecretKeepValues(ctx context.Context, cr api.ICustomRe
 // Deletion of an obsolete Secret happens after the rollout, in
 // deleteObsoleteHotReloadUsersSecret.
 func (w *worker) reconcileHotReloadUsersSecret(ctx context.Context, cr *api.ClickHouseInstallation) error {
-	if !cr.GetRuntime().GetAttributes().GetHotReloadUsers() {
+	if !namer.UsesHotReloadUsers(cr) {
 		return nil
 	}
 	usersXML, err := normalizer.RenderHotReloadUsersXML(
@@ -289,6 +290,74 @@ func (w *worker) deleteObsoleteHotReloadUsersSecret(ctx context.Context, cr *api
 		M(cr).F().
 		Info("Delete Secret %s/%s", cur.Namespace, cur.Name)
 	return nil
+}
+
+// deleteInactiveUsersConfigMap removes the users ConfigMap the spec no longer
+// selects (common-usersd after switching to hotReload, hot-usersd after switching
+// back), so stale password hashes do not outlive the switch even when the cleanup
+// policy retains unknown ConfigMaps. A Pod that still mounts it keeps it, and a
+// ConfigMap this CHI does not own is left alone.
+func (w *worker) deleteInactiveUsersConfigMap(ctx context.Context, cr *api.ClickHouseInstallation) error {
+	inactive := interfaces.NameConfigMapHotUsers
+	if namer.UsesHotReloadUsers(cr) {
+		inactive = interfaces.NameConfigMapCommonUsers
+	}
+	name := w.c.namer.Name(inactive, cr)
+	cur, err := w.c.kube.ConfigMap().Get(ctx, cr.GetNamespace(), name)
+	if apiErrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if cr.GetUID() == "" || !meta.IsControlledBy(cur, cr) {
+		w.a.V(1).M(cr).F().Info("Leave ConfigMap %s/%s in place: this CHI does not own it", cur.Namespace, cur.Name)
+		return nil
+	}
+	pods, err := w.podsOfCR(ctx, cr)
+	if err != nil {
+		w.a.V(1).M(cr).F().Warning("Leave ConfigMap %s/%s in place: unable to list Pods that may still mount it: %v", cur.Namespace, cur.Name, err)
+		return nil
+	}
+	for _, pod := range pods {
+		if podReferencesConfigMap(pod, cur.Name) {
+			w.a.V(1).M(cr).F().Info("Leave ConfigMap %s/%s in place until no Pod mounts it", cur.Namespace, cur.Name)
+			return nil
+		}
+	}
+	err = w.c.kube.ConfigMap().Delete(ctx, cur.Namespace, cur.Name)
+	if apiErrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	w.a.V(1).M(cr).F().Info("Delete inactive users ConfigMap %s/%s", cur.Namespace, cur.Name)
+	return nil
+}
+
+// podReferencesConfigMap reports whether pod mounts configMapName, either as a
+// ConfigMap volume or as a projected ConfigMap source.
+func podReferencesConfigMap(pod *core.Pod, configMapName string) bool {
+	if pod == nil || configMapName == "" {
+		return false
+	}
+	for i := range pod.Spec.Volumes {
+		vol := &pod.Spec.Volumes[i]
+		if vol.ConfigMap != nil && vol.ConfigMap.Name == configMapName {
+			return true
+		}
+		if vol.Projected == nil {
+			continue
+		}
+		for j := range vol.Projected.Sources {
+			src := &vol.Projected.Sources[j]
+			if src.ConfigMap != nil && src.ConfigMap.Name == configMapName {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // podsOfCR reads host Pods for the desired CHI and for its ancestor. Hosts removed

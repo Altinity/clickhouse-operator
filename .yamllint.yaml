@@ -1,0 +1,17 @@
+---
+# Local yamllint configuration for the project.
+#
+# The install-bundle / operator manifests under deploy/operator/ and the
+# Helm templates under deploy/helm/ are generated files: they are built from
+# the sources in deploy/builder/templates-install-bundle/ by
+# dev/build_manifests.sh and dev/generate_helm_chart.sh. The generated
+# output routinely exceeds the 80 character default and carries trailing
+# whitespace, so the two rules that flag it are relaxed here. Hand-edited
+# sources should still follow the regular style.
+extends: default
+
+rules:
+  line-length:
+    # Generated manifests carry long lines; allow up to 4096 characters.
+    max: 4096
+  trailing-spaces: disable
