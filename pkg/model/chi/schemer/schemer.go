@@ -16,6 +16,8 @@ package schemer
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"time"
 
 	log "github.com/altinity/clickhouse-operator/pkg/announcer"
@@ -86,14 +88,13 @@ func (s *ClusterSchemer) createTablesSQLs(
 	replicatedCreateSQLs []string,
 	distributedObjectNames []string,
 	distributedCreateSQLs []string,
+	err error,
 ) {
-	if names, sql, err := s.getReplicatedObjectsSQLs(ctx, host); err == nil {
-		replicatedObjectNames = names
-		replicatedCreateSQLs = sql
+	if replicatedObjectNames, replicatedCreateSQLs, err = s.getReplicatedObjectsSQLs(ctx, host); err != nil {
+		return nil, nil, nil, nil, err
 	}
-	if names, sql, err := s.getDistributedObjectsSQLs(ctx, host); err == nil {
-		distributedObjectNames = names
-		distributedCreateSQLs = sql
+	if distributedObjectNames, distributedCreateSQLs, err = s.getDistributedObjectsSQLs(ctx, host); err != nil {
+		return nil, nil, nil, nil, err
 	}
 	return
 }
@@ -111,7 +112,17 @@ func (s *ClusterSchemer) HostCreateTables(ctx context.Context, host *api.Host) e
 	replicatedObjectNames,
 		replicatedCreateSQLs,
 		distributedObjectNames,
-		distributedCreateSQLs := s.createTablesSQLs(ctx, host)
+		distributedCreateSQLs,
+		err := s.createTablesSQLs(ctx, host)
+	if err != nil {
+		if util.IsContextDone(ctx) {
+			log.V(1).Info("ctx is done")
+			return nil
+		}
+		// Without the peers' schema there is nothing to create. Reporting success here
+		// would record the host as migrated with no tables.
+		return fmt.Errorf("read schema from peers: %w", err)
+	}
 
 	var err1 error
 	if len(replicatedCreateSQLs) > 0 {
@@ -173,6 +184,31 @@ func (s *ClusterSchemer) HostClusterDoesNotExistErrorCount(ctx context.Context, 
 	return s.QueryHostInt(ctx, host, s.sqlClusterDoesNotExistErrorCount())
 }
 
+// HostSettingsChangeableWithoutRestart returns system.server_settings names ClickHouse applies
+// without a restart. supported is false when system.server_settings has no changeable_without_restart
+// column; the settings query is not sent then. Any query error is returned as-is so the caller can
+// fall back to configurationRestartPolicy.
+func (s *ClusterSchemer) HostSettingsChangeableWithoutRestart(ctx context.Context, host *api.Host) (names []string, supported bool, err error) {
+	count, err := s.QueryHostInt(ctx, host, s.sqlSettingsChangeableWithoutRestartColumn())
+	if err != nil || count == 0 {
+		return nil, false, err
+	}
+	query, err := s.QueryHost(ctx, host, s.sqlSettingsChangeableWithoutRestart())
+	if query != nil {
+		defer query.Close()
+	}
+	if err != nil {
+		return nil, true, err
+	}
+	if query == nil {
+		return nil, true, errors.New("no result")
+	}
+	if err := query.UnzipColumnsAsStrings(&names); err != nil {
+		return nil, true, err
+	}
+	return names, true, nil
+}
+
 // HostClickHouseVersion returns ClickHouse version on the host
 func (s *ClusterSchemer) HostClickHouseVersion(ctx context.Context, host *api.Host) (string, error) {
 	return s.QueryHostString(ctx, host, s.sqlVersion())
@@ -190,9 +226,25 @@ func (s *ClusterSchemer) HostShutdown(ctx context.Context, host *api.Host) error
 		clickhouse.NewQueryOptions().SetRetry(false).SetLogQueries(true))
 }
 
-func debugCreateSQLs(names, sqls []string, err error) ([]string, []string) {
+// existingPeers returns the FQDNs of the host's cluster peers that existed when this
+// reconcile started. Peers this reconcile creates have no schema to copy yet, and their
+// names may not even resolve, so asking them would fail a new cluster for no reason.
+func (s *ClusterSchemer) existingPeers(host *api.Host) []string {
+	self := s.Name(interfaces.NameFQDN, host)
+	var peers []string
+	host.GetCluster().WalkHosts(func(peer *api.Host) error {
+		if fqdn := s.Name(interfaces.NameFQDN, peer); fqdn != self && peer.ExistedBeforeReconcile() {
+			peers = append(peers, fqdn)
+		}
+		return nil
+	})
+	return peers
+}
+
+func debugCreateSQLs(names, sqls []string, err error) ([]string, []string, error) {
 	if err != nil {
 		log.V(1).Warning("got error: %v", err)
+		return nil, nil, err
 	}
 	log.V(2).Info("names:")
 	for _, v := range names {
@@ -202,5 +254,5 @@ func debugCreateSQLs(names, sqls []string, err error) ([]string, []string) {
 	for _, v := range sqls {
 		log.V(2).Info("sql: %s", v)
 	}
-	return names, sqls
+	return names, sqls, nil
 }

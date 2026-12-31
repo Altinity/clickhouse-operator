@@ -40,15 +40,22 @@ func (l *Labeler) Label(what interfaces.LabelType, params ...any) map[string]str
 		return l.labelConfigMapCRCommon()
 	case interfaces.LabelConfigMapCommonUsers:
 		return l.labelConfigMapCRCommonUsers()
+	case interfaces.LabelSecretUsers:
+		return l.labelSecretUsers()
 	case interfaces.LabelConfigMapStorage:
 		return l.labelConfigMapCRStorage()
 	case interfaces.LabelConfigMapHost:
 		return l.labelConfigMapHost(params...)
+	case interfaces.LabelSecretBackup:
+		return l.GetCRScope()
 
 	default:
+		// Delegate any type not handled above to the base labeler, whose Label()
+		// has no default case and panics on an unspecified type. That is the
+		// single fail-loud guard, so an unknown type cannot sneak through to a
+		// silent zero-value return here.
 		return l.Labeler.Label(what, params...)
 	}
-	panic("unknown label type")
 }
 
 // Selector
@@ -62,6 +69,14 @@ func (l *Labeler) labelConfigMapCRCommon() map[string]string {
 		l.GetCRScope(),
 		map[string]string{
 			l.Get(labeler.LabelConfigMap): l.Get(labeler.LabelConfigMapValueCRCommon),
+		})
+}
+
+func (l *Labeler) labelSecretUsers() map[string]string {
+	return util.MergeStringMapsOverwrite(
+		l.GetCRScope(),
+		map[string]string{
+			l.Get(labeler.LabelSecret): l.Get(labeler.LabelSecretValueUsers),
 		})
 }
 

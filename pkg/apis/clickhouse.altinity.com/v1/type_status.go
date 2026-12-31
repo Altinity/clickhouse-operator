@@ -51,6 +51,14 @@ const (
 	// or key that the operator cannot read. Aborts rather than silently falling
 	// back to system roots — empty CA + Verify=Strict would refuse all dials.
 	StatusReasonRootCASecretUnresolved = "RootCASecretUnresolved"
+	// StatusReasonBackupSecretUnresolved: the operator-generated backup Secret of a CR with backup enabled
+	// cannot be read for any reason but its absence. Aborts rather than dropping the backup user. Updates
+	// that keep the generation do not reconcile the CR anew, so it stays Aborted until a spec edit, an
+	// operator restart or auto-recovery - on a pod turning Ready, say - which this reason does not opt
+	// out of, as the Secret may well be readable by then.
+	StatusReasonBackupSecretUnresolved = "BackupSecretUnresolved"
+	// StatusReasonBackupConfigInvalid: the backup block or its storageConfig Secret is unusable; fixing the Secret is enough.
+	StatusReasonBackupConfigInvalid = "BackupConfigInvalid"
 	// StatusReasonFIPSImagePolicyViolation: security.images.policy=Required
 	// rejected this CR because a ClickHouse/Keeper container image lacks the
 	// "fips" tag substring (admission gate) or the running binary's
@@ -64,6 +72,41 @@ const (
 	// ClickHouse clients. Caught at admission to surface the misconfiguration
 	// instead of producing a silently-broken cluster.
 	StatusReasonNoKeeperListener = "NoKeeperListener"
+	// StatusReasonShardHasNoHealthyPeer: a host's reconcile would have restarted or rolled it
+	// while its shard had no other healthy replica to serve, so the disruption was deferred and
+	// the shard left serving. Recoverable without a spec edit - the peer coming back triggers
+	// a retry - so it is deliberately absent from normalizeTimeAbortReasons.
+	StatusReasonShardHasNoHealthyPeer = "ShardHasNoHealthyPeer"
+	// StatusReasonKeeperUnresolved: a keeper reference cannot be resolved, so reconcile aborts instead of
+	// publishing an empty <zookeeper> section. Recoverable without a spec edit, so it is deliberately
+	// absent from normalizeTimeAbortReasons.
+	StatusReasonKeeperUnresolved = "KeeperUnresolved"
+	// StatusReasonRaftQuorumUnsafe: a CHK host's reconcile would disrupt a Ready replica while
+	// the ensemble lacks Raft quorum headroom. Disruption is deferred until siblings recover.
+	StatusReasonRaftQuorumUnsafe = "RaftQuorumUnsafe"
+	// StatusReasonRemovedSecretRefSyntax: a user settings field uses the `k8s_secret_` or
+	// `k8s_secret_env_` prefix, removed in 0.27.4 because it accepted a namespace/name/key
+	// triple and could therefore read a Secret from any namespace. Aborts rather than
+	// ignoring the field: an ignored field renders verbatim into the users ConfigMap and
+	// leaves the account on the default password from ClickHouse.Config.User.Default.Password.
+	// Requires a spec edit to migrate to valueFrom.secretKeyRef.
+	StatusReasonRemovedSecretRefSyntax = "RemovedSecretRefSyntax"
+	// StatusReasonHotReloadRejected: hotReload is set on a field that is not a
+	// user password, password_sha256_hex, or password_double_sha1_hex, or it is
+	// set without secretKeyRef. The Secret key is a credential, not a config document.
+	StatusReasonHotReloadRejected = "HotReloadRejected"
+	// StatusReasonHotReloadSecretUnresolved: a hotReload password points at a Secret
+	// or key that cannot be read. Reconcile aborts and the last written users
+	// configuration is left in place. The account must not fall back to the default password.
+	StatusReasonHotReloadSecretUnresolved = "HotReloadSecretUnresolved"
+	// StatusReasonInvalidPodTemplate: a host's resolved pod template has a container that cannot
+	// run - without a name or an image, or named like another - or, merged from several layers,
+	// starts a duplicate ClickHouse server, since a template's container named unlike the one it was
+	// meant to extend stays a container of its own. Caught at admission, before the
+	// StatefulSet is written. Requires an edit of the CR, or of its template, which reaches the CR
+	// only on its next reconcile as template.chi.policy allows - such as after a new taskID under
+	// ApplyOnNextReconcile, or after an operator restart under ReadOnStart.
+	StatusReasonInvalidPodTemplate = "InvalidPodTemplate"
 )
 
 // Status defines status section of the custom resource.
@@ -85,6 +128,7 @@ type Status struct {
 	TaskID                   string                  `json:"taskID,omitempty"                   yaml:"taskID,omitempty"`
 	TaskIDsStarted           []string                `json:"taskIDsStarted,omitempty"           yaml:"taskIDsStarted,omitempty"`
 	TaskIDsCompleted         []string                `json:"taskIDsCompleted,omitempty"         yaml:"taskIDsCompleted,omitempty"`
+	ObservedGeneration       int64                   `json:"observedGeneration,omitempty"       yaml:"observedGeneration,omitempty"`
 	Action                   string                  `json:"action,omitempty"                   yaml:"action,omitempty"`
 	Actions                  []string                `json:"actions,omitempty"                  yaml:"actions,omitempty"`
 	Error                    string                  `json:"error,omitempty"                    yaml:"error,omitempty"`
@@ -211,6 +255,20 @@ func (s *Status) PushHostTablesCreated(host string) {
 			return
 		}
 		s.HostsWithTablesCreated = append(s.HostsWithTablesCreated, host)
+	})
+}
+
+// PopHostTablesCreated removes host from the list of hosts with created tables
+func (s *Status) PopHostTablesCreated(host string) {
+	host = util.NormalizeFQDN(host)
+	doWithWriteLock(s, func(s *Status) {
+		var kept []string
+		for _, listed := range s.HostsWithTablesCreated {
+			if util.NormalizeFQDN(listed) != host {
+				kept = append(kept, listed)
+			}
+		}
+		s.HostsWithTablesCreated = kept
 	})
 }
 
@@ -410,6 +468,7 @@ func prepareOptions(opts types.CopyStatusOptions) types.CopyStatusOptions {
 	if opts.FieldGroupInheritable {
 		opts.Copy.TaskIDsStarted = true
 		opts.Copy.TaskIDsCompleted = true
+		opts.Copy.ObservedGeneration = true
 		opts.Copy.Actions = true
 		opts.Copy.Errors = true
 		opts.Copy.HostsWithTablesCreated = true
@@ -440,6 +499,7 @@ func prepareOptions(opts types.CopyStatusOptions) types.CopyStatusOptions {
 		opts.Copy.TaskID = true
 		opts.Copy.TaskIDsStarted = true
 		opts.Copy.TaskIDsCompleted = true
+		opts.Copy.ObservedGeneration = true
 		opts.Copy.Action = true
 		opts.Merge.Actions = true
 		opts.Copy.Error = true
@@ -478,6 +538,7 @@ func prepareOptions(opts types.CopyStatusOptions) types.CopyStatusOptions {
 		opts.Copy.TaskID = true
 		opts.Copy.TaskIDsStarted = true
 		opts.Copy.TaskIDsCompleted = true
+		opts.Copy.ObservedGeneration = true
 		opts.Copy.Action = true
 		opts.Merge.Actions = true
 		opts.Copy.Error = true
@@ -548,6 +609,9 @@ func (s *Status) CopyFrom(f *Status, opts types.CopyStatusOptions) {
 			}
 			if opts.Copy.TaskIDsCompleted {
 				s.TaskIDsCompleted = from.TaskIDsCompleted
+			}
+			if opts.Copy.ObservedGeneration {
+				s.ObservedGeneration = from.ObservedGeneration
 			}
 			if opts.Copy.Action {
 				s.Action = from.Action
@@ -720,6 +784,22 @@ func (s *Status) GetTaskIDsStarted() []string {
 func (s *Status) GetTaskIDsCompleted() []string {
 	return getStringArrWithReadLock(s, func(s *Status) []string {
 		return s.TaskIDsCompleted
+	})
+}
+
+// GetObservedGeneration gets the metadata.generation of the last finished reconcile
+func (s *Status) GetObservedGeneration() int64 {
+	var g int64
+	doWithReadLock(s, func(s *Status) {
+		g = s.ObservedGeneration
+	})
+	return g
+}
+
+// SetObservedGeneration sets the metadata.generation of the last finished reconcile
+func (s *Status) SetObservedGeneration(g int64) {
+	doWithWriteLock(s, func(s *Status) {
+		s.ObservedGeneration = g
 	})
 }
 

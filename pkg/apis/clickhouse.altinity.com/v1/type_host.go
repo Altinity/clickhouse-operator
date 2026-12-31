@@ -66,6 +66,9 @@ type HostRuntime struct {
 	reconcileAttributes *types.ReconcileAttributes `json:"-" yaml:"-" testdiff:"ignore"`
 	replicas            *types.Int32               `json:"-" yaml:"-"`
 	hasData             bool                       `json:"-" yaml:"-"`
+	// existedBeforeReconcile is set by the CHI worker once, before any host is reconciled,
+	// and is not changed during the pass, unlike reconcileAttributes' status.
+	existedBeforeReconcile bool `json:"-" yaml:"-"`
 
 	// CurStatefulSet is a current stateful set, fetched from k8s
 	CurStatefulSet *apps.StatefulSet `json:"-" yaml:"-" testdiff:"ignore"`
@@ -178,12 +181,12 @@ func (host *Host) InheritSettingsFrom(sources ...any) {
 		case IShard:
 			shard := typed
 			if shard.HasSettings() {
-				host.Settings = host.Settings.MergeFrom(shard.GetSettings())
+				host.Settings = host.Settings.MergeFrom(shard.GetSettings(), MergeTypeFillEmptyValues)
 			}
 		case IReplica:
 			replica := typed
 			if replica.HasSettings() {
-				host.Settings = host.Settings.MergeFrom(replica.GetSettings())
+				host.Settings = host.Settings.MergeFrom(replica.GetSettings(), MergeTypeFillEmptyValues)
 			}
 		}
 	}
@@ -199,12 +202,12 @@ func (host *Host) InheritFilesFrom(sources ...any) {
 		case IShard:
 			shard := typed
 			if shard.HasFiles() {
-				host.Files = host.Files.MergeFrom(shard.GetFiles())
+				host.Files = host.Files.MergeFrom(shard.GetFiles(), MergeTypeFillEmptyValues)
 			}
 		case IReplica:
 			replica := typed
 			if replica.HasFiles() {
-				host.Files = host.Files.MergeFrom(replica.GetFiles())
+				host.Files = host.Files.MergeFrom(replica.GetFiles(), MergeTypeFillEmptyValues)
 			}
 		}
 	}
@@ -291,6 +294,16 @@ func (host *Host) GetPodTemplate() (*PodTemplate, bool) {
 		return nil, false
 	}
 	name := host.GetTemplates().GetPodTemplate()
+	return host.GetCR().GetPodTemplate(name)
+}
+
+// GetBackupPodTemplate gets the pod template the clickhouse-backup sidecar of the host is built on, which the backup
+// of its cluster names
+func (host *Host) GetBackupPodTemplate() (*PodTemplate, bool) {
+	name := host.GetCluster().GetBackup().GetPodTemplate().Value()
+	if name == "" {
+		return nil, false
+	}
 	return host.GetCR().GetPodTemplate(name)
 }
 
@@ -734,6 +747,22 @@ func (host *Host) SetHasData(hasData bool) {
 		return
 	}
 	host.Runtime.hasData = hasData
+}
+
+// ExistedBeforeReconcile tells whether the host existed when the current reconcile started.
+func (host *Host) ExistedBeforeReconcile() bool {
+	if host == nil {
+		return false
+	}
+	return host.Runtime.existedBeforeReconcile
+}
+
+// SetExistedBeforeReconcile records whether the host existed when the current reconcile started.
+func (host *Host) SetExistedBeforeReconcile(existed bool) {
+	if host == nil {
+		return
+	}
+	host.Runtime.existedBeforeReconcile = existed
 }
 
 func (host *Host) IsZero() bool {

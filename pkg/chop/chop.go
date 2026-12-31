@@ -17,11 +17,13 @@ package chop
 import (
 	"flag"
 	"fmt"
+	"os"
 
 	kube "k8s.io/client-go/kubernetes"
 
 	log "github.com/altinity/clickhouse-operator/pkg/announcer"
 	api "github.com/altinity/clickhouse-operator/pkg/apis/clickhouse.altinity.com/v1"
+	"github.com/altinity/clickhouse-operator/pkg/apis/deployment"
 	chopclientset "github.com/altinity/clickhouse-operator/pkg/client/clientset/versioned"
 )
 
@@ -78,28 +80,35 @@ func (c *CHOp) GetRuntimeParam(name string) (string, bool) {
 	return c.ConfigManager.GetRuntimeParam(name)
 }
 
-// SetupLog sets up logging options
+// SetupLog sets up logging options.
+// Each option is taken from the logger section of the config file, overridden by its CHOP_LOGGER_* env var when set.
 func (c *CHOp) SetupLog() {
+	logger := c.Config().Logger
+	options := []struct {
+		flag   string
+		value  string
+		envVar string
+	}{
+		{"logtostderr", logger.LogToStderr, deployment.CHOP_LOGGER_LOGTOSTDERR},
+		{"alsologtostderr", logger.AlsoLogToStderr, deployment.CHOP_LOGGER_ALSOLOGTOSTDERR},
+		{"stderrthreshold", logger.StderrThreshold, deployment.CHOP_LOGGER_STDERRTHRESHOLD},
+		{"v", logger.V, deployment.CHOP_LOGGER_V},
+		{"vmodule", logger.VModule, deployment.CHOP_LOGGER_VMODULE},
+		{"log_backtrace_at", logger.LogBacktraceAt, deployment.CHOP_LOGGER_LOG_BACKTRACE_AT},
+	}
+
 	updated := false
-	if c.Config().Logger.LogToStderr != "" {
-		c.logUpdate("logtostderr", c.Config().Logger.LogToStderr)
+	for _, option := range options {
+		value := option.value
+		if env := os.Getenv(option.envVar); env != "" {
+			value = env
+		}
+		if value == "" {
+			continue
+		}
+		c.logUpdate(option.flag, value)
 		updated = true
-		_ = flag.Set("logtostderr", c.Config().Logger.LogToStderr)
-	}
-	if c.Config().Logger.AlsoLogToStderr != "" {
-		c.logUpdate("alsologtostderr", c.Config().Logger.AlsoLogToStderr)
-		updated = true
-		_ = flag.Set("alsologtostderr", c.Config().Logger.AlsoLogToStderr)
-	}
-	if c.Config().Logger.StderrThreshold != "" {
-		c.logUpdate("stderrthreshold", c.Config().Logger.StderrThreshold)
-		updated = true
-		_ = flag.Set("stderrthreshold", c.Config().Logger.StderrThreshold)
-	}
-	if c.Config().Logger.V != "" {
-		c.logUpdate("v", c.Config().Logger.V)
-		updated = true
-		_ = flag.Set("v", c.Config().Logger.V)
+		_ = flag.Set(option.flag, value)
 	}
 
 	if updated {
@@ -110,4 +119,30 @@ func (c *CHOp) SetupLog() {
 // logUpdate
 func (c *CHOp) logUpdate(name, value string) {
 	log.V(1).Info("Log option '%s' change value from '%s' to '%s'", name, flag.Lookup(name).Value, value)
+}
+
+// WarnIfLocalhostHostAliasDisabled warns when pod.localhostHostAlias is off, so the operator no longer
+// adds "127.0.0.1 <host service name>" to the hostAliases of ClickHouse and Keeper pods, or when its value
+// or the value of pod.localhostHostAliasIPv6 is not recognized. Returns whether it warned.
+func WarnIfLocalhostHostAliasDisabled(config *api.OperatorConfig) bool {
+	if config.IsLocalhostHostAliasValueUnrecognized() {
+		log.Warning("pod.localhostHostAlias has unrecognized value %q, the operator keeps adding the "+
+			"\"127.0.0.1 <host service name>\" hostAlias. Use \"no\" to turn it off", config.Pod.LocalhostHostAlias)
+		return true
+	}
+	if config.IsLocalhostHostAliasIPv6ValueUnrecognized() {
+		log.Warning("pod.localhostHostAliasIPv6 has unrecognized value %q, the operator adds no "+
+			"\"::1 <host service name>\" hostAlias. Use \"yes\" to turn it on", config.Pod.LocalhostHostAliasIPv6)
+		return true
+	}
+	if config.IsLocalhostHostAliasEnabled() {
+		return false
+	}
+	log.Warning("pod.localhostHostAlias is off: pods get no \"127.0.0.1 <host service name>\" hostAlias. " +
+		"ClickHouse then finds its own replica in remote_servers through DNS when it loads remote_servers. " +
+		"If the name does not resolve to the pod address at that moment, the replica counts as remote until remote_servers " +
+		"is reloaded: prefer_localhost_replica stops working, parallel replicas queries fail with INCONSISTENT_CLUSTER_DEFINITION. " +
+		"SYSTEM DROP DNS CACHE reloads remote_servers. Keeper does not need the alias. " +
+		"Changing this setting restarts every ClickHouse and Keeper pod. See docs/operator_configuration.md#pod")
+	return true
 }

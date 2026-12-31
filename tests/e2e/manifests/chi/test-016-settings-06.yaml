@@ -28,7 +28,6 @@ spec:
       max_server_memory_usage_to_ram_ratio: 0.8
       max_table_size_to_drop: 1000000000
       max_concurrent_queries: 200
-      models_config: /var/lib/clickhouse/user_data/models/*.xml
       user_defined_executable_functions_config: /var/lib/clickhouse/user_data/udf/*.xml
     files:
       custom.xml: |

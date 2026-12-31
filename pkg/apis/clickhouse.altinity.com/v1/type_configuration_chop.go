@@ -26,8 +26,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/altinity/clickhouse-operator/pkg/util/mergo"
 	log "github.com/golang/glog"
-	"github.com/imdario/mergo"
 	"gopkg.in/yaml.v3"
 
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -140,6 +140,12 @@ const (
 
 	// defaultTerminationGracePeriod specifies default value for TerminationGracePeriod
 	defaultTerminationGracePeriod = 30
+	// defaultBackupStoragePath and defaultBackupStorageObjectDiskPath specify default values for Backup.StoragePath and
+	// Backup.StorageObjectDiskPath. The namespace and the installation keep its backups apart from those of every other
+	// installation of the Kubernetes cluster on a shared storage, the cluster and the shard keep those of its
+	// shards apart
+	defaultBackupStoragePath           = "backup/{namespace}/{installation}/{cluster}/{shard}"
+	defaultBackupStorageObjectDiskPath = "object_disks/{namespace}/{installation}/{cluster}/{shard}"
 	// defaultRevisionHistoryLimit specifies default value for RevisionHistoryLimit
 	defaultRevisionHistoryLimit = 10
 )
@@ -249,6 +255,13 @@ type OperatorConfigRuntime struct {
 
 	// Namespace specifies namespace where the operator runs
 	Namespace string `json:"namespace" yaml:"namespace"`
+
+	// Nil until normalization. Backup uses only explicit credentials, never the defaults.
+	ClickHouseAccessExplicit *bool `json:"clickHouseAccessExplicit,omitempty" yaml:"clickHouseAccessExplicit,omitempty"`
+}
+
+func (c *OperatorConfig) HasExplicitClickHouseAccess() bool {
+	return (c != nil) && (c.Runtime.ClickHouseAccessExplicit != nil) && *c.Runtime.ClickHouseAccessExplicit
 }
 
 // OperatorConfigWatch specifies watch section
@@ -671,6 +684,11 @@ type OperatorConfigReconcileRuntime struct {
 	ReconcileShardsThreadsNumber         int `json:"reconcileShardsThreadsNumber"         yaml:"reconcileShardsThreadsNumber"`
 	ReconcileShardsMaxConcurrencyPercent int `json:"reconcileShardsMaxConcurrencyPercent" yaml:"reconcileShardsMaxConcurrencyPercent"`
 
+	// K8s API client rate limit. Read from the config file only, before the client is built.
+	// 0 keeps the client-go defaults. The OPERATOR_K8S_CLIENT_*_LIMIT env vars win when set.
+	K8sClientQPS   float32 `json:"k8sClientQPS"   yaml:"k8sClientQPS"`
+	K8sClientBurst int     `json:"k8sClientBurst" yaml:"k8sClientBurst"`
+
 	// DEPRECATED, is replaced with reconcileCHIsThreadsNumber
 	ThreadsNumber int `json:"threadsNumber" yaml:"threadsNumber"`
 }
@@ -696,9 +714,9 @@ func (rh ReconcileHost) Normalize() ReconcileHost {
 	return rh
 }
 
-func (rh ReconcileHost) MergeFrom(from ReconcileHost) ReconcileHost {
-	rh.Wait = rh.Wait.MergeFrom(from.Wait)
-	rh.Drop = rh.Drop.MergeFrom(from.Drop)
+func (rh ReconcileHost) MergeFrom(from ReconcileHost, _type MergeType) ReconcileHost {
+	rh.Wait = rh.Wait.MergeFrom(from.Wait, _type)
+	rh.Drop = rh.Drop.MergeFrom(from.Drop, _type)
 	rh.Hooks = rh.Hooks.MergeFrom(from.Hooks)
 	return rh
 }
@@ -729,12 +747,12 @@ func (wait ReconcileHostWait) Normalize() ReconcileHostWait {
 	return wait
 }
 
-func (wait ReconcileHostWait) MergeFrom(from ReconcileHostWait) ReconcileHostWait {
-	wait.Exclude = wait.Exclude.MergeFrom(from.Exclude)
-	wait.Queries = wait.Queries.MergeFrom(from.Queries)
-	wait.Include = wait.Include.MergeFrom(from.Include)
-	wait.Replicas = wait.Replicas.MergeFrom(from.Replicas)
-	wait.Probes = wait.Probes.MergeFrom(from.Probes)
+func (wait ReconcileHostWait) MergeFrom(from ReconcileHostWait, _type MergeType) ReconcileHostWait {
+	wait.Exclude = MergeScalar(wait.Exclude, from.Exclude, _type)
+	wait.Queries = MergeScalar(wait.Queries, from.Queries, _type)
+	wait.Include = MergeScalar(wait.Include, from.Include, _type)
+	wait.Replicas = wait.Replicas.MergeFrom(from.Replicas, _type)
+	wait.Probes = wait.Probes.MergeFrom(from.Probes, _type)
 
 	return wait
 }
@@ -752,8 +770,8 @@ func (drop ReconcileHostDrop) Normalize() ReconcileHostDrop {
 	return drop
 }
 
-func (drop ReconcileHostDrop) MergeFrom(from ReconcileHostDrop) ReconcileHostDrop {
-	drop.Replicas = drop.Replicas.MergeFrom(from.Replicas)
+func (drop ReconcileHostDrop) MergeFrom(from ReconcileHostDrop, _type MergeType) ReconcileHostDrop {
+	drop.Replicas = drop.Replicas.MergeFrom(from.Replicas, _type)
 
 	return drop
 }
@@ -764,7 +782,7 @@ type ReconcileHostWaitReplicas struct {
 	Delay *types.Int32      `json:"delay,omitempty" yaml:"delay,omitempty"`
 }
 
-func (r *ReconcileHostWaitReplicas) MergeFrom(from *ReconcileHostWaitReplicas) *ReconcileHostWaitReplicas {
+func (r *ReconcileHostWaitReplicas) MergeFrom(from *ReconcileHostWaitReplicas, _type MergeType) *ReconcileHostWaitReplicas {
 	if from == nil {
 		// Nothing to merge from, keep original value
 		return r
@@ -779,9 +797,9 @@ func (r *ReconcileHostWaitReplicas) MergeFrom(from *ReconcileHostWaitReplicas) *
 
 	// Both recipient and `from` are specified, need to walk over fields
 
-	r.All = r.All.MergeFrom(from.All)
-	r.New = r.New.MergeFrom(from.New)
-	r.Delay = r.Delay.MergeFrom(from.Delay)
+	r.All = MergeScalar(r.All, from.All, _type)
+	r.New = MergeScalar(r.New, from.New, _type)
+	r.Delay = MergeScalar(r.Delay, from.Delay, _type)
 
 	return r
 }
@@ -805,7 +823,7 @@ func (p *ReconcileHostWaitProbes) GetReadiness() *types.StringBool {
 	return p.Readiness
 }
 
-func (p *ReconcileHostWaitProbes) MergeFrom(from *ReconcileHostWaitProbes) *ReconcileHostWaitProbes {
+func (p *ReconcileHostWaitProbes) MergeFrom(from *ReconcileHostWaitProbes, _type MergeType) *ReconcileHostWaitProbes {
 	if from == nil {
 		// Nothing to merge from, keep original value
 		return p
@@ -820,8 +838,8 @@ func (p *ReconcileHostWaitProbes) MergeFrom(from *ReconcileHostWaitProbes) *Reco
 
 	// Both recipient and `from` are specified, need to walk over fields
 
-	p.Startup = p.Startup.MergeFrom(from.Startup)
-	p.Readiness = p.Readiness.MergeFrom(from.Readiness)
+	p.Startup = MergeScalar(p.Startup, from.Startup, _type)
+	p.Readiness = MergeScalar(p.Readiness, from.Readiness, _type)
 
 	return p
 }
@@ -832,7 +850,7 @@ type ReconcileHostDropReplicas struct {
 	Active       *types.StringBool `json:"active,omitempty"       yaml:"active,omitempty"`
 }
 
-func (r *ReconcileHostDropReplicas) MergeFrom(from *ReconcileHostDropReplicas) *ReconcileHostDropReplicas {
+func (r *ReconcileHostDropReplicas) MergeFrom(from *ReconcileHostDropReplicas, _type MergeType) *ReconcileHostDropReplicas {
 	if from == nil {
 		// Nothing to merge from, keep original value
 		return r
@@ -847,9 +865,9 @@ func (r *ReconcileHostDropReplicas) MergeFrom(from *ReconcileHostDropReplicas) *
 
 	// Both recipient and `from` are specified, need to walk over fields
 
-	r.OnDelete = r.OnDelete.MergeFrom(from.OnDelete)
-	r.OnLostVolume = r.OnLostVolume.MergeFrom(from.OnLostVolume)
-	r.Active = r.Active.MergeFrom(from.Active)
+	r.OnDelete = MergeScalar(r.OnDelete, from.OnDelete, _type)
+	r.OnLostVolume = MergeScalar(r.OnLostVolume, from.OnLostVolume, _type)
+	r.Active = MergeScalar(r.Active, from.Active, _type)
 
 	return r
 }
@@ -901,6 +919,20 @@ type ConfigCRSource struct {
 	Name      string
 }
 
+// OperatorConfigBackup sets the defaults of operator-managed backup
+type OperatorConfigBackup struct {
+	// StoragePath and StorageObjectDiskPath are where in its storage the clickhouse-backup sidecar of a host keeps the
+	// backups it makes, and their data on object disks, when the settings of the storage of its cluster set no path of
+	// their own. Each is a template that clickhouse-backup expands with the ClickHouse macros of the host - {namespace},
+	// {installation}, {cluster}, {shard} and {replica} - and so does the storage path check. The sidecar takes them as arguments
+	// of its command: changing either rolls the pods of every backup-enabled cluster, and leaves the backups made under
+	// the old paths where they are.
+	StoragePath           string `json:"storagePath"           yaml:"storagePath"`
+	StorageObjectDiskPath string `json:"storageObjectDiskPath" yaml:"storageObjectDiskPath"`
+	// Defaults for spec.timeouts; a resource overrides them field by field.
+	Timeouts BackupTimeouts `json:"timeouts" yaml:"timeouts"`
+}
+
 // OperatorConfig specifies operator config
 type OperatorConfig struct {
 	Runtime    OperatorConfigRuntime    `json:"runtime"    yaml:"runtime"`
@@ -919,7 +951,9 @@ type OperatorConfig struct {
 	// Target-scoped sub-structs (ClickHouse/Zookeeper/Kubernetes) serve as
 	// defaults inherited into CHIs and clusters via MergeFrom (3-level
 	// inheritance); IPC and FIPS are operator-only.
-	Security    OperatorConfigSecurity `json:"security" yaml:"security"`
+	Security OperatorConfigSecurity `json:"security" yaml:"security"`
+	// Backup sets the defaults of operator-managed backup
+	Backup      OperatorConfigBackup `json:"backup" yaml:"backup"`
 	StatefulSet struct {
 		// Revision history limit
 		RevisionHistoryLimit int `json:"revisionHistoryLimit" yaml:"revisionHistoryLimit"`
@@ -927,6 +961,13 @@ type OperatorConfig struct {
 	Pod struct {
 		// Grace period for Pod termination.
 		TerminationGracePeriod int `json:"terminationGracePeriod" yaml:"terminationGracePeriod"`
+		// LocalhostHostAlias controls the "127.0.0.1 <host service name>" entry the operator adds to
+		// hostAliases of every ClickHouse and Keeper pod. Default "yes". Turning it off is unsafe,
+		// see IsLocalhostHostAliasEnabled.
+		LocalhostHostAlias types.StringBool `json:"localhostHostAlias" yaml:"localhostHostAlias"`
+		// LocalhostHostAliasIPv6 adds "::1 <host service name>" after the localhost alias. Default "no".
+		// See IsLocalhostHostAliasIPv6Enabled.
+		LocalhostHostAliasIPv6 types.StringBool `json:"localhostHostAliasIPv6" yaml:"localhostHostAliasIPv6"`
 	} `json:"pod" yaml:"pod"`
 	Logger struct {
 		// Logger section
@@ -1332,6 +1373,13 @@ func (c *OperatorConfig) normalizeSectionClickHouseAccess() {
 	default:
 		c.ClickHouse.Access.Scheme = defaultChScheme
 	}
+	// Decide once, before the defaults fill the credentials in; a second normalization would see the defaults.
+	if c.Runtime.ClickHouseAccessExplicit == nil {
+		inline := (c.ClickHouse.Access.Username != "") && (c.ClickHouse.Access.Password != "")
+		secret := (c.ClickHouse.Access.Secret.Runtime.Username != "") && (c.ClickHouse.Access.Secret.Runtime.Password != "")
+		explicit := inline || secret
+		c.Runtime.ClickHouseAccessExplicit = &explicit
+	}
 	if c.ClickHouse.Access.Username == "" {
 		c.ClickHouse.Access.Username = defaultChUsername
 	}
@@ -1439,6 +1487,63 @@ func (c *OperatorConfig) normalizeSectionPod() {
 	}
 }
 
+// IsLocalhostHostAliasEnabled tells whether pods get the "127.0.0.1 <host service name>" hostAlias.
+// ClickHouse finds itself in remote_servers by resolving each host name and checking whether the
+// address is on a local interface; it does this only when it loads remote_servers. The alias makes
+// that check independent of DNS. Without it a pod that starts before DNS has its address, or a host
+// Service that is not headless, makes ClickHouse treat its own replica as remote until remote_servers
+// changes: prefer_localhost_replica stops working, SELECTs and Distributed INSERTs into its own shard
+// go over the network, parallel replicas queries fail. Anything but an explicit false value
+// ("no", "false", "0", "off", "disable", "disabled") keeps the alias, a value it does not recognize too:
+// IsLocalhostHostAliasValueUnrecognized tells about that.
+func (c *OperatorConfig) IsLocalhostHostAliasEnabled() bool {
+	if c == nil {
+		return true
+	}
+	return !c.Pod.LocalhostHostAlias.IsFalse()
+}
+
+// IsLocalhostHostAliasValueUnrecognized tells whether pod.localhostHostAlias holds a value that is neither
+// empty nor a bool, such as "none" or "no ". Such a value keeps the alias.
+func (c *OperatorConfig) IsLocalhostHostAliasValueUnrecognized() bool {
+	if c == nil {
+		return false
+	}
+	return c.Pod.LocalhostHostAlias != "" && !c.Pod.LocalhostHostAlias.IsValid()
+}
+
+// IsLocalhostHostAliasIPv6Enabled tells whether pods get "::1 <host service name>" after "127.0.0.1 <host service name>".
+// ClickHouse resolves names with AI_ADDRCONFIG: it skips IPv4 answers when the pod has no IPv4 address but loopback,
+// so on IPv6-only pods it skips the 127.0.0.1 alias and falls back to DNS. The ::1 alias covers them. Pods without
+// IPv6 addresses skip it in turn and keep 127.0.0.1. Pods with any IPv6 address, link-local included, pick ::1,
+// so ClickHouse must listen on :: there. Off by default, because a new alias changes the StatefulSet of every host
+// and so restarts all pods. Only an explicit true value turns it on, and only with the localhost alias on.
+func (c *OperatorConfig) IsLocalhostHostAliasIPv6Enabled() bool {
+	if c == nil {
+		return false
+	}
+	return c.IsLocalhostHostAliasEnabled() && c.Pod.LocalhostHostAliasIPv6.IsTrue()
+}
+
+// IsLocalhostHostAliasIPv6ValueUnrecognized tells whether pod.localhostHostAliasIPv6 holds a value that is neither
+// empty nor a bool. Such a value leaves the ::1 alias off.
+func (c *OperatorConfig) IsLocalhostHostAliasIPv6ValueUnrecognized() bool {
+	if c == nil {
+		return false
+	}
+	return c.Pod.LocalhostHostAliasIPv6 != "" && !c.Pod.LocalhostHostAliasIPv6.IsValid()
+}
+
+func (c *OperatorConfig) normalizeSectionBackup() {
+	if c.Backup.StoragePath == "" {
+		c.Backup.StoragePath = defaultBackupStoragePath
+	}
+	if c.Backup.StorageObjectDiskPath == "" {
+		c.Backup.StorageObjectDiskPath = defaultBackupStorageObjectDiskPath
+	}
+	c.Backup.Timeouts = *c.Backup.Timeouts.Sanitized()
+}
+
 // normalize() makes fully-and-correctly filled OperatorConfig
 func (c *OperatorConfig) normalize() {
 	c.move()
@@ -1458,6 +1563,7 @@ func (c *OperatorConfig) normalize() {
 	c.normalizeSectionLabel()
 	c.normalizeSectionStatefulSet()
 	c.normalizeSectionPod()
+	c.normalizeSectionBackup()
 	// FIPS coercion runs LAST so it overrides any user-specified per-component
 	// values for the knobs it tightens. Field-level overrides are logged.
 	c.applyEnforcedHardening()
@@ -1942,7 +2048,7 @@ func (c *OperatorConfig) move() {
 	// 2. Schema maintenance
 	// User credentials can be specified in additional ClickHouse config files located in `chUsersConfigsPath` folder
 	if c.CHScheme != "" {
-		c.ClickHouse.Access.Password = c.CHScheme
+		c.ClickHouse.Access.Scheme = c.CHScheme
 	}
 	if c.CHUsername != "" {
 		c.ClickHouse.Access.Username = c.CHUsername

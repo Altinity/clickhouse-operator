@@ -72,10 +72,9 @@ echo "Starting new release: ${NEW_RELEASE}"
 # Pull latest master
 git checkout master
 git pull
-git pull altinity master
 
 # Create release branch
-git branch "${NEW_RELEASE}"
+git branch "${NEW_RELEASE}" || echo "Branch ${NEW_RELEASE} already exists"
 git checkout "${NEW_RELEASE}"
 # Append cur release to the head of releases list
 cat "${SRC_ROOT}/release" "${SRC_ROOT}/releases" > "${SRC_ROOT}/releases_tmp" && mv "${SRC_ROOT}/releases_tmp" "${SRC_ROOT}/releases"

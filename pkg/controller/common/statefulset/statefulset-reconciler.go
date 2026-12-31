@@ -16,6 +16,7 @@ package statefulset
 
 import (
 	"context"
+	"errors"
 	"strings"
 
 	apps "k8s.io/api/apps/v1"
@@ -26,6 +27,7 @@ import (
 	"github.com/altinity/clickhouse-operator/pkg/apis/common/types"
 	"github.com/altinity/clickhouse-operator/pkg/controller/common"
 	a "github.com/altinity/clickhouse-operator/pkg/controller/common/announcer"
+	"github.com/altinity/clickhouse-operator/pkg/controller/common/poller"
 	"github.com/altinity/clickhouse-operator/pkg/controller/common/storage"
 	"github.com/altinity/clickhouse-operator/pkg/interfaces"
 	"github.com/altinity/clickhouse-operator/pkg/model/k8s"
@@ -43,8 +45,9 @@ type Reconciler struct {
 
 	cr  interfaces.IKubeCR
 	sts interfaces.IKubeSTS
+	pod interfaces.IKubePod
 
-	fallback fallback
+	fallback Fallback
 }
 
 func NewReconciler(
@@ -55,7 +58,7 @@ func NewReconciler(
 	labeler interfaces.ILabeler,
 	storage *storage.Reconciler,
 	kube interfaces.IKube,
-	fallback fallback,
+	fallback Fallback,
 ) *Reconciler {
 	return &Reconciler{
 		a:    a,
@@ -68,6 +71,7 @@ func NewReconciler(
 
 		cr:  kube.CR(),
 		sts: kube.STS(),
+		pod: kube.Pod(),
 
 		fallback: fallback,
 	}
@@ -75,8 +79,19 @@ func NewReconciler(
 
 // PrepareHostStatefulSetWithStatus prepares host's StatefulSet status
 func (r *Reconciler) PrepareHostStatefulSetWithStatus(ctx context.Context, host *api.Host, shutdown bool) {
+	r.PrepareHostStatefulSetWithListedStatus(ctx, host, shutdown, nil)
+}
+
+// PrepareHostStatefulSetWithListedStatus is PrepareHostStatefulSetWithStatus for a caller that has
+// already listed the StatefulSets: one found in listed by name is used instead of a fresh Get.
+func (r *Reconciler) PrepareHostStatefulSetWithListedStatus(ctx context.Context, host *api.Host, shutdown bool, listed map[string]*apps.StatefulSet) {
 	r.prepareDesiredStatefulSet(host, shutdown)
-	host.GetReconcileAttributes().SetStatus(r.getStatefulSetStatus(host))
+	host.GetReconcileAttributes().SetStatus(r.getStatefulSetStatus(host, listed))
+}
+
+// Fallback reports the create/update failure policy this Reconciler was built with.
+func (r *Reconciler) Fallback() Fallback {
+	return r.fallback
 }
 
 // prepareDesiredStatefulSet prepares desired StatefulSet
@@ -85,10 +100,10 @@ func (r *Reconciler) prepareDesiredStatefulSet(host *api.Host, shutdown bool) {
 }
 
 // getStatefulSetStatus gets StatefulSet status
-func (r *Reconciler) getStatefulSetStatus(host *api.Host) types.ObjectStatus {
+func (r *Reconciler) getStatefulSetStatus(host *api.Host, listed map[string]*apps.StatefulSet) types.ObjectStatus {
 	new := host.Runtime.DesiredStatefulSet
-	r.a.V(2).M(new).S().Info(util.NamespaceNameString(new))
-	defer r.a.V(2).M(new).E().Info(util.NamespaceNameString(new))
+	r.a.V(2).M(new).S().Info("%s", util.NamespaceNameString(new))
+	defer r.a.V(2).M(new).E().Info("%s", util.NamespaceNameString(new))
 
 	r.a.V(2).M(new).Info("host sts preamble: ancestor: %t cnt: %d added: %d",
 		host.HasAncestor(),
@@ -96,7 +111,11 @@ func (r *Reconciler) getStatefulSetStatus(host *api.Host) types.ObjectStatus {
 		host.GetCR().IEnsureStatus().GetHostsAddedCount(),
 	)
 
-	cur, err := r.sts.Get(context.TODO(), new)
+	cur, found := listed[new.GetName()]
+	var err error
+	if !found {
+		cur, err = r.sts.Get(context.TODO(), new)
+	}
 	switch {
 	case (err == nil) && (cur != nil):
 		// StatefulSet is found
@@ -137,8 +156,8 @@ func (r *Reconciler) ReconcileStatefulSet(
 
 	newStatefulSet := host.Runtime.DesiredStatefulSet
 
-	r.a.V(2).M(host).S().Info(util.NamespaceNameString(newStatefulSet))
-	defer r.a.V(2).M(host).E().Info(util.NamespaceNameString(newStatefulSet))
+	r.a.V(2).M(host).S().Info("%s", util.NamespaceNameString(newStatefulSet))
+	defer r.a.V(2).M(host).E().Info("%s", util.NamespaceNameString(newStatefulSet))
 
 	if host.GetReconcileAttributes().GetStatus().Is(types.ObjectStatusSame) {
 		r.a.V(2).M(host).F().Info("No need to reconcile THE SAME StatefulSet: %s", util.NamespaceNameString(newStatefulSet))
@@ -171,6 +190,25 @@ func (r *Reconciler) ReconcileStatefulSet(
 	case apiErrors.IsNotFound(err):
 		// StatefulSet not found in k8s — create it
 		err = r.createStatefulSet(ctx, host, register, opts)
+	case util.IsContextDone(ctx):
+		// Shutting down. Return rather than fall through: without this the arm below would read a
+		// cancelled-context error as an unreadable StatefulSet and turn an orderly stop into a
+		// host failure and a Warning event on every shutdown. The sibling guards in this file -
+		// the one at the top of this function included - return nil here for the same reason.
+		log.V(1).M(host).F().Info("reconcile StatefulSet aborted, shutting down: %s",
+			util.NamespaceNameString(newStatefulSet))
+		return nil
+	case err != nil:
+		// The read failed for a reason that is not absence - Forbidden, or a spent retry budget.
+		// That says nothing about whether the StatefulSet exists, so falling through would treat
+		// it as present-but-broken: updateStatefulSet finds no usable current StatefulSet (nil on
+		// the Keeper path, an empty one on the ClickHouse path, and IsStatefulSetReady rejects
+		// both), and escalates to a recreate. That recreate deletes the StatefulSet, and its pods,
+		// as soon as a re-read succeeds - so a blip that clears at the wrong moment destroys a
+		// host that was healthy throughout. doDeleteStatefulSet already separates absence from
+		// unreadability; make the same distinction here and let the next pass re-read.
+		r.a.V(1).M(host).F().Error("FAIL to get StatefulSet: %s err: %v",
+			util.NamespaceNameString(newStatefulSet), err)
 	default:
 		// We have StatefulSet - try to update|recreate it
 		err = r.updateStatefulSet(ctx, host, register, opts)
@@ -189,8 +227,27 @@ func (r *Reconciler) recreateStatefulSet(ctx context.Context, host *api.Host, re
 		return nil
 	}
 
-	r.a.V(2).M(host).S().Info(util.NamespaceNameString(host.GetCR()))
-	defer r.a.V(2).M(host).E().Info(util.NamespaceNameString(host.GetCR()))
+	r.a.V(2).M(host).S().Info("%s", util.NamespaceNameString(host.GetCR()))
+	defer r.a.V(2).M(host).E().Info("%s", util.NamespaceNameString(host.GetCR()))
+
+	// Recreate deletes the existing StatefulSet before creating the desired one, so a desired spec
+	// the API server rejects would leave the host with no StatefulSet (#1420). Dry-run the desired
+	// StatefulSet first and, if it is rejected on validation, return without deleting the existing
+	// one. The current StatefulSet is still present at this point, so a dry-run create reports
+	// AlreadyExists once the spec is valid; that is the normal recreate precondition, not a
+	// validation failure, so let the recreate proceed in that case.
+	if err := r.sts.ValidateCreate(ctx, host.Runtime.DesiredStatefulSet); err != nil && !apiErrors.IsAlreadyExists(err) {
+		namespace := host.Runtime.Address.Namespace
+		name := r.namer.Name(interfaces.NameStatefulSet, host)
+		r.a.V(1).
+			WithEvent(host.GetCR(), a.EventActionUpdate, a.EventReasonUpdateFailed).
+			WithAction(host.GetCR()).
+			WithError(host.GetCR()).
+			M(host).F().
+			Warning("Recreate aborted: desired StatefulSet is invalid, keeping existing one %s/%s", namespace, name)
+		log.V(1).M(host).F().Error("Recreate aborted: desired StatefulSet dry-run rejected, keeping existing StatefulSet %s/%s err: %v", namespace, name, err)
+		return err
+	}
 
 	if err := r.doDeleteStatefulSet(ctx, host); err != nil {
 		namespace := host.Runtime.Address.Namespace
@@ -248,8 +305,8 @@ func (r *Reconciler) updateStatefulSet(ctx context.Context, host *api.Host, regi
 
 	r.copyKubectlAnnotationsBeforeUpdate(curStatefulSet, newStatefulSet)
 
-	r.a.V(2).M(host).S().Info(newStatefulSet.Name)
-	defer r.a.V(2).M(host).E().Info(newStatefulSet.Name)
+	r.a.V(2).M(host).S().Info("%s", newStatefulSet.Name)
+	defer r.a.V(2).M(host).E().Info("%s", newStatefulSet.Name)
 
 	namespace := newStatefulSet.Namespace
 	name := newStatefulSet.Name
@@ -348,8 +405,8 @@ func (r *Reconciler) shouldAbortOrContinueUpdateStatefulSet(action error, host *
 func (r *Reconciler) createStatefulSet(ctx context.Context, host *api.Host, register bool, opts *ReconcileOptions) error {
 	statefulSet := host.Runtime.DesiredStatefulSet
 
-	r.a.V(2).M(host).S().Info(util.NamespaceNameString(statefulSet.GetObjectMeta()))
-	defer r.a.V(2).M(host).E().Info(util.NamespaceNameString(statefulSet.GetObjectMeta()))
+	r.a.V(2).M(host).S().Info("%s", util.NamespaceNameString(statefulSet.GetObjectMeta()))
+	defer r.a.V(2).M(host).E().Info("%s", util.NamespaceNameString(statefulSet.GetObjectMeta()))
 
 	r.a.V(1).
 		WithEvent(host.GetCR(), a.EventActionCreate, a.EventReasonCreateStarted).
@@ -528,6 +585,9 @@ func (r *Reconciler) doUpdateStatefulSet(
 
 // doDeleteStatefulSet gracefully deletes StatefulSet through zeroing Pod's count.
 // Scale-to-0 is best-effort; failures (e.g. 409 Conflict) must not block Delete.
+// A pod that outlasts the scale-down budget is force-deleted so Delete can finish in this pass,
+// rather than aborting Recreate and stranding the host at Replicas=0 with no pod - a state
+// nothing re-enqueues, because the recovery trigger is a pod event and the host has no pod.
 func (r *Reconciler) doDeleteStatefulSet(ctx context.Context, host *api.Host) error {
 	// IMPORTANT
 	// StatefulSets do not provide any guarantees on the termination of pods when a StatefulSet is deleted.
@@ -553,6 +613,7 @@ func (r *Reconciler) doDeleteStatefulSet(ctx context.Context, host *api.Host) er
 
 	// Scale cur host's StatefulSet down to 0 pods count - graceful path.
 	cur := host.Runtime.CurStatefulSet
+	var scaleDownErr error
 	if cur.Spec.Replicas == nil || *cur.Spec.Replicas != 0 {
 		var zero int32 = 0
 		cur.Spec.Replicas = &zero
@@ -562,11 +623,42 @@ func (r *Reconciler) doDeleteStatefulSet(ctx context.Context, host *api.Host) er
 				"Scale-to-0 update failed for StatefulSet %s/%s (%v) - proceeding to Delete",
 				namespace, name, err)
 		} else {
-			// Wait until StatefulSet scales down to 0 pods count.
-			_ = r.hostObjectsPoller.WaitHostStatefulSetReady(ctx, host)
+			scaleDownErr = r.hostObjectsPoller.WaitHostStatefulSetReady(ctx, host)
 		}
 	} else {
+		// Already at 0, but that is also the state an earlier pass leaves behind when its own
+		// Delete timed out - so the wedged pod may still be here, and this is the pass that has
+		// to clear it. What holds the wait open is readyReplicas: the StatefulSet controller
+		// excludes terminating pods from currentReplicas but still counts them as ready, and a
+		// pod wedged in shutdown keeps reporting Ready. With no pod left both are 0 and the wait
+		// settles on its first look, so this costs nothing in the common case.
 		log.V(1).M(host).Info("StatefulSet %s/%s already at Replicas=0, skipping scale-down", namespace, name)
+		scaleDownErr = r.hostObjectsPoller.WaitHostStatefulSetReady(ctx, host)
+	}
+
+	// Escalate ONLY on a spent budget. The poller also returns early - within milliseconds - when
+	// a Get fails for any reason other than NotFound, and an API blip outlasting the Get retries
+	// would otherwise SIGKILL a host that had just been asked to stop and was shutting down
+	// cleanly. Waiting out the budget is what earns the right to force.
+	if errors.Is(scaleDownErr, poller.ErrTimeout) {
+		// Events are POSTed straight at the API with Count:1 and a GenerateName (see
+		// announcer/event-emitter.go); there is no client-go correlator to aggregate repeats.
+		// Left ungated anyway, unlike announceCleanupPostponed: every firing here is a fresh
+		// destructive attempt on a pod that is still refusing to go, which is worth a record.
+		r.a.V(1).
+			WithEvent(host.GetCR(), a.EventActionDelete, a.EventReasonHostPodForceDeleted).
+			WithAction(host.GetCR()).
+			M(host).F().
+			Warning("Scale-to-0 wait timed out for StatefulSet %s/%s - force-deleting pod so Delete can finish",
+				namespace, name)
+		if derr := r.deleteHostPod(ctx, host); derr != nil {
+			// Best-effort, exactly as the scale-to-0 Update above: Delete still has its own
+			// chance to succeed, and blocking here would make a transient pod-delete failure
+			// strictly worse than not having tried at all.
+			log.V(1).M(host).F().Warning(
+				"Force-delete of pod for StatefulSet %s/%s failed (%v) - proceeding to Delete",
+				namespace, name, derr)
+		}
 	}
 
 	if err := r.sts.Delete(ctx, namespace, name); err != nil {
@@ -578,5 +670,23 @@ func (r *Reconciler) doDeleteStatefulSet(ctx context.Context, host *api.Host) er
 		return err
 	}
 	log.V(1).M(host).Info("OK delete StatefulSet %s/%s", namespace, name)
+	return nil
+}
+
+// deleteHostPod removes the host's pod so a wedged graceful shutdown cannot block StatefulSet
+// deletion. Both adapters delete with grace period 0 - anything longer is the graceful delete the
+// pod is already ignoring. Caller decides when this is warranted; it is unconditional here.
+func (r *Reconciler) deleteHostPod(ctx context.Context, host *api.Host) error {
+	namespace := host.Runtime.Address.Namespace
+	name := r.namer.Name(interfaces.NamePod, host)
+	if err := r.pod.Delete(ctx, namespace, name); err != nil {
+		if apiErrors.IsNotFound(err) {
+			log.V(1).M(host).Info("NEUTRAL not found Pod %s/%s", namespace, name)
+			return nil
+		}
+		log.V(1).M(host).F().Error("FAIL delete Pod %s/%s err:%v", namespace, name, err)
+		return err
+	}
+	log.V(1).M(host).Info("OK delete Pod %s/%s", namespace, name)
 	return nil
 }

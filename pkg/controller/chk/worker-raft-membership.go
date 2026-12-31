@@ -231,7 +231,7 @@ func (w *worker) warnRaftGatesSkippedSecureOnly(cr api.ICustomResource, gate str
 		gate)
 	w.a.WithEvent(cr, a.EventActionReconcile, a.EventReasonRaftMembershipUnverified).
 		WithActions(cr).
-		M(cr).F().Warning(msg)
+		M(cr).F().Warning("%s", msg)
 }
 
 // hostJoinsEstablishedCluster mirrors the staging condition of

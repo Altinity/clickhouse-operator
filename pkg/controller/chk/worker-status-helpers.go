@@ -17,16 +17,28 @@ package chk
 import (
 	"context"
 
+	apiErrors "k8s.io/apimachinery/pkg/api/errors"
+
 	apiChk "github.com/altinity/clickhouse-operator/pkg/apis/clickhouse-keeper.altinity.com/v1"
 	api "github.com/altinity/clickhouse-operator/pkg/apis/clickhouse.altinity.com/v1"
+	"github.com/altinity/clickhouse-operator/pkg/apis/common/types"
 	"github.com/altinity/clickhouse-operator/pkg/model/k8s"
 )
 
+// isPodCrushed reports whether the host's pod has crashed containers. An absent pod counts as
+// crushed - there is nothing to wait for and the StatefulSet must recreate it - but a pod that
+// merely could not be READ does not: the operator reads live, so a Forbidden or a spent retry
+// budget reaches here, and treating that as a crash sends a healthy Keeper into the force-restart
+// branch (which shouldForceRestartHost gates on an unknown running version).
 func (w *worker) isPodCrushed(ctx context.Context, host *api.Host) bool {
-	if pod, err := w.c.kube.Pod().Get(ctx, host); err == nil {
+	pod, err := w.c.kube.Pod().Get(ctx, host)
+	switch {
+	case err == nil:
 		return k8s.PodHasCrushedContainers(pod)
+	case apiErrors.IsNotFound(err):
+		return true
 	}
-	return true
+	return false
 }
 
 // areUsableOldAndNew checks whether there are old and new usable
@@ -57,4 +69,29 @@ func (w *worker) isGenerationTheSame(old, new *apiChk.ClickHouseKeeperInstallati
 	}
 
 	return old.GetGeneration() == new.GetGeneration()
+}
+
+// markGenerationObserved records the generation of a CR whose spec needs no reconcile work.
+// Without it, status.observedGeneration stays behind metadata.generation after a spec edit that
+// normalizes to the completed spec, and tools that compare the two wait for a reconcile that
+// never runs. raw is the CR before normalization, which drops status.status.
+func (w *worker) markGenerationObserved(ctx context.Context, raw *apiChk.ClickHouseKeeperInstallation) {
+	if !raw.HasStatus() {
+		return
+	}
+	if raw.Status.GetStatus() == api.StatusInProgress || raw.Status.GetObservedGeneration() == raw.GetGeneration() {
+		return
+	}
+	cr := raw.DeepCopy()
+	cr.EnsureStatus().SetObservedGeneration(raw.GetGeneration())
+	err := w.c.updateCRObjectStatus(ctx, cr, types.UpdateStatusOptions{
+		CopyStatusOptions: types.CopyStatusOptions{
+			CopyStatusField: types.CopyStatusField{
+				Copy: types.Status{ObservedGeneration: true},
+			},
+		},
+	})
+	if err != nil {
+		w.a.V(1).M(cr).F().Error("Unable to record observedGeneration %d: %v", raw.GetGeneration(), err)
+	}
 }

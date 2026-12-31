@@ -16,7 +16,9 @@ User configuration typically contains ClickHouse configuration sections with use
 Operator settings are initialized in-order from 3 sources:
 * `/etc/clickhouse-operator/config.yaml`
 * etc-clickhouse-operator-files configmap (also a part of default [clickhouse-operator-install-bundle.yaml][clickhouse-operator-install-bundle.yaml]
-* `ClickHouseOperatorConfiguration` resource. See [example][70-chop-config.yaml] for details.
+* `ClickHouseOperatorConfiguration` resource. See [example][70-chop-config.yaml] for a short
+  starting point, or [the full list of options][99-chopconf-max.yaml] for every setting the
+  resource accepts.
 
 Next sources merge with the previous ones. Currently the operator does not self-reconcile its own configuration: changes to `etc-clickhouse-operator-files` or `ClickHouseOperatorConfiguration` are read only at startup and require an operator restart to apply.
 
@@ -121,7 +123,9 @@ with the CA from `clickhouse.access.rootCA` (inline PEM) or `clickhouse.access.r
 `rootCA` wins). Verification is enforced when TLS hardening is opted in —
 `security.clickhouse.tls.verify: Strict`, or a non-empty `minVersion`/`serverName`; otherwise
 the CA is loaded but verification stays relaxed for backward compatibility.
-See the [operator config example](chi-examples/70-chop-config.yaml).
+See the [operator config example](chi-examples/70-chop-config.yaml) for a short starting point,
+or [99-clickhouseoperatorconfiguration-max.yaml](chi-examples/99-clickhouseoperatorconfiguration-max.yaml)
+for an annotated list of every available option.
 
 ## ClickHouse Installation settings
 
@@ -144,7 +148,8 @@ Defaults for ClickHouseInstallation can be provided by `ClickHouseInstallationTe
 
 `ClickHouseInstallationTemplate` has the same structure as `ClickHouseInstallation`, but all parts and fields are optional. Templates are included into an installation with 'useTemplates' syntax. For example, one can define a template for ClickHouse pod:
 
-```apiVersion: "clickhouse.altinity.com/v1"
+```yaml
+apiVersion: "clickhouse.altinity.com/v1"
 kind: "ClickHouseInstallationTemplate"
 
 metadata:
@@ -156,7 +161,7 @@ spec:
       - name: default
         spec:
           containers:
-            - name: clickhouse-pod
+            - name: clickhouse
               image: clickhouse/clickhouse-server:24.8
 ```
 
@@ -170,6 +175,29 @@ spec:
     - name: clickhouse-stable
 ...
 ```
+
+#### Template precedence
+
+A `ClickHouseInstallation` is applied on top of every template it uses, so when both set the same field the installation's own value wins and template values fill what the installation leaves unset. Templates applied with `templating.policy: auto` come before the ones listed in `useTemplates`, and a later template wins over an earlier one the same way. A template's `clusters` are never merged - the installation's replace them - so cluster-, shard- and host-level settings are the installation's. The operator's own configuration rules (`clickhouse.addons.rules` in its configuration) are the bottom layer, beneath every template, and like any default lose to a template or the installation that sets the same key. The default rules supply the grants the operator's own user needs to manage the installation, and server settings such as `display_secrets_in_show_and_select`. A template or the installation that turns off `display_secrets_in_show_and_select`, or the `clickhouse_operator` profile's `format_display_secrets_in_show_and_select`, has the operator copy definitions to a new or recovered host with `'[HIDDEN]'` in place of their credentials, so the copied tables, dictionaries and databases that carry credentials do not work there. On the operator's own user, a key written with the `{clickhouseOperatorUser}` placeholder - as the rules write the grants - overrides the same key written with the user's name, whichever layer sets either, since the placeholder is expanded after the merge.
+
+Pod, service and volume-claim templates merge with Kubernetes strategic-merge semantics: containers, env and volumes pair by name, volume mounts by mount path and ports by number and protocol, in the order the templates listed them, with the installation's own additions appended; a port that restates only some of its fields must restate a non-TCP `protocol` too, since an omitted protocol means TCP. A template's container therefore extends the installation's only under the same name - a template's `clickhouse-pod` next to the installation's `clickhouse` is two containers.
+
+The reconcile aborts with `InvalidPodTemplate` before anything is changed when a pod template has a container without a name or an image, or two containers of one name, and when a pod template merged from several layers starts a duplicate ClickHouse server in another container: one whose image has the ClickHouse container's image name - whatever its registry, organization or tag - or is `clickhouse-server`, and whose `command` and `args` do not run something other than the server.
+
+A template therefore sets defaults, not guardrails: a value it must enforce - an image, a `default` user's `networks`, `suspend` or `reconcile.statefulSet.recreate.onDataLoss` - holds only on installations that leave it unset. A configuration rule's value likewise holds only where neither a template nor the installation sets its key, though a grant spelled with the operator user's name, not the placeholder, still loses to the rules'.
+
+##### Upgrading from 0.27
+
+Before 0.28 each field followed one of two orders, and which one decides what an upgrade changes.
+
+- **The earlier layer won** - the operator's configuration rules beat templates and the installation, a template beat the installation, and an earlier template beat a later one - for same-named pod, host and volume-claim templates; `configuration.users`, `profiles`, `quotas`, `settings` and `files`; `spec.suspend`, `restart`, `taskID` and `namespaceDomainPattern`; `reconcile.statefulSet`, `reconcile.host` (whose hooks are the union of both) and `reconcile.macros`; `defaults.replicasUseFQDN`; and the `zookeeper` `keeper` reference and `use_compression`. A later layer's lists in a same-named service template - its ports, `externalIPs` and the like - were dropped.
+- **The later layer won** - the installation beat its templates - for `metadata.labels` and `annotations`; `security`; `stop`, `troubleshoot` and `templating`; a service template's `type` and its other scalars and metadata; `zookeeper` `root`, `identity` and timeouts; `reconcile.policy`, `configMapPropagationTimeout`, `cleanup` and `runtime`; and `defaults.distributedDDL`, `storageManagement` and `templates`. An env name both sides set on a container was listed twice, the installation's taking effect; on an init container the earlier layer's value won, as for the rest of the pod template.
+
+The first group now takes the installation's value, a later template's over an earlier one's, and a template's over a configuration rule's; the second group keeps its values, though an env name both sides set on a container is now listed once, which restarts the pods once.
+
+Two layers' containers, volumes, volume mounts and container ports - a template's and the installation's, or two templates' - were folded into one whenever they sat at the same position. They now pair by name, mounts by mount path and ports by number and protocol, so elements that differ are now two. Each such change restarts the pods once, with two exceptions. A template's container that was folded into a differently named one of the installation's - `clickhouse-pod` into `clickhouse` - is now a container of its own: without an image of its own, or starting the ClickHouse server, it aborts the reconcile with `InvalidPodTemplate` before anything is changed. The pods keep running as the previous operator deployed them, but until the installation reconciles the operator cannot query it - its user may connect only from the previous operator pod's address - so the installation's metrics stop. Naming the installation's container like the template's, the name its pods run under today, clears the abort; it also keeps that container as it is, provided the installation's container sets nothing the template's also sets - such as the image - since the installation's value now wins: drop those fields, or set them to the template's. An env name both set restarts the pods once either way, being listed once instead of twice. Renaming the template's container instead renames it in every installation using the template, and reaches each only on its next reconcile - see below - or, under `template.chi.policy: ReadOnStart`, only once the operator has restarted. And a change that newly mounts a volume-claim template changes the StatefulSet's immutable volume claims, so the StatefulSet is recreated - or, with `reconcile.statefulSet.recreate.onUpdateFailure: abort`, the reconcile aborts.
+
+To upgrade without surprises, before upgrading fix each installation that sets a first-group key its templates or the operator's configuration rules also set - such as `display_secrets_in_show_and_select`: delete the installation's value, so the value in effect today keeps applying, or set the installation's value to it. Fix the same way each template that sets a key the rules also set. Where a template sets a key an earlier template also sets, leave the template alone - editing it changes every installation using it, including those where no earlier template sets that key - and set the value in effect today on each installation that uses both. Give a template's container and the installation's container it is meant to extend the same name. To take the upgrade one installation at a time, set `spec.suspend: "yes"` on the installations beforehand and clear it on each in turn.
 
 #### Applying Changes from ClickHouseInstallationTemplates
 
@@ -222,6 +250,188 @@ spec:
 
 See [Keeper Reference](keeper_reference.md) for details on how CHI references CHK resources.
 
+## Logging
+
+The `logger:` block sets [glog](https://github.com/golang/glog) options. It is applied by both the
+operator and the metrics-exporter, since both read the same configuration.
+
+```yaml
+logger:
+  logtostderr: "true"
+  alsologtostderr: "false"
+  v: "1"
+  stderrthreshold: ""
+  vmodule: ""
+  log_backtrace_at: ""
+```
+
+Each option can be overridden by an environment variable of the container, which takes precedence
+over the configuration value. An empty or unset variable keeps the configuration value. Since the
+variable is read by the process of the container it is set for, the operator and the metrics-exporter
+can use different logging options with the same configuration.
+
+| Setting | Environment variable |
+|---|---|
+| `logtostderr` | `CHOP_LOGGER_LOGTOSTDERR` |
+| `alsologtostderr` | `CHOP_LOGGER_ALSOLOGTOSTDERR` |
+| `stderrthreshold` | `CHOP_LOGGER_STDERRTHRESHOLD` |
+| `v` | `CHOP_LOGGER_V` |
+| `vmodule` | `CHOP_LOGGER_VMODULE` |
+| `log_backtrace_at` | `CHOP_LOGGER_LOG_BACKTRACE_AT` |
+
+For example, to make the metrics-exporter less verbose while keeping the operator at `v: "1"`,
+set `CHOP_LOGGER_V=0` in the `metrics-exporter` container. With the Helm chart, `operator.logVerbosity`
+and `metrics.logVerbosity` set `CHOP_LOGGER_V` for the corresponding container, other options can be
+set through `operator.env` and `metrics.env`:
+
+```yaml
+operator:
+  logVerbosity: 3
+  env:
+    - name: CHOP_LOGGER_VMODULE
+      value: "worker*=5"
+metrics:
+  logVerbosity: 0
+  env:
+    - name: CHOP_LOGGER_VMODULE
+      value: "exporter=2"
+```
+
+## Backup
+
+EXPERIMENTAL. The `backup:` block sets the defaults of operator-managed backup: where in its storage
+the `clickhouse-backup` sidecar of a host keeps its backups, and their object disk data, when the
+settings of that storage set no path of their own.
+
+```yaml
+backup:
+  storagePath: "backup/{namespace}/{installation}/{cluster}/{shard}"
+  storageObjectDiskPath: "object_disks/{namespace}/{installation}/{cluster}/{shard}"
+  timeouts:
+    actionTimeout: "12h"
+    unreachableTimeout: "10m"
+    errorResponsesMax: 5
+    httpReceiveTimeout: "4h"
+```
+
+| Setting | Default | Description |
+|---|---|---|
+| `storagePath` | `backup/{namespace}/{installation}/{cluster}/{shard}` | Storage path template, expanded on every host with its macros: `{namespace}`, `{installation}`, `{cluster}`, `{shard}`, `{replica}` |
+| `storageObjectDiskPath` | `object_disks/{namespace}/{installation}/{cluster}/{shard}` | Object disk path template, the same way |
+
+Changing either changes the paths of every backup-enabled cluster within minutes, without a Pod restart. It leaves the backups made under the
+old paths where they are. See [Storage paths](backup.md#storage-paths).
+
+`timeouts` sets the defaults for `spec.timeouts` of each `ClickHouseBackup`, `ClickHouseRestore` and
+`ClickHouseBackupSchedule`. A resource can override each field. Durations are Go durations, such as
+`"12h"` or `"90m"`. A field that is not set, or is out of its bounds, uses the built-in default.
+
+| Setting | Default | Description |
+|---|---|---|
+| `actionTimeout` | `12h` | How long the operator waits for one command on a host |
+| `unreachableTimeout` | `10m` | How long the operator retries a host that does not answer |
+| `errorResponsesMax` | `5` | How many reads in a row that find no row of a command mark the command as lost |
+| `httpReceiveTimeout` | `4h` | The `http_receive_timeout` of the inserts into `system.backup_actions` |
+
+See [Timeouts](backup.md#timeouts).
+
+## Pod
+
+In `config.yaml` (and the Helm chart values) the section is at the top level:
+
+```yaml
+pod:
+  terminationGracePeriod: 30
+  localhostHostAlias: "yes"
+  localhostHostAliasIPv6: "no"
+```
+
+In a `ClickHouseOperatorConfiguration` resource it is `spec.pod`.
+
+### `pod.localhostHostAlias`
+
+By default the operator adds one entry to `hostAliases` of every ClickHouse and Keeper pod:
+`127.0.0.1 <host service name>`, for example `127.0.0.1 chi-demo-cluster-0-0`. That is the name of the
+host in `remote_servers`. The `hostAliases` of the pod template are added after it.
+
+ClickHouse needs this entry to find itself in `remote_servers`. A replica in `remote_servers` is local
+when all of these hold:
+
+* its host name resolves to `127.0.0.1` or to an address of one of the interfaces of the pod;
+* its `<port>` equals the `tcp_port` of the server, or `tcp_port_secure` for a `<secure>1</secure>` replica;
+* it has no `<default_database>`.
+
+ClickHouse checks this when it loads `remote_servers`: at startup and when the operator changes the
+cluster layout. With the alias the first condition always holds, so the replica of the pod is local
+as long as the ports match. Ports do not match, with or without the alias, when a common setting such
+as `tcp_port_secure` in `spec.configuration.settings` overrides the per-host ports that the operator
+writes into `remote_servers` (for example with `portDistribution`).
+
+A local replica gives:
+
+* `prefer_localhost_replica` reads its own shard in the server process, with no TCP connection;
+* `INSERT` into a `Distributed` table writes its own shard directly to the local table;
+* parallel replicas queries (`enable_parallel_replicas`) can run their local plan.
+
+Some admission policies forbid `hostAliases`, for example the Gatekeeper `podsecurity` constraint
+("Pods cannot specify host aliases"). Only for them, set `localhostHostAlias: "no"`. The operator
+then leaves `hostAliases` unset, unless the pod template has its own. The setting accepts the bool
+values of the operator: `"no"`, `"false"`, `"0"`, `"off"`, `"disable"`, `"disabled"` turn the alias off.
+Any other value keeps it, and an unrecognized value such as `"none"` gets a warning at startup.
+
+**Turning the alias off is unsafe.** ClickHouse then finds its own replica through DNS:
+
+* If the name does not resolve to the pod address when ClickHouse loads `remote_servers`, for example
+  because the pod starts before DNS has its record, ClickHouse counts its own replica as remote. It stays
+  remote until `remote_servers` is loaded again: when the operator changes the cluster layout, when the
+  pod restarts, when the addresses of the server's own host name change, or on `SYSTEM DROP DNS CACHE`.
+  During that time:
+  * `prefer_localhost_replica` does not work: `SELECT` and `Distributed` `INSERT` into its own shard go over the network;
+  * parallel replicas queries fail with `INCONSISTENT_CLUSTER_DEFINITION: Local replica is not found`
+    while `parallel_replicas_local_plan` and `parallel_replicas_prefer_local_replica` are on (the default).
+    Set `parallel_replicas_prefer_local_replica` to `0` to avoid it.
+* `ON CLUSTER` DDL checks the host again for each task, so a DNS miss only delays its tasks.
+* The default host Service is headless (`clusterIP: None`) with `publishNotReadyAddresses: true`, so
+  its name resolves to the pod address. A host Service from a `serviceTemplate` that is not headless
+  never resolves to a pod address: the replica is then always remote. A Service without
+  `publishNotReadyAddresses: true` does not resolve while the pod starts.
+* With `spec.defaults.replicasUseFQDN: "yes"` the name in `remote_servers` is the FQDN, which the alias
+  does not cover. These clusters resolve it through DNS in either case.
+
+Keeper does not need the alias: it finds itself in the raft configuration by `server_id`, not by host
+name. The setting applies to Keeper pods too, so that admission policies accept them.
+
+The operator warns:
+
+* at startup, when the setting is off or its value is not recognized;
+* once per ClickHouse host while it runs, when the setting is off and the host Service from a
+  `serviceTemplate` is not headless or does not publish not-ready addresses, or the `hostAliases` of the
+  pod template map the host name to an address other than `127.0.0.1` or `::1`.
+
+Changing the setting changes the StatefulSet of every host, so the operator restarts all ClickHouse
+and Keeper pods.
+
+### `pod.localhostHostAliasIPv6`
+
+`localhostHostAliasIPv6: "yes"` adds a second entry right after the first: `::1 <host service name>`.
+It works only while `localhostHostAlias` is on. The default is `"no"`.
+
+ClickHouse resolves names with `AI_ADDRCONFIG`: it skips IPv4 answers when the pod has no IPv4 address
+other than loopback, and IPv6 answers when the pod has no IPv6 address other than loopback. So:
+
+| Pod addresses | `127.0.0.1` alias only | `127.0.0.1` and `::1` aliases |
+|---|---|---|
+| IPv4 only | local through `127.0.0.1` | `::1` skipped, local through `127.0.0.1` |
+| IPv4 and IPv6 (a link-local `fe80::` address counts) | local through `127.0.0.1` | local through `::1` |
+| IPv6 only | **alias skipped**, name resolved through DNS as with `localhostHostAlias: "no"` | local through `::1` |
+
+Turn it on for IPv6-only clusters. Where a pod has any IPv6 address ClickHouse then connects to itself
+through `::1`, so it must listen on `::`. The default `listen_host` of the operator covers both `::` and
+`0.0.0.0`; a `listen_host` reduced to `0.0.0.0` breaks such connections.
+
+It is off by default because a new alias changes the StatefulSet of every host: turning it on or off
+restarts all ClickHouse and Keeper pods. An unrecognized value leaves it off and gets a warning at startup.
+
 ## Security
 
 The `security:` block at the chopconf top level (sibling of `clickhouse:`) holds operator-wide hardening defaults across three orthogonal axes: transport hardening (`security.policy`), FIPS cryptographic-module enforcement (`security.fips.enforced`), and workload supply-chain gating (`security.images.policy`). Per-component sub-blocks under it cover ClickHouse-client TLS, ZooKeeper-client TLS, Kubernetes-client TLS, and the operator↔metrics-exporter IPC channel.
@@ -273,3 +483,4 @@ See [security_hardening.md](security_hardening.md) for per-knob semantics, the `
 
 [clickhouse-operator-install-bundle.yaml]: ../deploy/operator/clickhouse-operator-install-bundle.yaml
 [70-chop-config.yaml]: ./chi-examples/70-chop-config.yaml
+[99-chopconf-max.yaml]: ./chi-examples/99-clickhouseoperatorconfiguration-max.yaml

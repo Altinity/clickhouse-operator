@@ -36,6 +36,22 @@ func New() *Namer {
 	}
 }
 
+// UsesHotReloadUsers reports whether the normalized spec publishes users through
+// the hot-reload Secret. The users ConfigMap name, the projected Secret mount and
+// the Secret lifecycle all follow this one predicate. Backup sync reads the last
+// completed spec from status without runtime attributes, so it is spec-based.
+func UsesHotReloadUsers(cr api.ICustomResource) bool {
+	return len(cr.GetSpec().GetConfiguration().GetUsers().HotReloadUsernames()) > 0
+}
+
+// UsersConfigMapType selects the users ConfigMap from the normalized spec.
+func UsersConfigMapType(cr api.ICustomResource) interfaces.NameType {
+	if UsesHotReloadUsers(cr) {
+		return interfaces.NameConfigMapHotUsers
+	}
+	return interfaces.NameConfigMapCommonUsers
+}
+
 func (n *Namer) Name(what interfaces.NameType, params ...any) string {
 	switch what {
 	case interfaces.NameConfigMapHost:
@@ -47,6 +63,12 @@ func (n *Namer) Name(what interfaces.NameType, params ...any) string {
 	case interfaces.NameConfigMapCommonUsers:
 		cr := params[0].(api.ICustomResource)
 		return n.createConfigMapNameCommonUsers(cr)
+	case interfaces.NameConfigMapHotUsers:
+		cr := params[0].(api.ICustomResource)
+		return n.macro.Scope(cr).Line(patterns.Get(patternConfigMapHotUsersName))
+	case interfaces.NameSecretCommonUsers:
+		cr := params[0].(api.ICustomResource)
+		return n.createSecretNameCommonUsers(cr)
 
 	case interfaces.NameCRService:
 		if len(params) > 1 {
@@ -98,10 +120,12 @@ func (n *Namer) Name(what interfaces.NameType, params ...any) string {
 		return n.createClusterPDBName(cluster)
 
 	default:
+		// Delegate any type not handled above to the common namer, whose Name()
+		// has no default case and panics on an unspecified type. That is the
+		// single fail-loud guard, so an unknown type cannot sneak through to a
+		// silent zero-value return here.
 		return n.commonNamer.Name(what, params...)
 	}
-
-	panic("unknown name type")
 }
 
 func (n *Namer) Names(what interfaces.NameType, params ...any) []string {
@@ -112,7 +136,9 @@ func (n *Namer) Names(what interfaces.NameType, params ...any) []string {
 		excludeSelf := params[2].(bool)
 		return n.createFQDNs(obj, scope, excludeSelf)
 	default:
+		// Delegate any type not handled above to the common namer, whose Names()
+		// panics on an unspecified type. That is the single fail-loud guard, so
+		// an unknown type cannot sneak through to a silent nil return here.
 		return n.commonNamer.Names(what, params...)
 	}
-	panic("unknown names type")
 }

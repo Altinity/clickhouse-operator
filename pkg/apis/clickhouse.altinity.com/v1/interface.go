@@ -124,6 +124,7 @@ type IStatus interface {
 	GetHostsWithTablesCreated() []string
 	GetHostsWithReplicaCaughtUp() []string
 	PushHostTablesCreated(host string)
+	PopHostTablesCreated(host string)
 	PushHostReplicaCaughtUp(host string)
 
 	HasNormalizedCRCompleted() bool
@@ -152,6 +153,7 @@ type ICluster interface {
 	GetSecure() *types.StringBool
 	GetSecret() *ClusterSecret
 	GetSecurity() *ClusterSecurity
+	GetBackup() *ClusterBackup
 	GetPDBManaged() *types.StringBool
 	GetPDBMaxUnavailable() *types.Int32
 
