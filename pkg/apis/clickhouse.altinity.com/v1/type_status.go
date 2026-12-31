@@ -247,6 +247,20 @@ func (s *Status) PushHostReplicaCaughtUp(host string) {
 	})
 }
 
+// PopHostReplicaCaughtUp removes host from the list of hosts with replica caught-up
+func (s *Status) PopHostReplicaCaughtUp(host string) {
+	host = util.NormalizeFQDN(host)
+	doWithWriteLock(s, func(s *Status) {
+		var kept []string
+		for _, listed := range s.HostsWithReplicaCaughtUp {
+			if util.NormalizeFQDN(listed) != host {
+				kept = append(kept, listed)
+			}
+		}
+		s.HostsWithReplicaCaughtUp = kept
+	})
+}
+
 // PushHostTablesCreated pushes host to the list of hosts with created tables
 func (s *Status) PushHostTablesCreated(host string) {
 	host = util.NormalizeFQDN(host)

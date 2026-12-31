@@ -94,6 +94,10 @@ func (w *worker) migrateTables(ctx context.Context, host *api.Host, opts *migrat
 	}
 
 	if opts.ForceDropReplicaUponStorageLoss() {
+		// The data is gone, so the replica has to catch up again before it is included into the Services
+		host.GetCR().IEnsureStatus().PopHostReplicaCaughtUp(w.c.namer.Name(interfaces.NameFQDN, host))
+		host.SetHasData(false)
+
 		w.a.V(1).
 			M(host).F().
 			Info(

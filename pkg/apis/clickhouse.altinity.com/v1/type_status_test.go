@@ -296,6 +296,17 @@ func Test_ChiStatus_BasicOperations_SingleStatus_ConcurrencyTest(t *testing.T) {
 	}
 }
 
+func TestPopHostReplicaCaughtUp(t *testing.T) {
+	s := &Status{HostsWithReplicaCaughtUp: []string{"host-a-1.ns.svc", "host-a-2.ns.svc."}}
+
+	s.PopHostReplicaCaughtUp("host-a-2.ns.svc")
+	require.Equal(t, []string{"host-a-1.ns.svc"}, s.GetHostsWithReplicaCaughtUp())
+
+	// Not listed - nothing to remove
+	s.PopHostReplicaCaughtUp("host-b-1.ns.svc")
+	require.Equal(t, []string{"host-a-1.ns.svc"}, s.GetHostsWithReplicaCaughtUp())
+}
+
 func TestPopHostTablesCreated(t *testing.T) {
 	s := &Status{HostsWithTablesCreated: []string{"host-a-1.ns.svc", "host-a-2.ns.svc."}}
 

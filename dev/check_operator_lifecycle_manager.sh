@@ -6,7 +6,10 @@
 #   2. renders the OperatorHub bundle (CSV + CRDs) with deploy/builder/operatorhub.sh, pointed to the local images
 #   3. pushes all images to a temporary plain-HTTP registry (registry:2 docker container on this host)
 #   4. installs OLM with `operator-sdk olm install` (when missing) and the bundle with `operator-sdk run bundle`
-#   5. checks that the init container created the default ConfigMaps and the Secret,
+#   5. checks the upgrade: installs the oldest of ${UPGRADE_FROM} releases, creates a CHI and a CHK,
+#      upgrades the operator release by release up to the built bundle and checks after each step
+#      that ClickHouse and Keeper still work with the default config files and user edits of the ConfigMaps
+#   6. checks a new installation: that the init container created the default ConfigMaps and the Secret,
 #      that both containers see them, that a CHI gets the default config files,
 #      and that user edits of the ConfigMaps survive an operator pod restart
 #
@@ -29,6 +32,8 @@
 #
 # Usage: dev/check_operator_lifecycle_manager.sh
 #   KEEP=yes             keep the installed operator, the registry and OLM after the check, for debugging
+#   UPGRADE_FROM         released versions to go through before the built one, oldest first,
+#                        default two previous releases from the releases file, for example "0.28.0 0.28.1"
 #   SKIP_BUILD=yes       do not build images, use already built altinity/clickhouse-operator:<release> and altinity/metrics-exporter:<release>
 
 set -euo pipefail
@@ -38,8 +43,11 @@ VERSION="$(cat "${SRC_ROOT}/release")"
 OLM_VERSION="${OLM_VERSION:-v0.46.0}"
 KEEP="${KEEP:-no}"
 SKIP_BUILD="${SKIP_BUILD:-no}"
+# The releases file lists previous releases, newest first
+UPGRADE_FROM="${UPGRADE_FROM:-$(sed -n 2p "${SRC_ROOT}/releases") $(sed -n 1p "${SRC_ROOT}/releases")}"
 
 NAMESPACE="clickhouse-operator-olm"
+UPGRADE_NAMESPACE="clickhouse-operator-olm-upgrade"
 KUBE_CONTEXT="$(kubectl config current-context)"
 
 # The host pushes by localhost:${REGISTRY_PORT}; port 5000 is taken by AirPlay Receiver on macOS
@@ -49,19 +57,47 @@ REGISTRY_IP="${REGISTRY_IP:-192.168.49.100}"
 
 OPERATOR_IMAGE="altinity/clickhouse-operator:${VERSION}"
 METRICS_EXPORTER_IMAGE="altinity/metrics-exporter:${VERSION}"
-BUNDLE_IMAGE="altinity/clickhouse-operator-bundle:${VERSION}"
+BUNDLE_IMAGE_NAME="altinity/clickhouse-operator-bundle"
+BUNDLE_IMAGE="${BUNDLE_IMAGE_NAME}:${VERSION}"
 
 WORK_DIR="$(mktemp -d)"
 OLM_INSTALLED_HERE="no"
 
 function dump_diagnostics() {
     echo "=== check failed, diagnostics ==="
-    kubectl get csv,subscription,installplan,catalogsource,pods,cm,secret -n "${NAMESPACE}" -o wide || true
-    kubectl get events -n "${NAMESPACE}" --sort-by=.lastTimestamp | tail -40 || true
-    for pod in $(kubectl get pods -n "${NAMESPACE}" -o name 2>/dev/null); do
-        echo "--- logs ${pod}"
-        kubectl logs -n "${NAMESPACE}" "${pod}" --all-containers --prefix --tail=60 || true
+    for namespace in "${UPGRADE_NAMESPACE}" "${NAMESPACE}"; do
+        echo "=== namespace ${namespace}"
+        kubectl get csv,subscription,installplan,catalogsource,chi,chk,pods,cm,secret -n "${namespace}" -o wide || true
+        kubectl get events -n "${namespace}" --sort-by=.lastTimestamp | tail -40 || true
+        for pod in $(kubectl get pods -n "${namespace}" -o name 2>/dev/null); do
+            echo "--- logs ${pod}"
+            kubectl logs -n "${namespace}" "${pod}" --all-containers --prefix --tail=60 || true
+        done
     done
+}
+
+# Deletes a namespace with the operator installed by operator-sdk
+function delete_operator_namespace() {
+    local namespace="$1"
+    # Delete CHI and CHK while the operator still runs, otherwise their finalizers block the namespace deletion
+    kubectl delete chi,chk --all -n "${namespace}" --timeout=180s || true
+    # CRDs are cluster-wide and may serve other operator installations: keep them.
+    # --delete-all is on by default and overrides --delete-crds=false
+    operator-sdk cleanup clickhouse --namespace "${namespace}" --delete-all=false --delete-operator-groups --timeout 2m || true
+    kubectl delete namespace "${namespace}" --ignore-not-found --wait=false || true
+}
+
+# Builds a bundle image from a folder with manifests/ and metadata/
+function build_bundle_image() {
+    local bundle_dir="$1"
+    local image="$2"
+    {
+        echo "FROM scratch"
+        yq '.annotations | to_entries | .[] | "LABEL " + .key + "=" + (.value | @json)' "${bundle_dir}/metadata/annotations.yaml"
+        echo "COPY manifests /manifests/"
+        echo "COPY metadata /metadata/"
+    } > "${bundle_dir}/bundle.Dockerfile"
+    docker build -q -f "${bundle_dir}/bundle.Dockerfile" -t "${image}" "${bundle_dir}"
 }
 
 function cleanup() {
@@ -70,13 +106,13 @@ function cleanup() {
         dump_diagnostics
     fi
     if [[ "${KEEP}" == "yes" ]]; then
-        echo "KEEP=yes: keep namespace ${NAMESPACE}, registry container ${REGISTRY_CONTAINER} and OLM"
+        echo "KEEP=yes: keep namespaces ${UPGRADE_NAMESPACE} and ${NAMESPACE}, registry container ${REGISTRY_CONTAINER} and OLM"
     else
-        # Delete the CHI while the operator still runs, otherwise its finalizer blocks the namespace deletion
-        kubectl delete chi --all -n "${NAMESPACE}" --timeout=180s || true
-        # CRDs are cluster-wide and may serve other operator installations: keep them
-        operator-sdk cleanup clickhouse --namespace "${NAMESPACE}" --delete-crds=false --timeout 2m || true
-        kubectl delete namespace "${NAMESPACE}" --ignore-not-found --wait=false || true
+        for namespace in "${UPGRADE_NAMESPACE}" "${NAMESPACE}"; do
+            if kubectl get namespace "${namespace}" >/dev/null 2>&1; then
+                delete_operator_namespace "${namespace}"
+            fi
+        done
         docker rm -f "${REGISTRY_CONTAINER}" >/dev/null 2>&1 || true
         if [[ "${OLM_INSTALLED_HERE}" == "yes" ]]; then
             operator-sdk olm uninstall --version "${OLM_VERSION}" || true
@@ -137,17 +173,22 @@ yq -i 'del(.spec.replaces) | del(.spec.skips)' "${CSV_FILE}"
 grep -n "image: " "${CSV_FILE}"
 operator-sdk bundle validate "${WORK_DIR}/bundle"
 
-echo "=== Build the bundle image"
-{
-    echo "FROM scratch"
-    yq '.annotations | to_entries | .[] | "LABEL " + .key + "=" + (.value | @json)' "${WORK_DIR}/bundle/metadata/annotations.yaml"
-    echo "COPY manifests /manifests/"
-    echo "COPY metadata /metadata/"
-} > "${WORK_DIR}/bundle/bundle.Dockerfile"
-docker build -q -f "${WORK_DIR}/bundle/bundle.Dockerfile" -t "${BUNDLE_IMAGE}" "${WORK_DIR}/bundle"
+echo "=== Build the bundle images"
+build_bundle_image "${WORK_DIR}/bundle" "${BUNDLE_IMAGE}"
+# The released bundles, with released images from Docker Hub
+UPGRADE_FROM_BUNDLE_IMAGES=()
+for version in ${UPGRADE_FROM}; do
+    bundle_dir="${WORK_DIR}/bundle-${version}"
+    mkdir -p "${bundle_dir}/manifests"
+    cp "${SRC_ROOT}/deploy/operatorhub/${version}/"*.yaml "${bundle_dir}/manifests/"
+    cp -r "${WORK_DIR}/bundle/metadata" "${bundle_dir}/"
+    yq -i 'del(.spec.replaces) | del(.spec.skips)' "${bundle_dir}/manifests/clickhouse-operator.v${version}.clusterserviceversion.yaml"
+    build_bundle_image "${bundle_dir}" "${BUNDLE_IMAGE_NAME}:${version}"
+    UPGRADE_FROM_BUNDLE_IMAGES+=("${BUNDLE_IMAGE_NAME}:${version}")
+done
 
 echo "=== Push images to the local registry ${REGISTRY_CONTAINER}"
-for image in "${OPERATOR_IMAGE}" "${METRICS_EXPORTER_IMAGE}" "${BUNDLE_IMAGE}"; do
+for image in "${OPERATOR_IMAGE}" "${METRICS_EXPORTER_IMAGE}" "${BUNDLE_IMAGE}" "${UPGRADE_FROM_BUNDLE_IMAGES[@]}"; do
     docker tag "${image}" "localhost:${REGISTRY_PORT}/${image}"
     docker push -q "localhost:${REGISTRY_PORT}/${image}"
 done
@@ -160,11 +201,75 @@ else
     OLM_INSTALLED_HERE="yes"
 fi
 
-echo "=== Install the bundle with OLM into namespace ${NAMESPACE}"
-kubectl create namespace "${NAMESPACE}"
-# Waits for the CSV to reach phase Succeeded, fails otherwise.
 # operator-sdk unpacks the bundle into bundle-<random> in the current folder and leaves it on failure: run it in WORK_DIR
 cd "${WORK_DIR}"
+
+read -r FIRST_VERSION NEXT_VERSIONS <<< "${UPGRADE_FROM} ${VERSION}"
+echo "=== Check the upgrade ${UPGRADE_FROM} ${VERSION}: install ${FIRST_VERSION} into namespace ${UPGRADE_NAMESPACE}"
+kubectl create namespace "${UPGRADE_NAMESPACE}"
+operator-sdk run bundle "${REGISTRY_IN_CLUSTER}/${BUNDLE_IMAGE_NAME}:${FIRST_VERSION}" \
+    --namespace "${UPGRADE_NAMESPACE}" \
+    --install-mode OwnNamespace \
+    --use-http \
+    --skip-tls-verify \
+    --timeout 5m
+kubectl apply -n "${UPGRADE_NAMESPACE}" -f - <<EOF
+apiVersion: clickhouse-keeper.altinity.com/v1
+kind: ClickHouseKeeperInstallation
+metadata:
+  name: upgrade
+spec:
+  configuration:
+    clusters:
+      - name: main
+---
+apiVersion: clickhouse.altinity.com/v1
+kind: ClickHouseInstallation
+metadata:
+  name: upgrade
+spec:
+  configuration:
+    clusters:
+      - name: main
+EOF
+kubectl wait chi/upgrade chk/upgrade -n "${UPGRADE_NAMESPACE}" --for=jsonpath='{.status.status}'=Completed --timeout=5m
+
+for version in ${NEXT_VERSIONS}; do
+    if [[ "${version}" == "${VERSION}" ]]; then
+        echo "=== Edit a ConfigMap before the upgrade to the built bundle"
+        kubectl patch configmap etc-clickhouse-operator-configd-files -n "${UPGRADE_NAMESPACE}" --type merge \
+            -p '{"data":{"99-check-upgrade.xml":"<clickhouse><max_connections>4097</max_connections></clickhouse>"}}'
+    fi
+
+    echo "=== Upgrade the operator to ${version}"
+    operator-sdk run bundle-upgrade "${REGISTRY_IN_CLUSTER}/${BUNDLE_IMAGE_NAME}:${version}" \
+        --namespace "${UPGRADE_NAMESPACE}" \
+        --use-http \
+        --skip-tls-verify \
+        --timeout 5m
+    kubectl rollout status deployment/clickhouse-operator -n "${UPGRADE_NAMESPACE}" --timeout=180s
+    kubectl get deployment/clickhouse-operator -n "${UPGRADE_NAMESPACE}" -o jsonpath='{.spec.template.spec.containers[0].image}' | grep ":${version}$"
+
+    echo "=== Check operator ${version} reconciles the CHI and the CHK and they keep working"
+    # taskID forces a reconcile by the upgraded operator, the last finished one goes first in taskIDsCompleted
+    kubectl patch chi/upgrade -n "${UPGRADE_NAMESPACE}" --type merge -p "{\"spec\":{\"taskID\":\"upgrade-to-${version}\"}}"
+    kubectl patch chk/upgrade -n "${UPGRADE_NAMESPACE}" --type merge -p "{\"spec\":{\"taskID\":\"upgrade-to-${version}\"}}"
+    kubectl wait chi/upgrade chk/upgrade -n "${UPGRADE_NAMESPACE}" --for=jsonpath='{.status.taskIDsCompleted[0]}'="upgrade-to-${version}" --timeout=5m
+    kubectl get configmap chi-upgrade-common-usersd -n "${UPGRADE_NAMESPACE}" -o json | yq -e '.data | has("01-clickhouse-operator-profile.xml")'
+    kubectl get configmap chk-upgrade-common-configd -n "${UPGRADE_NAMESPACE}" -o json | yq -e '.data | has("01-keeper-02-readiness.xml")'
+    kubectl wait pod/chi-upgrade-main-0-0-0 pod/chk-upgrade-main-0-0-0 -n "${UPGRADE_NAMESPACE}" --for=condition=Ready --timeout=3m
+    kubectl exec -n "${UPGRADE_NAMESPACE}" chi-upgrade-main-0-0-0 -c clickhouse -- clickhouse-client -q "SELECT version()"
+done
+
+echo "=== Check the ConfigMap edit survived the upgrade"
+kubectl get configmap chi-upgrade-common-configd -n "${UPGRADE_NAMESPACE}" -o json | yq -e '.data | has("99-check-upgrade.xml")'
+if [[ "${KEEP}" != "yes" ]]; then
+    delete_operator_namespace "${UPGRADE_NAMESPACE}"
+fi
+
+echo "=== Install the bundle with OLM into namespace ${NAMESPACE}"
+kubectl create namespace "${NAMESPACE}"
+# Waits for the CSV to reach phase Succeeded, fails otherwise
 operator-sdk run bundle "${REGISTRY_IN_CLUSTER}/${BUNDLE_IMAGE}" \
     --namespace "${NAMESPACE}" \
     --install-mode OwnNamespace \

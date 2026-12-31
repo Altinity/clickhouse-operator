@@ -145,7 +145,7 @@ func (w *worker) shouldWaitReplicationHost(host *api.Host) bool {
 				host.Runtime.Address.ReplicaIndex, host.Runtime.Address.ShardIndex, host.Runtime.Address.ClusterName)
 		return false
 
-	case host.IsFirstInCluster():
+	case host.IsFirstInCluster() && !w.isDataOnPeersOnly(host):
 		w.a.V(1).
 			M(host).F().
 			Info("Host is the first on the cluster, no need to wait for replication to catch up. Host/shard/cluster: %d/%d/%s",
@@ -189,6 +189,23 @@ func (w *worker) shouldWaitReplicationHost(host *api.Host) bool {
 		M(host).F().
 		Info("Host replica is in unidentified replication position - report no need to catch-up ")
 	return false
+}
+
+// isDataOnPeersOnly checks whether host has no data, while other replicas of its shard do,
+// e.g. the host has lost its volume and has to fetch the data from them
+func (w *worker) isDataOnPeersOnly(host *api.Host) bool {
+	if host.HasData() {
+		return false
+	}
+
+	found := false
+	host.GetShard().WalkHosts(func(peer *api.Host) error {
+		if peer != host && peer.HasListedTablesCreated(w.c.namer.Name(interfaces.NameFQDN, peer)) {
+			found = true
+		}
+		return nil
+	})
+	return found
 }
 
 // includeHost includes host back into all activities - such as cluster, service, etc

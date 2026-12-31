@@ -102,6 +102,7 @@ type IStatus interface {
 	PushHostTablesCreated(host string)
 	PopHostTablesCreated(host string)
 	PushHostReplicaCaughtUp(host string)
+	PopHostReplicaCaughtUp(host string)
 
 	HasNormalizedCRCompleted() bool
 
