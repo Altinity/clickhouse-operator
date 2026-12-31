@@ -29,6 +29,34 @@ So, what we need in general, is to point Prometheus to gather data from:
 http://<service/clickhouse-operator-metrics>:8888/metrics
 ```
 
+## Control which ClickHouse metrics the exporter mirrors
+
+If Prometheus scrapes ClickHouse directly, disable the matching mirror sources in
+the operator's `config.yaml` or under `spec` in a
+`ClickHouseOperatorConfiguration`. With Helm, put the same settings under
+`configs.files.config.yaml` in your values.
+
+```yaml
+metrics:
+  sources:
+    metrics: false
+    asynchronousMetrics: false
+    events: false
+```
+
+Each omitted switch defaults to `true`. The switches apply to all installations
+scraped by the exporter. These settings take effect when the exporter starts.
+
+| Switch | ClickHouse source |
+| --- | --- |
+| `metrics` | System tables selected by `clickhouse.metrics.tablesRegexp`. The default selects `system.metrics` and `system.custom_metrics`. |
+| `asynchronousMetrics` | `system.asynchronous_metrics` |
+| `events` | `system.events` |
+
+The exporter skips queries against the disabled mirror sources and continues
+collecting calculated metrics and statistics for tables, disks, replicas,
+mutations, and detached parts.
+
 ## Setup Prometheus and integrate it with clickhouse-operator
 In case we do not have Prometheus available, we can setup it directly into k8s and integrate with `clickhouse-operator` 
 

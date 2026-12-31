@@ -536,6 +536,10 @@ label:
 metrics:
   labels:
     exclude: []
+  sources:
+    metrics: true
+    asynchronousMetrics: true
+    events: true
 
 ################################################
 ##
