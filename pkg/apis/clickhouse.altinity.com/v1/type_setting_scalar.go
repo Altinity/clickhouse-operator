@@ -15,6 +15,8 @@
 package v1
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"math"
 	"reflect"
@@ -49,10 +51,49 @@ func MustNewSettingScalarFromAny(untyped any) *Setting {
 	return nil
 }
 
-const (
-	// Float with fractional part less than ignoreThreshold is considered to be int and is casted to int
-	ignoreThreshold = 0.001
-)
+// formatFloat formats a float value without losing its fractional part.
+// encoding/json decodes every number into float64 by default, long ints included, and "%v" prints a big float64
+// with an exponent: 10000000000 becomes 1e+10. So a whole number has to be written as int explicitly.
+// Only a whole number: a small fraction (0.0005) is a legitimate value of a setting and must not be cut off.
+func formatFloat(value float64, bitSize int) string {
+	if math.Trunc(value) == value {
+		if math.Abs(value) < 1<<63 {
+			// Consider it int
+			return strconv.FormatInt(int64(value), 10)
+		}
+		// Does not fit into int64, the result of the cast would be undefined
+		return strconv.FormatFloat(value, 'f', -1, bitSize)
+	}
+	// Prefer 6 decimals while they are exact, so a value written correctly before (0.850000) stays the same
+	// and does not look like a config change
+	formatted := fmt.Sprintf("%f", value)
+	if parsed, err := strconv.ParseFloat(formatted, bitSize); (err == nil) && (parsed == value) {
+		return formatted
+	}
+	return strconv.FormatFloat(value, 'f', -1, bitSize)
+}
+
+// unmarshalUseNumber is json.Unmarshal which keeps numbers as json.Number instead of float64
+func unmarshalUseNumber(data []byte, v any) error {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	return decoder.Decode(v)
+}
+
+// formatNumber keeps an integer exactly as it is written in the CR, and formats anything else as float
+func formatNumber(number json.Number) (string, bool) {
+	if value, err := number.Int64(); err == nil {
+		return strconv.FormatInt(value, 10), true
+	}
+	if value, err := strconv.ParseUint(number.String(), 10, 64); err == nil {
+		return strconv.FormatUint(value, 10), true
+	}
+	value, err := number.Float64()
+	if err != nil {
+		return "", false
+	}
+	return formatFloat(value, 64), true
+}
 
 func parseSettingScalarValue(untyped any) (string, bool) {
 	typeOf := reflect.TypeOf(untyped)
@@ -62,6 +103,9 @@ func parseSettingScalarValue(untyped any) (string, bool) {
 	}
 
 	switch untyped.(type) {
+	case json.Number:
+		// Has to be before fmt.Stringer, which json.Number implements
+		return formatNumber(untyped.(json.Number))
 	case fmt.Stringer:
 		stringer := untyped.(fmt.Stringer)
 		return fmt.Sprintf("%s", stringer), true
@@ -76,32 +120,10 @@ func parseSettingScalarValue(untyped any) (string, bool) {
 		return fmt.Sprintf("%v", untyped), true
 	case // scalar
 		float32:
-		floatVal := untyped.(float32)
-		// What is the fractional part of the float value?
-		// If it is too small, we can consider the value to be an int value
-		_, frac := math.Modf(float64(floatVal))
-		if frac > ignoreThreshold {
-			// Consider it float
-			return fmt.Sprintf("%f", untyped), true
-		} else {
-			// Consider it int
-			intVal := int64(floatVal)
-			return fmt.Sprintf("%v", intVal), true
-		}
+		return formatFloat(float64(untyped.(float32)), 32), true
 	case // scalar
 		float64:
-		floatVal := untyped.(float64)
-		// What is the fractional part of the float value?
-		// If it is too small, we can consider the value to be an int value
-		_, frac := math.Modf(floatVal)
-		if frac > ignoreThreshold {
-			// Consider it float
-			return fmt.Sprintf("%f", untyped), true
-		} else {
-			// Consider it int
-			intVal := int64(floatVal)
-			return fmt.Sprintf("%v", intVal), true
-		}
+		return formatFloat(untyped.(float64), 64), true
 	}
 
 	return "", false

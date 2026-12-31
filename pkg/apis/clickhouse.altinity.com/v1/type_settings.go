@@ -343,7 +343,7 @@ func (s *Settings) Groups() []string {
 
 // UnmarshalJSON unmarshal JSON
 func (s *Settings) UnmarshalJSON(data []byte) error {
-	return s.unmarshal(data, json.Unmarshal)
+	return s.unmarshal(data, unmarshalUseNumber)
 }
 
 // MarshalJSON marshals JSON
