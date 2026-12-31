@@ -85,6 +85,14 @@ const (
 	// zookeeper endpoints have not changed.
 	EventReasonKeeperUpdateNoEndpointChange = "KeeperUpdateNoEndpointChange"
 
+	// EventReasonRaftMembershipUnverified fires when the operator SKIPS the Raft
+	// rescale-safety gates (committed-membership barrier, follower-sync barrier,
+	// purge barrier) for a secure-only Keeper. Those gates read /keeper/config and
+	// 4LW over the plaintext client port, which a fully-secure Keeper does not
+	// open; the operator has no TLS client material to dial the secure port today,
+	// so it degrades to pre-gate behavior (unverified rescale) rather than looping
+	// Aborted. See docs/chk-rescale-raft-safety-v3.md (secure-only limitation).
+	EventReasonRaftMembershipUnverified = "RaftMembershipUnverified"
 	// EventReasonHostReconcileDeferredShardSafety fires when a host's restart or StatefulSet
 	// roll is postponed because its shard has no other healthy replica to serve meanwhile.
 	// The shard keeps serving; the reconcile retries once a peer is back.

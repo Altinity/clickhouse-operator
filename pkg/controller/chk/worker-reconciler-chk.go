@@ -161,24 +161,48 @@ func (w *worker) reconcileCR(ctx context.Context, old, new *apiChk.ClickHouseKee
 			metrics.CRReconcilesAborted(ctx, new)
 		}
 		return err
-	}
+	} else {
+		// Reconcile successful
+		// Post-process added items
+		if util.IsContextDone(ctx) {
+			log.V(1).Info("Reconcile is aborted. CR post-process: %s ", new.GetName())
+			return nil
+		}
 
-	// Reconcile successful
-	// Post-process added items
-	if util.IsContextDone(ctx) {
-		log.V(1).Info("Reconcile is aborted. CR post-process: %s ", new.GetName())
-		return nil
-	}
+		w.clean(ctx, new)
 
-	w.clean(ctx, new)
-	w.addToMonitoring(new)
-	w.waitForIPAddresses(ctx, new)
-	if err := w.finalizeReconcileAndMarkCompleted(ctx, new); err != nil {
-		return err
-	}
+		// Completed means convergence: the committed Raft membership must
+		// equal the desired set on every member (v3 invariant 6). By this
+		// point no host is staged, so publishedMemberIDs == desired ids.
+		// A stopped CR has all pods scaled down — nothing to observe; skip
+		// the gate (mirrors waitForIPAddresses's stopped-CR short-circuit).
+		if !new.IsStopped() {
+			if crIsSecureOnlyKeeper(new) {
+				// Secure-only Keeper: the gate reads /keeper/config over the closed
+				// plaintext port and can never pass. Degrade to pre-branch behavior
+				// (mark Completed without convergence verification) rather than loop
+				// Aborted forever. Loudly recorded via a Warning event + status action.
+				w.warnRaftGatesSkippedSecureOnly(new, "membership convergence gate")
+			} else if err := w.waitRaftMembershipConverged(ctx, new, publishedMemberIDs(new), raftVerifyTimeout); err != nil {
+				w.a.WithEvent(new, a.EventActionReconcile, a.EventReasonReconcileFailed).
+					WithError(new).
+					M(new).F().
+					Error("raft membership not converged for CR %s: %v", util.NamespaceNameString(new), err)
+				w.markReconcileCompletedUnsuccessfully(ctx, new, common.ErrCRUDAbort)
+				metrics.CRReconcilesAborted(ctx, new)
+				return err
+			}
+		}
 
-	metrics.CRReconcilesCompleted(ctx, new)
-	metrics.CRReconcilesTimings(ctx, new, time.Since(startTime).Seconds())
+		w.addToMonitoring(new)
+		w.waitForIPAddresses(ctx, new)
+		if err := w.finalizeReconcileAndMarkCompleted(ctx, new); err != nil {
+			return err
+		}
+
+		metrics.CRReconcilesCompleted(ctx, new)
+		metrics.CRReconcilesTimings(ctx, new, time.Since(startTime).Seconds())
+	}
 
 	return nil
 }
@@ -313,6 +337,10 @@ func (w *worker) reconcileCRAuxObjectsPreliminary(ctx context.Context, cr *apiCh
 
 	w.a.V(2).M(cr).S().P()
 	defer w.a.V(2).M(cr).E().P()
+
+	// On scale-down, move leadership off the departing hosts BEFORE the
+	// shrunk raft XML is published (v3 design, scale-down step 2).
+	w.prepareRaftScaleDown(ctx, cr)
 
 	// CR common ConfigMap without added hosts
 	cr.GetRuntime().LockCommonConfig()
@@ -997,15 +1025,45 @@ func (w *worker) reconcileHostMainDomain(ctx context.Context, host *api.Host, sn
 		return w.verifyHostEnsembleMembership(ctx, host)
 	}
 
-	if !snap.rolling {
-		// Fresh bootstrap / resume-from-stopped / recovery: peers start together;
-		// legacy pacing wait (Ready wait was skipped on STS).
+	if !snap.rolling || !hostJoinsEstablishedCluster(host) {
+		// Fresh bootstrap / resume-from-stopped / recovery: peers start together.
 		util.WaitContextDoneOrTimeout(ctx, 7*time.Second)
 		return nil
 	}
 
-	// Extension point for richer Raft membership confirmation.
-	return w.verifyHostEnsembleMembership(ctx, host)
+	// A stopped CR has all pods scaled to 0 — the barriers can never observe
+	// them, so skip rather than burn the full timeout every reconcile. Mirrors
+	// the Completed gate's stopped short-circuit; on unstop the barriers run
+	// normally.
+	if host.GetCR().IsStopped() {
+		return nil
+	}
+
+	// Secure-only Keeper: both the committed-membership barrier (/keeper/config
+	// over ZK) and the follower-sync barrier (mntr 4LW) target the closed
+	// plaintext port, and the operator has no TLS client material for the secure
+	// port. Skip both rather than fail every reconcile — degrades to pre-branch
+	// (join proceeds unverified). Loudly recorded via a Warning event + status action.
+	if crIsSecureOnlyKeeper(host.GetCR()) {
+		w.warnRaftGatesSkippedSecureOnly(host.GetCR(), "join barriers")
+		return nil
+	}
+
+	// The host has just been published into the shared raft XML and its pod
+	// has started: wait until the leader commits it into the Raft
+	// configuration and it catches up with the log. Fail-safe: on timeout the
+	// reconcile aborts (requeue), no destructive action is taken.
+	expected := publishedMemberIDs(host.GetCR())
+	if err := w.waitRaftMembershipConverged(ctx, host.GetCR(), expected, raftBarrierTimeout); err != nil {
+		w.a.V(1).M(host).F().Warning("host %s was not committed into raft membership: %v", host.GetName(), err)
+		return err
+	}
+	if err := w.waitRaftFollowersSynced(ctx, host.GetCR(), len(expected), raftBarrierTimeout); err != nil {
+		w.a.V(1).M(host).F().Warning("raft followers not synced after adding host %s: %v", host.GetName(), err)
+		return err
+	}
+	w.a.V(1).M(host).F().Info("host %s committed into raft membership %v and synced", host.GetName(), expected)
+	return nil
 }
 
 // reconcileHostIncludeIntoAllActivities includes specified ClickHouse host into all activities
