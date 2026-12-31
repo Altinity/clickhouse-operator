@@ -85,9 +85,7 @@ rules:
       - replicasets
     verbs:
       - get
-      - patch
       - update
-      - delete
   # The operator deployment personally, identified by name
   - apiGroups:
       - apps
@@ -97,9 +95,7 @@ rules:
       - {{ include "altinity-clickhouse-operator.fullname" . }}
     verbs:
       - get
-      - patch
       - update
-      - delete
   #
   # policy.* resources
   #
@@ -135,7 +131,6 @@ rules:
       - customresourcedefinitions
     verbs:
       - get
-      - list
   # clickhouse - related resources
   - apiGroups:
       - clickhouse.altinity.com
@@ -151,7 +146,6 @@ rules:
       - watch
       - patch
       - update
-      - delete
   - apiGroups:
       - clickhouse.altinity.com
     resources:
@@ -179,8 +173,6 @@ rules:
       - get
       - update
       - patch
-      - create
-      - delete
   # clickhouse-keeper - related resources
   - apiGroups:
       - clickhouse-keeper.altinity.com
@@ -192,7 +184,6 @@ rules:
       - watch
       - patch
       - update
-      - delete
   - apiGroups:
       - clickhouse-keeper.altinity.com
     resources:
@@ -207,8 +198,6 @@ rules:
       - get
       - update
       - patch
-      - create
-      - delete
   # clickhouse backup - related resources
   # The operator sets and removes its finalizers on the backups, schedules and restores
   - apiGroups:
