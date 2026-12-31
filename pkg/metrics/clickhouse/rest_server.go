@@ -191,6 +191,11 @@ func StartMetricsREST(
 		log.Infof("IPC: Secure mode — binding /chi to %s, requiring %s header", ipc.BindHost, api.IPCHeaderToken)
 	}
 
+	// Setup HTTP handlers on a private mux, NOT http.DefaultServeMux: net/http/pprof (linked in
+	// for the opt-in pprof listener, see pkg/util/profiling) registers /debug/pprof/* on
+	// DefaultServeMux in its init(), and serving DefaultServeMux would expose it on this port.
+	mux := newMetricsMux(metricsPath, promhttp.Handler(), chiListPath, chiHandler)
+
 	// Prometheus /metrics ALWAYS binds the original address
 	// (typically all-interfaces) so ServiceMonitor scrapes from outside the Pod
 	// keep working. In Secure mode the /chi handler is protected by the loopback
@@ -220,12 +225,19 @@ func StartMetricsREST(
 	exporter := NewExporter(registry, collectorTimeout)
 	prometheus.MustRegister(exporter)
 
-	http.Handle(metricsPath, promhttp.Handler())
-	http.Handle(chiListPath, chiHandler)
-	go http.Serve(metricsListener, nil)
+	go http.Serve(metricsListener, mux)
 	if chiListener != nil {
-		go http.Serve(chiListener, nil)
+		go http.Serve(chiListener, mux)
 	}
 
 	return exporter, nil
+}
+
+// newMetricsMux builds the mux served on the metrics and CHI list listeners.
+// Both paths are registered on one mux, as before, so either listener serves both.
+func newMetricsMux(metricsPath string, metricsHandler http.Handler, chiListPath string, chiHandler http.Handler) *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.Handle(metricsPath, metricsHandler)
+	mux.Handle(chiListPath, chiHandler)
+	return mux
 }
