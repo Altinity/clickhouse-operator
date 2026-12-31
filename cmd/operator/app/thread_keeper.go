@@ -26,6 +26,7 @@ import (
 	ctrlController "sigs.k8s.io/controller-runtime/pkg/controller"
 
 	api "github.com/altinity/clickhouse-operator/pkg/apis/clickhouse-keeper.altinity.com/v1"
+	chi "github.com/altinity/clickhouse-operator/pkg/apis/clickhouse.altinity.com/v1"
 	"github.com/altinity/clickhouse-operator/pkg/chop"
 	controller "github.com/altinity/clickhouse-operator/pkg/controller/chk"
 	chkLabeler "github.com/altinity/clickhouse-operator/pkg/model/chk/tags/labeler"
@@ -233,7 +234,16 @@ func keeperPredicate() predicate.Funcs {
 				return false
 			}
 
-			return true
+			old, ok := e.ObjectOld.(*api.ClickHouseKeeperInstallation)
+			if !ok || old == nil {
+				return true
+			}
+
+			// Match prepareCHIUpdate. MakeActionPlan initializes runtime state, so
+			// give it read-only views of spec and metadata with their own runtime.
+			before := &api.ClickHouseKeeperInstallation{ObjectMeta: old.ObjectMeta, Spec: old.Spec}
+			after := &api.ClickHouseKeeperInstallation{ObjectMeta: new.ObjectMeta, Spec: new.Spec}
+			return chi.MakeActionPlan(before, after).HasActionsToDo()
 		},
 		GenericFunc: func(e event.GenericEvent) bool {
 			return true

@@ -20,6 +20,7 @@ const (
 	NameConfigMapHost        NameType = "ConfigMapHost"
 	NameConfigMapCommon      NameType = "ConfigMapCommon"
 	NameConfigMapCommonUsers NameType = "NameConfigMapCommonUsers"
+	NameConfigMapHotUsers    NameType = "NameConfigMapHotUsers"
 	NameSecretCommonUsers    NameType = "NameSecretCommonUsers"
 )
 const (

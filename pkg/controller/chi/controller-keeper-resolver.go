@@ -25,9 +25,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
+	"maps"
+	"slices"
 	"sort"
 
+	apiErrors "k8s.io/apimachinery/pkg/api/errors"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	log "github.com/altinity/clickhouse-operator/pkg/announcer"
 	chkApi "github.com/altinity/clickhouse-operator/pkg/apis/clickhouse-keeper.altinity.com/v1"
@@ -45,8 +50,8 @@ var (
 	ErrKeeperRefResolve = errors.New("failed to resolve keeper ref")
 	// ErrKeeperRefNoNodes indicates a keeper reference resolved successfully but produced zero nodes.
 	ErrKeeperRefNoNodes = errors.New("keeper ref resolved to 0 nodes")
-	// ErrKeeperNotReady indicates the referenced keeper's pods are not all Running yet.
-	ErrKeeperNotReady = errors.New("keeper not ready")
+	// ErrKeeperNotFound indicates the referenced CHK does not exist: it is deleted, or the reference has a wrong name.
+	ErrKeeperNotFound = errors.New("no such ClickHouseKeeperInstallation")
 )
 
 // resolveKeeperNodes is the pure resolver: given a KeeperRef, returns the list of
@@ -77,9 +82,10 @@ func (c *Controller) resolveKeeperNodes(
 		nodes, err = c.resolveKeeperByService(ctx, ns, name, domainPattern)
 	case api.KeeperServiceTypeReplicas:
 		nodes, err = c.resolveKeeperByReplicas(ctx, ns, name, domainPattern)
-		if err != nil || len(nodes) == 0 {
-			// Fallback to CR-level service if replica discovery fails
-			log.V(1).Info("Keeper replica discovery failed or returned 0 nodes, falling back to CR service: %v", err)
+		if errors.Is(err, ErrKeeperRefNoNodes) {
+			// Fallback to CR-level service if there are no replica services. Not for any other error: a failed
+			// request would replace the working per-replica endpoints with the single CR-level one
+			log.V(1).Info("Keeper replica discovery returned 0 nodes, falling back to CR service: %v", err)
 			nodes, err = c.resolveKeeperByService(ctx, ns, name, domainPattern)
 		}
 	default:
@@ -153,6 +159,81 @@ func (c *Controller) resolveKeeperByReplicas(ctx context.Context, namespace, nam
 	}
 
 	return nodes, nil
+}
+
+// keeperConfigs yields the ZooKeeper configs of the CR that refer to a keeper: the installation-level one under the
+// empty cluster name, then the one of each cluster under the name of the cluster.
+func keeperConfigs(cr *api.ClickHouseInstallation) iter.Seq2[string, *api.ZookeeperConfig] {
+	return func(yield func(string, *api.ZookeeperConfig) bool) {
+		if zkc := cr.Spec.GetConfiguration().GetZookeeper(); zkc.HasKeeper() && !yield("", zkc) {
+			return
+		}
+		for _, cluster := range cr.Spec.GetConfiguration().GetClusters() {
+			if zkc := cluster.GetZookeeper(); zkc.HasKeeper() && !yield(cluster.GetName(), zkc) {
+				return
+			}
+		}
+	}
+}
+
+// keeperRefs lists the distinct keeper references of the CR, installation-level and per cluster. Clusters of a
+// normalized CR repeat the reference they inherit, and each one listed costs its own API requests.
+func keeperRefs(cr *api.ClickHouseInstallation) (refs []*api.KeeperRef) {
+	for _, zkc := range keeperConfigs(cr) {
+		if !slices.ContainsFunc(refs, func(ref *api.KeeperRef) bool { return *ref == *zkc.Keeper }) {
+			refs = append(refs, zkc.Keeper)
+		}
+	}
+	return refs
+}
+
+// sameKeeperNodes reports whether two builds of a CR have the same nodes for each of its keeper references.
+func sameKeeperNodes(a, b *api.ClickHouseInstallation) bool {
+	nodes := func(cr *api.ClickHouseInstallation) map[string]api.ZookeeperNodes {
+		res := map[string]api.ZookeeperNodes{}
+		for cluster, zkc := range keeperConfigs(cr) {
+			res[cluster] = zkc.Nodes
+		}
+		return res
+	}
+	return maps.EqualFunc(nodes(a), nodes(b), api.ZookeeperNodes.Equals)
+}
+
+// keeperHasMissingHosts reports whether a keeper the CR refers to by replicas resolves to fewer nodes than it has
+// hosts: the CHK creates the Services of its hosts one by one, so a new keeper is resolved partially for a while.
+// A failed read counts as missing hosts, the caller checks again later.
+func (c *Controller) keeperHasMissingHosts(ctx context.Context, cr *api.ClickHouseInstallation) bool {
+	for _, keeper := range keeperRefs(cr) {
+		if keeper.GetServiceType() != api.KeeperServiceTypeReplicas {
+			continue
+		}
+		hosts, _, err := c.getKeeperHosts(ctx, keeper.GetNamespace(cr.GetNamespace()), keeper.Name)
+		if err != nil {
+			return true
+		}
+		nodes, err := c.resolveKeeperNodes(ctx, keeper, cr.GetNamespace(), cr.Spec.GetNamespaceDomainPattern())
+		if err != nil || len(nodes) < hosts {
+			return true
+		}
+	}
+	return false
+}
+
+// getKeeperHosts reads the CHK. exists is false when there is no such CHK, hosts is the number of hosts it has
+// reported in its status, 0 when it is not known.
+func (c *Controller) getKeeperHosts(ctx context.Context, namespace, name string) (hosts int, exists bool, err error) {
+	if c.dynamicClient == nil {
+		return 0, true, nil
+	}
+	chk, err := c.dynamicClient.Resource(chkGVR).Namespace(namespace).Get(ctx, name, controller.NewGetOptions())
+	switch {
+	case apiErrors.IsNotFound(err):
+		return 0, false, nil
+	case err != nil:
+		return 0, true, err
+	}
+	n, _, err := unstructured.NestedInt64(chk.Object, "status", "hosts")
+	return int(n), true, err
 }
 
 // chkListOptions builds meta.ListOptions to select all resources belonging to a CHK by name.
