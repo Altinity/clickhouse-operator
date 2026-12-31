@@ -17,6 +17,7 @@ package schemer
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	log "github.com/altinity/clickhouse-operator/pkg/announcer"
@@ -87,14 +88,13 @@ func (s *ClusterSchemer) createTablesSQLs(
 	replicatedCreateSQLs []string,
 	distributedObjectNames []string,
 	distributedCreateSQLs []string,
+	err error,
 ) {
-	if names, sql, err := s.getReplicatedObjectsSQLs(ctx, host); err == nil {
-		replicatedObjectNames = names
-		replicatedCreateSQLs = sql
+	if replicatedObjectNames, replicatedCreateSQLs, err = s.getReplicatedObjectsSQLs(ctx, host); err != nil {
+		return nil, nil, nil, nil, err
 	}
-	if names, sql, err := s.getDistributedObjectsSQLs(ctx, host); err == nil {
-		distributedObjectNames = names
-		distributedCreateSQLs = sql
+	if distributedObjectNames, distributedCreateSQLs, err = s.getDistributedObjectsSQLs(ctx, host); err != nil {
+		return nil, nil, nil, nil, err
 	}
 	return
 }
@@ -112,7 +112,17 @@ func (s *ClusterSchemer) HostCreateTables(ctx context.Context, host *api.Host) e
 	replicatedObjectNames,
 		replicatedCreateSQLs,
 		distributedObjectNames,
-		distributedCreateSQLs := s.createTablesSQLs(ctx, host)
+		distributedCreateSQLs,
+		err := s.createTablesSQLs(ctx, host)
+	if err != nil {
+		if util.IsContextDone(ctx) {
+			log.V(1).Info("ctx is done")
+			return nil
+		}
+		// Without the peers' schema there is nothing to create. Reporting success here
+		// would record the host as migrated with no tables.
+		return fmt.Errorf("read schema from peers: %w", err)
+	}
 
 	var err1 error
 	if len(replicatedCreateSQLs) > 0 {
@@ -216,9 +226,25 @@ func (s *ClusterSchemer) HostShutdown(ctx context.Context, host *api.Host) error
 		clickhouse.NewQueryOptions().SetRetry(false).SetLogQueries(true))
 }
 
-func debugCreateSQLs(names, sqls []string, err error) ([]string, []string) {
+// existingPeers returns the FQDNs of the host's cluster peers that existed when this
+// reconcile started. Peers this reconcile creates have no schema to copy yet, and their
+// names may not even resolve, so asking them would fail a new cluster for no reason.
+func (s *ClusterSchemer) existingPeers(host *api.Host) []string {
+	self := s.Name(interfaces.NameFQDN, host)
+	var peers []string
+	host.GetCluster().WalkHosts(func(peer *api.Host) error {
+		if fqdn := s.Name(interfaces.NameFQDN, peer); fqdn != self && peer.ExistedBeforeReconcile() {
+			peers = append(peers, fqdn)
+		}
+		return nil
+	})
+	return peers
+}
+
+func debugCreateSQLs(names, sqls []string, err error) ([]string, []string, error) {
 	if err != nil {
 		log.V(1).Warning("got error: %v", err)
+		return nil, nil, err
 	}
 	log.V(2).Info("names:")
 	for _, v := range names {
@@ -228,5 +254,5 @@ func debugCreateSQLs(names, sqls []string, err error) ([]string, []string) {
 	for _, v := range sqls {
 		log.V(2).Info("sql: %s", v)
 	}
-	return names, sqls
+	return names, sqls, nil
 }

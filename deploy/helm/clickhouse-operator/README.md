@@ -1,6 +1,6 @@
 # altinity-clickhouse-operator
 
-![Version: 0.28.1](https://img.shields.io/badge/Version-0.28.1-informational?style=flat-square) ![Type: application](https://img.shields.io/badge/Type-application-informational?style=flat-square) ![AppVersion: 0.28.1](https://img.shields.io/badge/AppVersion-0.28.1-informational?style=flat-square)
+![Version: 0.29.0](https://img.shields.io/badge/Version-0.29.0-informational?style=flat-square) ![Type: application](https://img.shields.io/badge/Type-application-informational?style=flat-square) ![AppVersion: 0.29.0](https://img.shields.io/badge/AppVersion-0.29.0-informational?style=flat-square)
 
 Helm chart to deploy [altinity-clickhouse-operator](https://github.com/Altinity/clickhouse-operator).
 
@@ -25,7 +25,7 @@ To disable automatic CRD updates, set `crdHook.enabled: false` in values.yaml. W
 
 ## Maintainers
 
-| Name | Email | Url |
+| Name | Email | URL |
 | ---- | ------ | --- |
 | altinity | <support@altinity.com> |  |
 
@@ -115,6 +115,7 @@ crdHook:
 | metrics.logVerbosity | string | `""` | log verbosity level (glog `-v`) of the metrics-exporter container, e.g. `0` to reduce log noise. Rendered as `CHOP_LOGGER_V` env var, which overrides `logger.v` of the operator configuration for the metrics-exporter only. Empty value keeps `logger.v` from the operator configuration. |
 | metrics.pprof.address | string | `"127.0.0.1:6061"` | pprof listen address; keep it on loopback, a non-loopback address logs a warning. Must differ from `operator.pprof.address`, both containers share the pod network |
 | metrics.pprof.enabled | bool | `false` | serve Go pprof from the metrics-exporter container on a separate listener (sets `METRICS_EXPORTER_PPROF_ADDRESS`). Never served on the metrics port. Access with `kubectl port-forward` |
+| metrics.portName | string | `"ch-metrics"` | name of the metrics-exporter port (8888). Use a unique IANA service name and update references in custom probes and monitors when renaming it. |
 | metrics.readinessProbe | string | `nil` | optional readiness probe for the metrics-exporter container check `kubectl explain pod.spec.containers.readinessProbe` for details example:   httpGet:     path: /metrics     port: ch-metrics   initialDelaySeconds: 5   periodSeconds: 5 |
 | metrics.resources | object | `{}` | custom resource configuration |
 | nameOverride | string | `""` | override name of the chart |
@@ -130,14 +131,17 @@ crdHook:
 | operator.logVerbosity | string | `""` | log verbosity level (glog `-v`) of the clickhouse-operator container. Rendered as `CHOP_LOGGER_V` env var, which overrides `logger.v` of the operator configuration for the clickhouse-operator only. Empty value keeps `logger.v` from the operator configuration. |
 | operator.pprof.address | string | `"127.0.0.1:6060"` | pprof listen address; keep it on loopback, a non-loopback address logs a warning. Must differ from `metrics.pprof.address`, both containers share the pod network |
 | operator.pprof.enabled | bool | `false` | serve Go pprof from the clickhouse-operator container on a separate listener (sets `OPERATOR_PPROF_ADDRESS`). Never served on the metrics port. Access with `kubectl port-forward` |
+| operator.metricsPortName | string | `"op-metrics"` | name of the operator metrics port (9999). Use a unique IANA service name and update references in custom probes and monitors when renaming it. |
 | operator.priorityClassName | string | "" | priority class name for the clickhouse-operator deployment, check `kubectl explain pod.spec.priorityClassName` for details |
 | operator.readinessProbe | string | `nil` | optional readiness probe for the clickhouse-operator container check `kubectl explain pod.spec.containers.readinessProbe` for details example:   httpGet:     path: /metrics     port: op-metrics   initialDelaySeconds: 5   periodSeconds: 5 |
 | operator.resources | object | `{}` | custom resource configuration, check `kubectl explain pod.spec.containers.resources` for details |
 | podAnnotations | object | check the `values.yaml` file | annotations to add to the clickhouse-operator pod, check `kubectl explain pod.spec.annotations` for details |
 | podLabels | object | `{}` | labels to add to the clickhouse-operator pod |
 | podSecurityContext | object | `{"runAsGroup":65534,"runAsNonRoot":true,"runAsUser":65534,"seccompProfile":{"type":"RuntimeDefault"}}` | operator deployment SecurityContext, check `kubectl explain pod.spec.securityContext` for details. The default meets the restricted Pod Security Standard. Both images run as `nobody` (uid and gid 65534); the user is set by number because the kubelet can only verify `runAsNonRoot` against a numeric user. Set a key to `null` to drop that default. On OpenShift, the restricted-v2 SCC rejects a uid outside the namespace range, so set `runAsUser` and `runAsGroup` to `null` here and in `crdHook.podSecurityContext` to let it assign one. |
+| rbac.aggregate.enabled | bool | `false` | opt-in: create ClusterRoles aggregated into the builtin `view`, `edit` and `admin` roles for the operator CRDs (requires rbac.create, skipped when rbac.namespaceScoped). `view` gets read on ClickHouseKeeperInstallation only; `edit`/`admin` read ClickHouseInstallation, ClickHouseInstallationTemplate and ClickHouseOperatorConfiguration and write all but ClickHouseOperatorConfiguration |
 | rbac.create | bool | `true` | specifies whether rbac resources should be created |
-| rbac.namespaceScoped | bool | `false` | specifies whether to create roles and rolebindings at the cluster level or namespace level |
+| rbac.namespaceScoped | bool | `false` | specifies whether to create roles and rolebindings at the cluster level or namespace level. WARNING: when `true`, deleting a CRD also deletes the PVCs of its CRs (unless their reclaim policy is `Retain`), set `rbac.namespaceScopedCRDRead` to prevent this |
+| rbac.namespaceScopedCRDRead | bool | `false` | with `rbac.namespaceScoped`, grant `get` on the operator's own CRDs by a ClusterRole and a ClusterRoleBinding. Without it, deleting a CRD also deletes the PVCs of its CRs |
 | secret.create | bool | `true` | create a secret with operator credentials |
 | secret.password | string | `"clickhouse_operator_password"` | operator credentials password |
 | secret.username | string | `"clickhouse_operator"` | operator credentials username |
@@ -149,7 +153,7 @@ crdHook:
 | serviceMonitor.clickhouseMetrics.metricRelabelings | list | `[]` |  |
 | serviceMonitor.clickhouseMetrics.relabelings | list | `[]` |  |
 | serviceMonitor.clickhouseMetrics.scrapeTimeout | string | `""` |  |
-| serviceMonitor.enabled | bool | `false` | ServiceMonitor Custom resource is created for a [prometheus-operator](https://github.com/prometheus-operator/prometheus-operator) In serviceMonitor will be created two endpoints ch-metrics on port 8888 and op-metrics # 9999, plus a separate keeper-metrics ServiceMonitor when `serviceMonitor.keeperMetrics.enabled` is also set. You can specify interval, scrapeTimeout, relabelings, metricRelabelings for each endpoint below |
+| serviceMonitor.enabled | bool | `false` | ServiceMonitor Custom resource is created for a [prometheus-operator](https://github.com/prometheus-operator/prometheus-operator) Endpoints use `operator.metricsPortName` (9999) and, when the exporter is enabled, `metrics.portName` (8888). A separate Keeper ServiceMonitor is created when `serviceMonitor.keeperMetrics.enabled` is also set. You can specify interval, scrapeTimeout, relabelings, and metricRelabelings for each endpoint below. |
 | serviceMonitor.keeperMetrics.enabled | bool | `false` | create a separate ServiceMonitor scraping the native ClickHouse Keeper prometheus endpoint on the Keeper Services the operator manages. Unlike ClickHouse server metrics, Keeper metrics do not go through the operator's metrics-exporter - Keeper serves Prometheus itself. Off by default because it needs the CHK to opt in first: operator-generated Keeper Services publish only the `zk`/`zk-secure`/`raft` ports, so the CHK must both enable the endpoint via `prometheus/*` settings and name the port in `spec.templates.serviceTemplates` (a serviceTemplate REPLACES the default port list, so re-declare `zk` and `raft` there). Without that the ServiceMonitor matches no targets and reports nothing. |
 | serviceMonitor.keeperMetrics.interval | string | `"30s"` | Prometheus scrape interval for the keeper-metrics endpoint |
 | serviceMonitor.keeperMetrics.metricRelabelings | list | `[]` | Prometheus [MetricRelabelConfigs] to apply to samples before ingestion |
@@ -165,4 +169,3 @@ crdHook:
 | tolerations | list | `[]` | tolerations for scheduler pod assignment, check `kubectl explain pod.spec.tolerations` for details |
 | topologySpreadConstraints | list | `[]` |  |
 | watchNamespaces | list | `[]` | namespaces where the operator watches for ClickHouseInstallation resources. Sets config.yaml watch.namespaces.include (the exclude list is not exposed here). If empty, the operator watches only its own namespace (or all namespaces when running in kube-system). Use [".*"] to watch all namespaces. Entries are regexps and are Helm-templated, so avoid a literal "{{" in a namespace/regexp. Example: watchNamespaces: ["clickhouse", "my-other-namespace"] |
-

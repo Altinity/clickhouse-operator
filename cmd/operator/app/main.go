@@ -25,6 +25,7 @@ import (
 
 	log "github.com/altinity/clickhouse-operator/pkg/announcer"
 	"github.com/altinity/clickhouse-operator/pkg/apis/deployment"
+	"github.com/altinity/clickhouse-operator/pkg/chop"
 	"github.com/altinity/clickhouse-operator/pkg/util"
 	"github.com/altinity/clickhouse-operator/pkg/util/fips"
 	"github.com/altinity/clickhouse-operator/pkg/util/profiling"
@@ -56,6 +57,9 @@ var (
 
 	// pprofAddress defines pprof listen address. Empty means pprof is disabled
 	pprofAddress string
+	// configmapsSecretRequest requests to create ConfigMaps with the default operator configuration and the operator's Secret,
+	// when they do not exist, and exit. It is used by an init container of the OLM (OperatorHub) deployment.
+	configmapsSecretRequest bool
 )
 
 func init() {
@@ -65,6 +69,7 @@ func init() {
 	flag.StringVar(&chopConfigFile, "config", "", "Path to clickhouse-operator config file.")
 	flag.StringVar(&masterURL, "master", "", "The address of custom Kubernetes API server. Makes sense if runs outside of the cluster and not being specified in kube config file only.")
 	flag.StringVar(&pprofAddress, profiling.FlagName, "", profiling.FlagUsage)
+	flag.BoolVar(&configmapsSecretRequest, "configmaps-secret", false, "Create ConfigMaps with default configuration and the operator Secret in the operator namespace, when missing, and exit")
 }
 
 // Run is an entry point of the application
@@ -87,6 +92,15 @@ func Run() {
 
 	if fipsInfoRequest {
 		fips.PrintInfo(os.Stdout, "clickhouse-operator", version.Version, version.GitSHA, version.BuiltAt)
+		os.Exit(0)
+	}
+
+	if configmapsSecretRequest {
+		kubeClient, _, _, _, _ := chop.GetClientset(kubeConfigFile, masterURL, chopConfigFile)
+		if err := chop.CreateDefaultConfigMapsAndSecret(kubeClient); err != nil {
+			fmt.Printf("Unable to create default ConfigMaps and Secret: %v\n", err)
+			os.Exit(1)
+		}
 		os.Exit(0)
 	}
 

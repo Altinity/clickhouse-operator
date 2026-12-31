@@ -15,8 +15,10 @@
 package clickhouse
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"time"
 
@@ -163,15 +165,11 @@ func StartMetricsREST(
 	collectorTimeout time.Duration,
 	chiListAddress string,
 	chiListPath string,
-) *Exporter {
+) (*Exporter, error) {
 	log.V(1).Infof("Starting metrics exporter at '%s%s'\n", metricsAddress, metricsPath)
 
 	// Create shared registry
 	registry := NewCRRegistry()
-
-	// Create and register Prometheus exporter
-	exporter := NewExporter(registry, collectorTimeout)
-	prometheus.MustRegister(exporter)
 
 	// Create REST server
 	restServer := NewRESTServer(registry)
@@ -198,7 +196,7 @@ func StartMetricsREST(
 	// DefaultServeMux in its init(), and serving DefaultServeMux would expose it on this port.
 	mux := newMetricsMux(metricsPath, promhttp.Handler(), chiListPath, chiHandler)
 
-	// Start HTTP servers. Prometheus /metrics ALWAYS binds the original address
+	// Prometheus /metrics ALWAYS binds the original address
 	// (typically all-interfaces) so ServiceMonitor scrapes from outside the Pod
 	// keep working. In Secure mode the /chi handler is protected by the loopback
 	// + token middleware (see chiHandler above); since /metrics and /chi commonly
@@ -206,12 +204,33 @@ func StartMetricsREST(
 	// listener — instead the middleware enforces remoteAddr=loopback at request
 	// time. If a custom config splits the two addresses, the /chi listener is
 	// bound to BindHost in Secure mode.
-	go http.ListenAndServe(metricsAddress, mux)
-	if metricsAddress != chiListAddress {
-		go http.ListenAndServe(ipc.secureBindAddress(chiListAddress), mux)
+	// Bind both listeners before serving either one. An empty address uses
+	// the same default as http.ListenAndServe.
+	metricsBindAddress := cmp.Or(metricsAddress, ":http")
+	metricsListener, err := net.Listen("tcp", metricsBindAddress)
+	if err != nil {
+		return nil, fmt.Errorf("bind metrics endpoint %q: %w", metricsBindAddress, err)
 	}
 
-	return exporter
+	var chiListener net.Listener
+	if metricsAddress != chiListAddress {
+		chiBindAddress := cmp.Or(ipc.secureBindAddress(chiListAddress), ":http")
+		chiListener, err = net.Listen("tcp", chiBindAddress)
+		if err != nil {
+			_ = metricsListener.Close()
+			return nil, fmt.Errorf("bind CHI list endpoint %q: %w", chiBindAddress, err)
+		}
+	}
+
+	exporter := NewExporter(registry, collectorTimeout)
+	prometheus.MustRegister(exporter)
+
+	go http.Serve(metricsListener, mux)
+	if chiListener != nil {
+		go http.Serve(chiListener, mux)
+	}
+
+	return exporter, nil
 }
 
 // newMetricsMux builds the mux served on the metrics and CHI list listeners.

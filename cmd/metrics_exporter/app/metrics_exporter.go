@@ -146,7 +146,7 @@ func Run() {
 	// GODEBUG on the exporter container) is caught here.
 	fipsGate()
 
-	exporter := clickhouse.StartMetricsREST(
+	exporter, err := clickhouse.StartMetricsREST(
 		metricsEP,
 		metricsPath,
 		chop.Config().ClickHouse.Metrics.Timeouts.Collect,
@@ -154,6 +154,9 @@ func Run() {
 		chiListEP,
 		chiListPath,
 	)
+	if err != nil {
+		log.Exitf("Unable to start metrics exporter: %v", err)
+	}
 
 	exporter.DiscoveryWatchedCHIs(kubeClient, chopClient)
 
