@@ -14,7 +14,10 @@
 
 package config
 
-import api "github.com/altinity/clickhouse-operator/pkg/apis/clickhouse.altinity.com/v1"
+import (
+	api "github.com/altinity/clickhouse-operator/pkg/apis/clickhouse.altinity.com/v1"
+	"github.com/altinity/clickhouse-operator/pkg/util"
+)
 
 const (
 	// CommonConfigDir specifies folder's name, where generated common XML files for ClickHouse would be placed
@@ -67,14 +70,8 @@ const (
 )
 
 const (
-	// DefaultClickHouseDockerImage specifies default ClickHouse docker image to be used
-	DefaultClickHouseDockerImage = "clickhouse/clickhouse-server:latest"
-
 	// DefaultBusyBoxDockerImage specifies default BusyBox docker image to be used
 	DefaultBusyBoxDockerImage = "busybox"
-
-	// DefaultUbiDockerImage specifies default ubi docker image to be used
-	DefaultUbiDockerImage = "registry.access.redhat.com/ubi8/ubi-minimal:latest"
 
 	// Name of container within Pod with ClickHouse instance.
 	// Pod may have other containers included, such as monitoring, logging
@@ -87,6 +84,16 @@ const (
 
 	// ClickHouseBackupContainerName specifies name of the operator-managed clickhouse-backup sidecar in the pod
 	ClickHouseBackupContainerName = "clickhouse-backup"
+)
+
+// Default images can be overridden through the operator's environment, so that an OLM bundle (Red Hat certified
+// operator) can pin them by digest to the images listed in the CSV relatedImages, as disconnected clusters require
+var (
+	// DefaultClickHouseDockerImage specifies default ClickHouse docker image to be used.
+	DefaultClickHouseDockerImage = util.GetEnvOrDefault("CLICKHOUSE_OPERATOR_DEFAULT_CLICKHOUSE_IMAGE", "clickhouse/clickhouse-server:latest")
+
+	// DefaultUbiDockerImage specifies default UBI image to be used.
+	DefaultUbiDockerImage = util.GetEnvOrDefault("CLICKHOUSE_OPERATOR_DEFAULT_LOG_IMAGE", "registry.access.redhat.com/ubi8/ubi-minimal:latest")
 )
 
 // ClickHouseSidecarContainerNames are the containers the operator runs next to ClickHouse in a pod, none of which is
