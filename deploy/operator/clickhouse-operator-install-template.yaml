@@ -4374,6 +4374,9 @@ spec:
                             include:
                               <<: *TypeStringBool
                               description: "Whether the operator during reconcile procedure should wait for a ClickHouse host to be included into a ClickHouse cluster"
+                            clusterTopology:
+                              <<: *TypeStringBool
+                              description: "Whether the operator at the end of reconcile procedure should wait for every ClickHouse host to see the whole cluster in system.clusters"
                             replicas:
                               type: object
                               description: "Whether the operator during reconcile procedure should wait for replicas to catch-up"
@@ -8711,6 +8714,10 @@ data:
           exclude: true
           queries: true
           include: false
+          # Whether the operator at the end of reconcile procedure should wait for every ClickHouse host
+          # to see the whole cluster in system.clusters, so that ON CLUSTER DDL reaches all hosts right
+          # after the CHI is Completed. ConfigMap reaches pods with a delay, so this makes reconcile longer.
+          clusterTopology: false
           # The operator during reconcile procedure should wait for replicas to catch-up
           # replication delay a.k.a replication lag for the following replicas
           replicas:

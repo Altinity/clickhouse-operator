@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	apps "k8s.io/api/apps/v1"
@@ -39,6 +40,7 @@ import (
 	"github.com/altinity/clickhouse-operator/pkg/model"
 	"github.com/altinity/clickhouse-operator/pkg/model/chi/config"
 	"github.com/altinity/clickhouse-operator/pkg/model/chi/namer"
+	commonConfig "github.com/altinity/clickhouse-operator/pkg/model/common/config"
 	commonNormalizer "github.com/altinity/clickhouse-operator/pkg/model/common/normalizer"
 	"github.com/altinity/clickhouse-operator/pkg/util"
 )
@@ -544,11 +546,15 @@ func (w *worker) reconcileCRAuxObjectsFinal(ctx context.Context, cr *api.ClickHo
 	// pod, so advertising it would hand every EXISTING pod a cluster definition pointing at an
 	// unreachable member - see getRemoteServersGeneratorOptions. Keep the preliminary phase's
 	// exclusions; the include-all render happens on the next pass that completes.
+	finalOptions := finalRemoteServersOptions(deferred, w.options())
 	cr.GetRuntime().LockCommonConfig()
-	err = w.reconcileConfigMapCommon(ctx, cr, finalRemoteServersOptions(deferred, w.options())...)
+	err = w.reconcileConfigMapCommon(ctx, cr, finalOptions...)
 	cr.GetRuntime().UnlockCommonConfig()
 
-	w.includeAllHostsIntoCluster(ctx, cr)
+	// With reconcile.host.wait.clusterTopology, Completed means the pods have loaded the config just
+	// written (skipped if the write failed).
+	waitTopology := err == nil && chop.Config().Reconcile.Host.Wait.ClusterTopology.Value()
+	w.includeAllHostsIntoCluster(ctx, cr, finalRemoteServersSelector(finalOptions), waitTopology)
 	w.restartNewlyAddedHosts(ctx, cr)
 
 	// Host rollout has finished, so a Secret that hotReload no longer uses can
@@ -575,14 +581,29 @@ func (w *worker) reconcileCRAuxObjectsFinal(ctx context.Context, cr *api.ClickHo
 	return err
 }
 
-func (w *worker) includeAllHostsIntoCluster(ctx context.Context, cr *api.ClickHouseInstallation) {
-	// Wait for all hosts to be included into cluster
+// includeAllHostsIntoCluster waits for the hosts to be included into their clusters.
+// With waitFullTopology, a host listed by remote_servers rendered with the selector must also see
+// the whole cluster: the is_local check passes on a stale config too.
+func (w *worker) includeAllHostsIntoCluster(
+	ctx context.Context,
+	cr *api.ClickHouseInstallation,
+	selector *commonConfig.HostSelector,
+	waitFullTopology bool,
+) {
+	var listed []hostToWait
 	cr.WalkHosts(func(host *api.Host) error {
-		if host.ShouldIncludeIntoCluster() {
-			_ = w.waitHostIsInCluster(ctx, host)
+		if !host.ShouldIncludeIntoCluster() {
+			return nil
 		}
+		clusterHosts := config.RemoteServersHosts(host.GetCluster(), selector)
+		if waitFullTopology && slices.Contains(clusterHosts, host) {
+			listed = append(listed, hostToWait{host: host, expected: len(clusterHosts)})
+			return nil
+		}
+		_ = w.waitHostIsInCluster(ctx, host)
 		return nil
 	})
+	w.waitHostsSeeWholeCluster(ctx, listed)
 }
 
 // restartNewlyAddedHosts works around issue #2013: a replica added to an already-existing

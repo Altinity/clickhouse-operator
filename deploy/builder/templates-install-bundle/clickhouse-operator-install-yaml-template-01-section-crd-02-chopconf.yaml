@@ -448,6 +448,9 @@ spec:
                             include:
                               <<: *TypeStringBool
                               description: "Whether the operator during reconcile procedure should wait for a ClickHouse host to be included into a ClickHouse cluster"
+                            clusterTopology:
+                              <<: *TypeStringBool
+                              description: "Whether the operator at the end of reconcile procedure should wait for every ClickHouse host to see the whole cluster in system.clusters"
                             replicas:
                               type: object
                               description: "Whether the operator during reconcile procedure should wait for replicas to catch-up"

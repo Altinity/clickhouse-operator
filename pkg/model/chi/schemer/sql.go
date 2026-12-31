@@ -280,6 +280,20 @@ func (s *ClusterSchemer) sqlSettingsChangeableWithoutRestart() string {
 	return `SELECT name FROM system.server_settings WHERE changeable_without_restart = 'Yes'`
 }
 
+// sqlClusterHostsNum counts the cluster's members as the host sees them (unlike sqlHostInCluster, not only itself).
+func (s *ClusterSchemer) sqlClusterHostsNum(cluster string) string {
+	return heredoc.Docf(`
+		SELECT
+			count()
+		FROM
+			system.clusters
+		WHERE
+			cluster='%s'
+		`,
+		cluster,
+	)
+}
+
 func (s *ClusterSchemer) sqlHostInCluster(cluster string) string {
 	return heredoc.Docf(`
 		SELECT
