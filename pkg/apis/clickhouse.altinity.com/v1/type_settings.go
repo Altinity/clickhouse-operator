@@ -414,24 +414,168 @@ func (s *Settings) getInt32Ptr(name string) *types.Int32 {
 	return s.Get(name).ScalarInt32Ptr()
 }
 
+// ListenerPorts caches common listener paths and their resolution for one pass.
+type ListenerPorts struct {
+	settings *Settings
+	paths    []string
+	Ports    map[string]*types.Int32
+	bound    map[string]map[int32]bool
+}
+
+// Binds reports whether a composable listener already provides this binding.
+func (p ListenerPorts) Binds(key string, port int32) bool {
+	return p.bound[key][port]
+}
+
+// GetListenerPorts resolves the common settings once before walking hosts.
+func (s *Settings) GetListenerPorts() ListenerPorts {
+	return ListenerPorts{}.ForHost(s)
+}
+
+// ForHost overlays individual fields so references see the effective definitions.
+func (common ListenerPorts) ForHost(local *Settings) ListenerPorts {
+	if local.Len() == 0 {
+		return common
+	}
+	var paths []string
+	override := false
+	local.WalkNames(func(path string) {
+		if strings.HasPrefix(path, "protocols/") {
+			override = true
+			if strings.HasSuffix(path, "/port") {
+				paths = append(paths, path)
+			}
+		}
+	})
+	legacy := map[string]string{
+		"tcp":        "tcp_port",
+		"tcp_secure": "tcp_port_secure",
+		"http":       "http_port",
+		"https":      "https_port",
+	}
+	for _, key := range legacy {
+		override = override || local.Has(key)
+	}
+	if !override {
+		return common
+	}
+	get := func(path string) *Setting {
+		if local.Has(path) {
+			return local.Get(path)
+		}
+		return common.settings.Get(path)
+	}
+	ports := make(map[string]*types.Int32)
+	bound := make(map[string]map[int32]bool)
+	for _, key := range legacy {
+		if setting := get(key); setting != nil {
+			ports[key] = setting.ScalarInt32Ptr()
+		}
+	}
+
+	resolved := make(map[string]string)
+	var resolve func(string) string
+	resolve = func(name string) string {
+		if kind, ok := resolved[name]; ok {
+			return kind
+		}
+		// A repeated reference on the current path is a cycle.
+		resolved[name] = ""
+		path := "protocols/" + name + "/"
+		kind := get(path + "type").ScalarString()
+		impl := get(path + "impl").ScalarString()
+		switch kind {
+		case "tcp", "http":
+			if impl == "" {
+				resolved[name] = kind
+			}
+		case "", "tls":
+			if impl == "" || strings.Contains(impl, "/") {
+				return ""
+			}
+			base := resolve(impl)
+			if kind == "" {
+				resolved[name] = base
+			} else if base == "tcp" {
+				resolved[name] = "tcp_secure"
+			} else if base == "http" {
+				resolved[name] = "https"
+			}
+		default:
+			// Other layers, including proxy1, cannot serve ordinary clients.
+			return ""
+		}
+		return resolved[name]
+	}
+
+	selected := make(map[string]string)
+	localKinds := make(map[string]bool)
+	consider := func(path string, inherited bool) {
+		name, ok := strings.CutSuffix(strings.TrimPrefix(path, "protocols/"), "/port")
+		if !ok || name == "" || strings.Contains(name, "/") {
+			return
+		}
+		port := get(path).ScalarInt()
+		if port < 1 || port > 65535 {
+			return
+		}
+		kind := resolve(name)
+		key := legacy[kind]
+		if kind == "" {
+			return
+		}
+		// Even an ambiguous choice can already occupy the fallback port.
+		if bound[key] == nil {
+			bound[key] = make(map[int32]bool)
+		}
+		bound[key][int32(port)] = true
+		if get(key) != nil {
+			// An explicit legacy setting selects the port, even if already bound.
+			return
+		}
+		if !inherited {
+			localKinds[kind] = true
+		} else if localKinds[kind] {
+			return
+		}
+		// A matching conventional name wins regardless of traversal order.
+		if previous, found := selected[kind]; !found || name == kind {
+			selected[kind] = name
+			ports[key] = types.NewInt32(int32(port))
+		} else if previous != kind {
+			selected[kind] = "" // ambiguous
+			delete(ports, key)
+		}
+	}
+	for _, path := range paths {
+		consider(path, false)
+	}
+	for _, path := range common.paths {
+		if !local.Has(path) {
+			consider(path, true)
+		}
+	}
+	return ListenerPorts{settings: local, paths: paths, Ports: ports, bound: bound}
+}
+
 // GetTCPPort gets TCP port from settings
 func (s *Settings) GetTCPPort() *types.Int32 {
-	return s.getInt32Ptr("tcp_port")
+	return s.GetListenerPorts().Ports["tcp_port"]
 }
 
 // GetTCPPortSecure gets TCP port secure from settings
 func (s *Settings) GetTCPPortSecure() *types.Int32 {
-	return s.getInt32Ptr("tcp_port_secure")
+	return s.GetListenerPorts().Ports["tcp_port_secure"]
 }
 
 // GetHTTPPort gets HTTP port from settings
 func (s *Settings) GetHTTPPort() *types.Int32 {
-	return s.getInt32Ptr("http_port")
+	return s.GetListenerPorts().Ports["http_port"]
 }
 
 // GetHTTPSPort gets HTTPS port from settings
 func (s *Settings) GetHTTPSPort() *types.Int32 {
-	return s.getInt32Ptr("https_port")
+	return s.GetListenerPorts().Ports["https_port"]
 }
 
 // GetInterserverHTTPPort gets interserver HTTP port from settings

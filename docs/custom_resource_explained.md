@@ -144,6 +144,35 @@ when you skip user/password, or setup it as empty value then `chConfigUserDefaul
 ``` 
 `.spec.configuration.settings` refers to [&lt;yandex&gt;&lt;profiles&gt;&lt;/profiles&gt;&lt;users&gt;&lt;/users&gt;&lt;/yandex&gt;][settings] settings sections.
 
+### Composable protocol listeners
+
+```yaml
+    settings:
+      protocols/native/type: tcp
+      protocols/native/port: 9007
+      protocols/tcp_proxy/type: proxy1
+      protocols/tcp_proxy/impl: native
+      protocols/tcp_proxy/port: 9100
+```
+
+Here the default host Service and native replica connections use port 9007.
+ClickHouse also receives the PROXYv1 listener on 9100. To expose it, specify
+that port in a Service template. Keep a separate listener for ordinary clients.
+
+The operator recognizes TCP and HTTP, aliases via `impl`, and one `tls` layer
+over either protocol. Host settings override individual fields of common listeners
+before the operator follows references.
+For each port, the legacy setting (`tcp_port`, `tcp_port_secure`, `http_port`,
+or `https_port`) takes precedence. Host listener ports take priority over common
+ones. Within each scope a matching listener named `tcp`,
+`tcp_secure`, `http`, or `https` wins. Without that name, only a single matching
+listener with a numeric port from 1 to 65535 can supply the port.
+Ambiguous choices, cycles, missing references and unsupported layers such as
+`proxy1` leave normal host port fallback in effect. If a matching listener already
+binds the fallback port, the operator removes the inherited legacy binding
+to avoid a duplicate. TLS listeners do not automatically enable secure replica
+connections. The operator does not infer ports from raw XML in `files`.
+
 ## .spec.configuration.files
 ```yaml
     files:
