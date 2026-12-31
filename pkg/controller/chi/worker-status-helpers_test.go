@@ -21,7 +21,9 @@ import (
 
 	"github.com/stretchr/testify/require"
 	core "k8s.io/api/core/v1"
+	apiErrors "k8s.io/apimachinery/pkg/api/errors"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	api "github.com/altinity/clickhouse-operator/pkg/apis/clickhouse.altinity.com/v1"
 	"github.com/altinity/clickhouse-operator/pkg/interfaces"
@@ -310,4 +312,51 @@ func TestIsHostHealthyForReconcileTreatsTerminatingPodAsUnhealthy(t *testing.T) 
 		require.False(t, w.isHostHealthyForReconcile(context.Background(), host),
 			"a pod with deletionTimestamp must never count as a shard's healthy peer")
 	})
+}
+
+func TestPodStartupBlocksForceRestart(t *testing.T) {
+	started := false
+	pod := &core.Pod{
+		Spec: core.PodSpec{Containers: []core.Container{
+			{Name: "server", StartupProbe: &core.Probe{}},
+			{Name: "clickhouse-log", StartupProbe: &core.Probe{}},
+		}},
+		Status: core.PodStatus{
+			Phase: core.PodRunning,
+			ContainerStatuses: []core.ContainerStatus{
+				{Name: "server", Started: &started, State: core.ContainerState{Running: &core.ContainerStateRunning{}}},
+			},
+		},
+	}
+	require.True(t, podStartupBlocksForceRestart(pod, nil), "custom ClickHouse name, startup pending")
+	tests := []struct {
+		name   string
+		change func(*core.Pod)
+		want   bool
+	}{
+		{"missing status", func(p *core.Pod) { p.Status.ContainerStatuses = nil }, true},
+		{"nil Started", func(p *core.Pod) { p.Status.ContainerStatuses[0].Started = nil }, true},
+		{"started; sidecar missing", func(p *core.Pod) { *p.Status.ContainerStatuses[0].Started = true }, false},
+		{"no startup probe", func(p *core.Pod) { p.Spec.Containers[0].StartupProbe = nil }, false},
+		{"crash loop", func(p *core.Pod) {
+			p.Status.ContainerStatuses[0].State = core.ContainerState{Waiting: &core.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}
+		}, false},
+		{"image pull failure", func(p *core.Pod) {
+			p.Status.ContainerStatuses[0].State = core.ContainerState{Waiting: &core.ContainerStateWaiting{Reason: "ImagePullBackOff"}}
+		}, false},
+		{"terminated", func(p *core.Pod) {
+			p.Status.ContainerStatuses[0].State = core.ContainerState{Terminated: &core.ContainerStateTerminated{}}
+		}, false},
+		{"terminating pod", func(p *core.Pod) { now := meta.Now(); p.DeletionTimestamp = &now }, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := pod.DeepCopy()
+			tt.change(p)
+			require.Equal(t, tt.want, podStartupBlocksForceRestart(p, nil))
+		})
+	}
+	require.True(t, podStartupBlocksForceRestart(nil, nil))
+	require.True(t, podStartupBlocksForceRestart(nil, apiErrors.NewServiceUnavailable("unavailable")))
+	require.False(t, podStartupBlocksForceRestart(nil, apiErrors.NewNotFound(schema.GroupResource{Resource: "pods"}, "pod")))
 }
