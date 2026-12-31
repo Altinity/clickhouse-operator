@@ -48,6 +48,57 @@ func TestPodContainersRestartCountsGet(t *testing.T) {
 	require.Nil(t, PodContainersRestartCountsGet(&core.Pod{}))
 }
 
+func TestPodHasAllContainersStartedRequiresObservedStatuses(t *testing.T) {
+	started := true
+	notStarted := false
+	t.Run("nil pod", func(t *testing.T) {
+		require.False(t, PodHasAllContainersStarted(nil))
+	})
+	t.Run("status not yet reported for image pull", func(t *testing.T) {
+		pod := &core.Pod{Spec: core.PodSpec{
+			Containers: []core.Container{{Name: "keeper"}},
+		}}
+		require.False(t, PodHasAllContainersStarted(pod))
+		require.True(t, PodHasNotStartedContainers(pod))
+	})
+	t.Run("broken image reports waiting", func(t *testing.T) {
+		pod := &core.Pod{
+			Spec: core.PodSpec{Containers: []core.Container{{Name: "keeper"}}},
+			Status: core.PodStatus{ContainerStatuses: []core.ContainerStatus{{
+				Name: "keeper", Started: &notStarted,
+				State: core.ContainerState{Waiting: &core.ContainerStateWaiting{Reason: "ImagePullBackOff"}},
+			}}},
+		}
+		require.False(t, PodHasAllContainersStarted(pod))
+	})
+	t.Run("one missing sidecar status", func(t *testing.T) {
+		pod := &core.Pod{
+			Spec: core.PodSpec{Containers: []core.Container{{Name: "keeper"}, {Name: "sidecar"}}},
+			Status: core.PodStatus{ContainerStatuses: []core.ContainerStatus{
+				{Name: "keeper", Started: &started},
+			}},
+		}
+		require.False(t, PodHasAllContainersStarted(pod))
+	})
+	t.Run("all containers started but not necessarily ready", func(t *testing.T) {
+		pod := &core.Pod{
+			Spec: core.PodSpec{Containers: []core.Container{{Name: "keeper"}, {Name: "sidecar"}}},
+			Status: core.PodStatus{ContainerStatuses: []core.ContainerStatus{
+				{Name: "sidecar", Started: &started},
+				{Name: "keeper", Started: &started},
+			}},
+		}
+		require.True(t, PodHasAllContainersStarted(pod))
+	})
+	t.Run("a nil Started status cannot count as started", func(t *testing.T) {
+		pod := &core.Pod{
+			Spec:   core.PodSpec{Containers: []core.Container{{Name: "keeper"}}},
+			Status: core.PodStatus{ContainerStatuses: []core.ContainerStatus{{Name: "keeper"}}},
+		}
+		require.False(t, PodHasAllContainersStarted(pod))
+	})
+}
+
 // A pod that is not scheduled yet reports no container statuses at all - it must not count as started
 func TestPodHasAllContainersStarted(t *testing.T) {
 	started := true
@@ -62,29 +113,41 @@ func TestPodHasAllContainersStarted(t *testing.T) {
 	require.True(t, PodHasNotStartedContainers(pending))
 
 	// Scheduled, container is waiting
-	waiting := &core.Pod{Status: core.PodStatus{ContainerStatuses: []core.ContainerStatus{
-		{Name: "keeper", Started: &notStarted},
-	}}}
+	waiting := &core.Pod{
+		Spec: core.PodSpec{Containers: []core.Container{{Name: "keeper"}}},
+		Status: core.PodStatus{ContainerStatuses: []core.ContainerStatus{
+			{Name: "keeper", Started: &notStarted},
+		}},
+	}
 	require.False(t, PodHasAllContainersStarted(waiting))
 
 	// Started is unknown - the null value must be treated the same as false
-	unknown := &core.Pod{Status: core.PodStatus{ContainerStatuses: []core.ContainerStatus{
-		{Name: "keeper"},
-	}}}
+	unknown := &core.Pod{
+		Spec: core.PodSpec{Containers: []core.Container{{Name: "keeper"}}},
+		Status: core.PodStatus{ContainerStatuses: []core.ContainerStatus{
+			{Name: "keeper"},
+		}},
+	}
 	require.False(t, PodHasAllContainersStarted(unknown))
 
 	// One of the containers is not started
-	partial := &core.Pod{Status: core.PodStatus{ContainerStatuses: []core.ContainerStatus{
-		{Name: "keeper", Started: &started},
-		{Name: "sidecar", Started: &notStarted},
-	}}}
+	partial := &core.Pod{
+		Spec: core.PodSpec{Containers: []core.Container{{Name: "keeper"}, {Name: "sidecar"}}},
+		Status: core.PodStatus{ContainerStatuses: []core.ContainerStatus{
+			{Name: "keeper", Started: &started},
+			{Name: "sidecar", Started: &notStarted},
+		}},
+	}
 	require.False(t, PodHasAllContainersStarted(partial))
 
 	// All containers are started
-	all := &core.Pod{Status: core.PodStatus{ContainerStatuses: []core.ContainerStatus{
-		{Name: "keeper", Started: &started},
-		{Name: "sidecar", Started: &started},
-	}}}
+	all := &core.Pod{
+		Spec: core.PodSpec{Containers: []core.Container{{Name: "keeper"}, {Name: "sidecar"}}},
+		Status: core.PodStatus{ContainerStatuses: []core.ContainerStatus{
+			{Name: "keeper", Started: &started},
+			{Name: "sidecar", Started: &started},
+		}},
+	}
 	require.True(t, PodHasAllContainersStarted(all))
 	require.False(t, PodHasNotStartedContainers(all))
 }
