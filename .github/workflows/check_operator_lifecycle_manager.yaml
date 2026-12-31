@@ -1,0 +1,75 @@
+name: check_operator_lifecycle_manager
+on:
+  workflow_dispatch:
+  pull_request:
+    branches:
+      - '*'
+    paths:
+      - '.github/workflows/check_operator_lifecycle_manager.yaml'
+      - 'dev/check_operator_lifecycle_manager.sh'
+      - 'deploy/builder/operatorhub.sh'
+      - 'deploy/builder/templates-operatorhub/**'
+      - 'deploy/builder/templates-install-bundle/**'
+      - 'deploy/operatorhub/metadata/**'
+      - 'config/**'
+      - 'cmd/operator/**'
+      - 'pkg/chop/**'
+      - 'dockerfile/**'
+  push:
+    branches:
+      - '*'
+    paths:
+      - '.github/workflows/check_operator_lifecycle_manager.yaml'
+      - 'dev/check_operator_lifecycle_manager.sh'
+      - 'deploy/builder/operatorhub.sh'
+      - 'deploy/builder/templates-operatorhub/**'
+      - 'deploy/builder/templates-install-bundle/**'
+      - 'deploy/operatorhub/metadata/**'
+      - 'config/**'
+      - 'cmd/operator/**'
+      - 'pkg/chop/**'
+      - 'dockerfile/**'
+
+env:
+  OPERATOR_SDK_VERSION: v1.42.3
+
+jobs:
+  check_operator_lifecycle_manager:
+    name: Test OLM (OperatorHub) bundle install
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: medyagh/setup-minikube@master
+        with:
+          driver: docker
+          container-runtime: containerd
+          kubernetes-version: v1.33.0
+          cpus: max
+          memory: max
+          # dev/check_operator_lifecycle_manager.sh runs a plain-HTTP registry container with this IP in the minikube docker network,
+          # OLM pulls the bundle and operator images from it on the node
+          insecure-registry: '192.168.49.100:5000'
+
+      # https://sdk.operatorframework.io/docs/installation/#install-from-github-release
+      - name: Install operator-sdk
+        run: |
+          set -xe
+          ARCH=$(case $(uname -m) in x86_64) echo -n amd64 ;; aarch64) echo -n arm64 ;; *) echo -n $(uname -m) ;; esac)
+          OS=$(uname | awk '{print tolower($0)}')
+          URL="https://github.com/operator-framework/operator-sdk/releases/download/${OPERATOR_SDK_VERSION}"
+          curl -sSfLO "${URL}/operator-sdk_${OS}_${ARCH}"
+          curl -sSfLO "${URL}/checksums.txt"
+          grep "operator-sdk_${OS}_${ARCH}$" checksums.txt | sha256sum -c -
+          chmod +x "operator-sdk_${OS}_${ARCH}"
+          sudo mv "operator-sdk_${OS}_${ARCH}" /usr/local/bin/operator-sdk
+          rm checksums.txt
+          operator-sdk version
+
+      # Builds images and the bundle from this commit, installs OLM and the bundle into minikube
+      # with operator-sdk and checks the operator comes up with the default ConfigMaps and Secret.
+      - name: OLM bundle check
+        run: ./dev/check_operator_lifecycle_manager.sh

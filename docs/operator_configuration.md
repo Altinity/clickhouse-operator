@@ -335,6 +335,103 @@ old paths where they are. See [Storage paths](backup.md#storage-paths).
 
 See [Timeouts](backup.md#timeouts).
 
+## Pod
+
+In `config.yaml` (and the Helm chart values) the section is at the top level:
+
+```yaml
+pod:
+  terminationGracePeriod: 30
+  localhostHostAlias: "yes"
+  localhostHostAliasIPv6: "no"
+```
+
+In a `ClickHouseOperatorConfiguration` resource it is `spec.pod`.
+
+### `pod.localhostHostAlias`
+
+By default the operator adds one entry to `hostAliases` of every ClickHouse and Keeper pod:
+`127.0.0.1 <host service name>`, for example `127.0.0.1 chi-demo-cluster-0-0`. That is the name of the
+host in `remote_servers`. The `hostAliases` of the pod template are added after it.
+
+ClickHouse needs this entry to find itself in `remote_servers`. A replica in `remote_servers` is local
+when all of these hold:
+
+* its host name resolves to `127.0.0.1` or to an address of one of the interfaces of the pod;
+* its `<port>` equals the `tcp_port` of the server, or `tcp_port_secure` for a `<secure>1</secure>` replica;
+* it has no `<default_database>`.
+
+ClickHouse checks this when it loads `remote_servers`: at startup and when the operator changes the
+cluster layout. With the alias the first condition always holds, so the replica of the pod is local
+as long as the ports match. Ports do not match, with or without the alias, when a common setting such
+as `tcp_port_secure` in `spec.configuration.settings` overrides the per-host ports that the operator
+writes into `remote_servers` (for example with `portDistribution`).
+
+A local replica gives:
+
+* `prefer_localhost_replica` reads its own shard in the server process, with no TCP connection;
+* `INSERT` into a `Distributed` table writes its own shard directly to the local table;
+* parallel replicas queries (`enable_parallel_replicas`) can run their local plan.
+
+Some admission policies forbid `hostAliases`, for example the Gatekeeper `podsecurity` constraint
+("Pods cannot specify host aliases"). Only for them, set `localhostHostAlias: "no"`. The operator
+then leaves `hostAliases` unset, unless the pod template has its own. The setting accepts the bool
+values of the operator: `"no"`, `"false"`, `"0"`, `"off"`, `"disable"`, `"disabled"` turn the alias off.
+Any other value keeps it, and an unrecognized value such as `"none"` gets a warning at startup.
+
+**Turning the alias off is unsafe.** ClickHouse then finds its own replica through DNS:
+
+* If the name does not resolve to the pod address when ClickHouse loads `remote_servers`, for example
+  because the pod starts before DNS has its record, ClickHouse counts its own replica as remote. It stays
+  remote until `remote_servers` is loaded again: when the operator changes the cluster layout, when the
+  pod restarts, when the addresses of the server's own host name change, or on `SYSTEM DROP DNS CACHE`.
+  During that time:
+  * `prefer_localhost_replica` does not work: `SELECT` and `Distributed` `INSERT` into its own shard go over the network;
+  * parallel replicas queries fail with `INCONSISTENT_CLUSTER_DEFINITION: Local replica is not found`
+    while `parallel_replicas_local_plan` and `parallel_replicas_prefer_local_replica` are on (the default).
+    Set `parallel_replicas_prefer_local_replica` to `0` to avoid it.
+* `ON CLUSTER` DDL checks the host again for each task, so a DNS miss only delays its tasks.
+* The default host Service is headless (`clusterIP: None`) with `publishNotReadyAddresses: true`, so
+  its name resolves to the pod address. A host Service from a `serviceTemplate` that is not headless
+  never resolves to a pod address: the replica is then always remote. A Service without
+  `publishNotReadyAddresses: true` does not resolve while the pod starts.
+* With `spec.defaults.replicasUseFQDN: "yes"` the name in `remote_servers` is the FQDN, which the alias
+  does not cover. These clusters resolve it through DNS in either case.
+
+Keeper does not need the alias: it finds itself in the raft configuration by `server_id`, not by host
+name. The setting applies to Keeper pods too, so that admission policies accept them.
+
+The operator warns:
+
+* at startup, when the setting is off or its value is not recognized;
+* once per ClickHouse host while it runs, when the setting is off and the host Service from a
+  `serviceTemplate` is not headless or does not publish not-ready addresses, or the `hostAliases` of the
+  pod template map the host name to an address other than `127.0.0.1` or `::1`.
+
+Changing the setting changes the StatefulSet of every host, so the operator restarts all ClickHouse
+and Keeper pods.
+
+### `pod.localhostHostAliasIPv6`
+
+`localhostHostAliasIPv6: "yes"` adds a second entry right after the first: `::1 <host service name>`.
+It works only while `localhostHostAlias` is on. The default is `"no"`.
+
+ClickHouse resolves names with `AI_ADDRCONFIG`: it skips IPv4 answers when the pod has no IPv4 address
+other than loopback, and IPv6 answers when the pod has no IPv6 address other than loopback. So:
+
+| Pod addresses | `127.0.0.1` alias only | `127.0.0.1` and `::1` aliases |
+|---|---|---|
+| IPv4 only | local through `127.0.0.1` | `::1` skipped, local through `127.0.0.1` |
+| IPv4 and IPv6 (a link-local `fe80::` address counts) | local through `127.0.0.1` | local through `::1` |
+| IPv6 only | **alias skipped**, name resolved through DNS as with `localhostHostAlias: "no"` | local through `::1` |
+
+Turn it on for IPv6-only clusters. Where a pod has any IPv6 address ClickHouse then connects to itself
+through `::1`, so it must listen on `::`. The default `listen_host` of the operator covers both `::` and
+`0.0.0.0`; a `listen_host` reduced to `0.0.0.0` breaks such connections.
+
+It is off by default because a new alias changes the StatefulSet of every host: turning it on or off
+restarts all ClickHouse and Keeper pods. An unrecognized value leaves it off and gets a warning at startup.
+
 ## Security
 
 The `security:` block at the chopconf top level (sibling of `clickhouse:`) holds operator-wide hardening defaults across three orthogonal axes: transport hardening (`security.policy`), FIPS cryptographic-module enforcement (`security.fips.enforced`), and workload supply-chain gating (`security.images.policy`). Per-component sub-blocks under it cover ClickHouse-client TLS, ZooKeeper-client TLS, Kubernetes-client TLS, and the operator↔metrics-exporter IPC channel.

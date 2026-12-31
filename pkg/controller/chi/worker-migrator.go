@@ -84,6 +84,15 @@ func (a migrateTableOptionsArr) First() *migrateTableOptions {
 
 // migrateTables
 func (w *worker) migrateTables(ctx context.Context, host *api.Host, opts *migrateTableOptions) error {
+	if opts.ForceMigrate() {
+		// The host is listed as migrated, but it was forced here because its data is gone or was just
+		// reprovisioned. Unlist it until this migration succeeds: the listing feeds HasData(), which
+		// makes shouldMigrateTables() skip the host, and the data loss is only detected on the pass that
+		// recreates the volume. Left listed, a migration that fails or is interrupted would never be
+		// repeated, and the host would stay without its schema.
+		host.GetCR().IEnsureStatus().PopHostTablesCreated(w.c.namer.Name(interfaces.NameFQDN, host))
+	}
+
 	if opts.ForceDropReplicaUponStorageLoss() {
 		w.a.V(1).
 			M(host).F().
@@ -178,13 +187,13 @@ func (w *worker) shouldMigrateTables(host *api.Host, opts ...*migrateTableOption
 	case host.HasData():
 		// This host is listed as having tables created already, no need to migrate again
 		return false
-
-	case host.IsInNewCluster():
-		// CHI is new, all hosts were added
-		return false
 	}
 
-	// In all the rest cases - perform migration
+	// In all the rest cases - perform migration. That includes the hosts of a new CHI: IsInNewCluster()
+	// is true only for the last host created (HostsAddedCount catches up with HostsCount only then),
+	// so using it here left that host out of hostsWithTablesCreated and made the next reconcile
+	// migrate it, while the hosts created before it were migrated at once. A host with no existing
+	// peers has nothing to copy, so migrating it costs nothing and records it.
 	return true
 }
 

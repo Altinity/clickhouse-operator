@@ -57,7 +57,7 @@ func newReadsWorker() (*worker, *kubeFake.Clientset, func() *api.ClickHouseInsta
 // buildCRReads runs buildCR and counts the StatefulSet requests it makes.
 func buildCRReads(w *worker, client *kubeFake.Clientset, chi *api.ClickHouseInstallation) (cr *api.ClickHouseInstallation, gets, lists int) {
 	client.ClearActions()
-	cr = w.buildCR(context.Background(), chi)
+	cr, _ = w.buildCR(context.Background(), chi)
 	for _, action := range client.Actions() {
 		if action.GetResource().Resource != "statefulsets" {
 			continue

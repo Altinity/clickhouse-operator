@@ -1,0 +1,52 @@
+name: create_pr_operatorhub
+
+# Run by hand after the release: opens PRs with the bundle from master to the OperatorHub.io and OpenShift catalogs.
+#
+# GITHUB_TOKEN cannot push to forks, so this uses HELM_GITHUB_TOKEN, the personal token release_chart publishes the
+# helm chart with. The forks, the commits and the PRs belong to the owner of that token, whoever runs the workflow.
+# The owner must be in reviewers of deploy/operatorhub/ci.yaml. To publish as yourself, run
+# dev/create_pr_operatorhub.sh locally.
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Only check the token and show the commits, do not open PRs'
+        type: boolean
+        default: false
+
+concurrency:
+  group: create_pr_operatorhub
+
+permissions:
+  contents: read
+
+jobs:
+  create_pr_operatorhub:
+    name: Create OperatorHub PRs
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.HELM_GITHUB_TOKEN }}
+      DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      # Only a classic token reports its scopes. A fine-grained one cannot open PRs to repos of other organizations
+      - name: Check the token
+        run: |
+          set -euo pipefail
+          LOGIN="$(gh api user --jq .login)"
+          SCOPES="$(gh api -i user | tr -d '\r' | sed -n 's/^x-oauth-scopes: *//Ip')"
+          echo "HELM_GITHUB_TOKEN belongs to ${LOGIN}, scopes: ${SCOPES:-none}"
+          if ! grep -qE '(^|, )(public_)?repo(,|$)' <<< "${SCOPES}" || ! grep -qE '(^|, )workflow(,|$)' <<< "${SCOPES}"; then
+            echo "::error::HELM_GITHUB_TOKEN must be a classic token with scopes public_repo (or repo) and workflow"
+            exit 1
+          fi
+          if ! LOGIN="${LOGIN}" yq -e '.reviewers[] | select(downcase == (strenv(LOGIN) | downcase))' deploy/operatorhub/ci.yaml; then
+            echo "::error::${LOGIN} is not in reviewers of deploy/operatorhub/ci.yaml"
+            exit 1
+          fi
+
+      - name: Create PRs
+        run: ./dev/create_pr_operatorhub.sh

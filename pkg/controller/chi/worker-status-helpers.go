@@ -371,3 +371,28 @@ func (w *worker) options() *config.FilesGeneratorOptions {
 	w.a.Info("RemoteServersOptions: %s", opts)
 	return config.NewFilesGeneratorOptions().SetRemoteServersOptions(opts)
 }
+
+// markGenerationObserved records the generation of a CR whose spec needs no reconcile work.
+// Without it, status.observedGeneration stays behind metadata.generation after a spec edit that
+// normalizes to the completed spec, and tools that compare the two wait for a reconcile that
+// never runs. raw is the CR before normalization, which drops status.status.
+func (w *worker) markGenerationObserved(ctx context.Context, raw *api.ClickHouseInstallation) {
+	if !raw.HasStatus() {
+		return
+	}
+	if raw.Status.GetStatus() == api.StatusInProgress || raw.Status.GetObservedGeneration() == raw.GetGeneration() {
+		return
+	}
+	cr := raw.DeepCopy()
+	cr.EnsureStatus().SetObservedGeneration(raw.GetGeneration())
+	err := w.c.updateCRObjectStatus(ctx, cr, types.UpdateStatusOptions{
+		CopyStatusOptions: types.CopyStatusOptions{
+			CopyStatusField: types.CopyStatusField{
+				Copy: types.Status{ObservedGeneration: true},
+			},
+		},
+	})
+	if err != nil {
+		w.a.V(1).M(cr).F().Error("Unable to record observedGeneration %d: %v", raw.GetGeneration(), err)
+	}
+}
