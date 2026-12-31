@@ -69,23 +69,32 @@ func (s *ClusterSchemer) getReplicatedObjectsSQLs(ctx context.Context, host *api
 	// response — including an empty one. Asking self first short-circuits the
 	// fanout (clusterAllReplicas with skip_unavailable_shards=1) and the
 	// schemer silently skips CREATE. Peers hold the truth.
-	peers := s.Names(interfaces.NameFQDNs, host, api.Cluster{}, true)
+	// Peers added in this reconcile are skipped too: they have no schema yet.
+	peers := s.existingPeers(host)
 
-	databaseNames, createDatabaseSQLs := debugCreateSQLs(
+	databaseNames, createDatabaseSQLs, err := debugCreateSQLs(
 		s.QueryUnzip2Columns(
 			ctx,
 			peers,
 			s.sqlCreateDatabaseReplicated(host.Runtime.Address.ClusterName),
 		),
 	)
-	tableNames, createTableSQLs := debugCreateSQLs(
+	if err != nil {
+		return nil, nil, err
+	}
+	tableNames, createTableSQLs, err := debugCreateSQLs(
 		s.QueryUnzipAndApplyUUIDs(
 			ctx,
 			peers,
 			s.sqlCreateTableReplicated(host.Runtime.Address.ClusterName),
 		),
 	)
-	functionNames, createFunctionSQLs := debugCreateSQLs(
+	if err != nil {
+		return nil, nil, err
+	}
+	// Functions are optional: ClickHouse versions without SQL user-defined functions
+	// reject this query, and that must not block creating databases and tables.
+	functionNames, createFunctionSQLs, _ := debugCreateSQLs(
 		s.QueryUnzip2Columns(
 			ctx,
 			peers,
