@@ -216,7 +216,7 @@ func (cr *ClickHouseKeeperInstallation) MergeFrom(from *ClickHouseKeeperInstalla
 	cr.GetSpecT().MergeFrom(from.GetSpecT(), _type)
 
 	// Copy service attributes
-	//cr.ensureRuntime().attributes = from.ensureRuntime().attributes
+	cr.EnsureRuntime().attributes = from.EnsureRuntime().attributes
 
 	cr.EnsureStatus().CopyFrom(from.Status, types.CopyStatusOptions{
 		CopyStatusFieldGroup: types.CopyStatusFieldGroup{

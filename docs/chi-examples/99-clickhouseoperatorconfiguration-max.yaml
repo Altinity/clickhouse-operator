@@ -716,6 +716,16 @@ spec:
           # enabled (Go duration string; default 5m). Raise it for slow-recovering replicas.
           onPodNotReadyThreshold: 5m
 
+    # CR deletion
+    delete:
+      # When a CR is deleted, the operator reads its CRD to tell a regular CR delete
+      # from a CRD delete cascading to all CRs. In the latter case child resources are kept.
+      # What to do with child resources when the CRD can not be read,
+      # e.g. the operator has no cluster-scoped RBAC to get CRDs:
+      #   purge (default) - delete child resources, PVCs follow their reclaimPolicy
+      #   retain          - keep child resources
+      onCRDCheckFailure: purge
+
   ################################################
   ##
   ## Annotations management section
