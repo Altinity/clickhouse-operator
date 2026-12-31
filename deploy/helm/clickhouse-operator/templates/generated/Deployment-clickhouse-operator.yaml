@@ -14,26 +14,16 @@ apiVersion: apps/v1
 metadata:
   name: {{ include "altinity-clickhouse-operator.fullname" . }}
   namespace: {{ include "altinity-clickhouse-operator.namespace" . }}
-  labels: {{ include "altinity-clickhouse-operator.labels" . | nindent 4 }}
-  annotations: {{ include "altinity-clickhouse-operator.annotations" . | nindent 4 }}
+  labels: {{ include "altinity-clickhouse-operator.objectLabels" (dict "ctx" . "extra" .Values.deployment.labels) | nindent 4 }}
+  annotations: {{ include "altinity-clickhouse-operator.objectAnnotations" (dict "ctx" . "extra" .Values.deployment.annotations) | nindent 4 }}
 spec:
   replicas: 1
   selector:
     matchLabels: {{ include "altinity-clickhouse-operator.selectorLabels" . | nindent 6 }}
   template:
     metadata:
-      labels: {{ include "altinity-clickhouse-operator.podTemplateLabels" . | nindent 8 }}{{ if .Values.podLabels }}{{ toYaml .Values.podLabels | nindent 8 }}{{ end }}
-      annotations:
-        {{ if .Values.podAnnotations }}{{ toYaml .Values.podAnnotations | nindent 8 }}{{ end }}
-        checksum/files: {{ include "altinity-clickhouse-operator.configMapContentHash" (dict "ctx" . "name" "/generated/ConfigMap-etc-clickhouse-operator-files.yaml") }}
-        checksum/confd-files: {{ include "altinity-clickhouse-operator.configMapContentHash" (dict "ctx" . "name" "/generated/ConfigMap-etc-clickhouse-operator-confd-files.yaml") }}
-        checksum/configd-files: {{ include "altinity-clickhouse-operator.configMapContentHash" (dict "ctx" . "name" "/generated/ConfigMap-etc-clickhouse-operator-configd-files.yaml") }}
-        checksum/templatesd-files: {{ include "altinity-clickhouse-operator.configMapContentHash" (dict "ctx" . "name" "/generated/ConfigMap-etc-clickhouse-operator-templatesd-files.yaml") }}
-        checksum/usersd-files: {{ include "altinity-clickhouse-operator.configMapContentHash" (dict "ctx" . "name" "/generated/ConfigMap-etc-clickhouse-operator-usersd-files.yaml") }}
-        checksum/keeper-confd-files: {{ include "altinity-clickhouse-operator.configMapContentHash" (dict "ctx" . "name" "/generated/ConfigMap-etc-keeper-operator-confd-files.yaml") }}
-        checksum/keeper-configd-files: {{ include "altinity-clickhouse-operator.configMapContentHash" (dict "ctx" . "name" "/generated/ConfigMap-etc-keeper-operator-configd-files.yaml") }}
-        checksum/keeper-templatesd-files: {{ include "altinity-clickhouse-operator.configMapContentHash" (dict "ctx" . "name" "/generated/ConfigMap-etc-keeper-operator-templatesd-files.yaml") }}
-        checksum/keeper-usersd-files: {{ include "altinity-clickhouse-operator.configMapContentHash" (dict "ctx" . "name" "/generated/ConfigMap-etc-keeper-operator-usersd-files.yaml") }}
+      labels: {{ include "altinity-clickhouse-operator.objectLabels" (dict "ctx" . "pod" true "extra" .Values.podLabels) | nindent 8 }}
+      annotations: {{ include "altinity-clickhouse-operator.podAnnotations" (dict "ctx" . "checksums" (dict "checksum/files" "/generated/ConfigMap-etc-clickhouse-operator-files.yaml" "checksum/confd-files" "/generated/ConfigMap-etc-clickhouse-operator-confd-files.yaml" "checksum/configd-files" "/generated/ConfigMap-etc-clickhouse-operator-configd-files.yaml" "checksum/templatesd-files" "/generated/ConfigMap-etc-clickhouse-operator-templatesd-files.yaml" "checksum/usersd-files" "/generated/ConfigMap-etc-clickhouse-operator-usersd-files.yaml" "checksum/keeper-confd-files" "/generated/ConfigMap-etc-keeper-operator-confd-files.yaml" "checksum/keeper-configd-files" "/generated/ConfigMap-etc-keeper-operator-configd-files.yaml" "checksum/keeper-templatesd-files" "/generated/ConfigMap-etc-keeper-operator-templatesd-files.yaml" "checksum/keeper-usersd-files" "/generated/ConfigMap-etc-keeper-operator-usersd-files.yaml")) | nindent 8 }}
     spec:
       serviceAccountName: {{ include "altinity-clickhouse-operator.serviceAccountName" . }}
       volumes:

@@ -13,6 +13,20 @@
 
 {{ template "chart.requirementsSection" . }}
 
+## Labels and annotations
+
+Set `commonLabels` and `commonAnnotations` for shared metadata. Add `labels` and
+`annotations` under `deployment`, `secret`, `serviceAccount`, `metrics.service`, or
+`configs` (all operator and Keeper configuration ConfigMaps). For example, set
+`metrics.service.annotations` to annotate only the metrics Service.
+
+Object values override shared values with the same key. The operator pod uses
+`podLabels` and `podAnnotations` independently of Deployment metadata. Chart
+identity labels, Helm ownership metadata and generated pod checksums are reserved.
+
+On upgrade, existing `commonAnnotations` now reach the operator pod. If this
+changes its template, the operator rolls once. ClickHouse and Keeper pods are unaffected.
+
 ## CRD Management
 
 This chart includes automatic CRD installation and update functionality using Helm hooks. CRDs are automatically applied during `helm install` and `helm upgrade` operations.
