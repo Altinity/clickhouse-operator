@@ -25,6 +25,7 @@ import (
 	api "github.com/altinity/clickhouse-operator/pkg/apis/clickhouse.altinity.com/v1"
 	"github.com/altinity/clickhouse-operator/pkg/chop"
 	chopInformers "github.com/altinity/clickhouse-operator/pkg/client/informers/externalversions"
+	chiListerV1 "github.com/altinity/clickhouse-operator/pkg/client/listers/clickhouse.altinity.com/v1"
 	"github.com/altinity/clickhouse-operator/pkg/controller/chi/cmd_queue"
 	chiLabeler "github.com/altinity/clickhouse-operator/pkg/model/chi/tags/labeler"
 )
@@ -41,12 +42,27 @@ func passwordSecretReconcile(ctx context.Context) bool {
 // WatchPasswordSecrets reacts to changes in source password Secret metadata.
 // The regular Kubernetes informer factory is restricted to operator-generated
 // objects, so source Secrets need a separate, unfiltered metadata informer.
+//
+// Called once per informer namespace (NamespaceAll for a cluster-wide informer),
+// with the CHI informer factory and Secret metadata informer of that namespace.
 func (c *Controller) WatchPasswordSecrets(
+	namespace string,
 	chopInformerFactory chopInformers.SharedInformerFactory,
 	secretInformer cache.SharedIndexInformer,
 ) {
-	c.chiLister = chopInformerFactory.Clickhouse().V1().ClickHouseInstallations().Lister()
+	if c.chiListers == nil {
+		c.chiListers = map[string]chiListerV1.ClickHouseInstallationLister{}
+	}
+	c.chiListers[namespace] = chopInformerFactory.Clickhouse().V1().ClickHouseInstallations().Lister()
 	secretInformer.AddEventHandler(passwordSecretEventHandlers(c.onPasswordSecret))
+}
+
+// chiLister returns the lister whose informer covers the namespace, nil when none does.
+func (c *Controller) chiLister(namespace string) chiListerV1.ClickHouseInstallationLister {
+	if lister, ok := c.chiListers[namespace]; ok {
+		return lister
+	}
+	return c.chiListers[meta.NamespaceAll]
 }
 
 // passwordSecretEventHandlers handles metadata only: resource-version changes
@@ -78,10 +94,14 @@ func passwordSecretEventHandlers(onSecret func(meta.Object)) cache.ResourceEvent
 }
 
 func (c *Controller) onPasswordSecret(secret meta.Object) {
-	if secret == nil || c.chiLister == nil {
+	if secret == nil {
 		return
 	}
 	namespace, name := secret.GetNamespace(), secret.GetName()
+	lister := c.chiLister(namespace)
+	if lister == nil {
+		return
+	}
 	if !chop.Config().IsNamespaceWatched(namespace) {
 		return
 	}
@@ -89,7 +109,7 @@ func (c *Controller) onPasswordSecret(secret meta.Object) {
 	if chiLabeler.New(nil).IsCHOPGeneratedObject(secret) {
 		return
 	}
-	chis, err := c.chiLister.ClickHouseInstallations(namespace).List(labels.Everything())
+	chis, err := lister.ClickHouseInstallations(namespace).List(labels.Everything())
 	if err != nil {
 		log.V(1).F().Error("unable to list ClickHouseInstallations for Secret %s/%s: %v", namespace, name, err)
 		return

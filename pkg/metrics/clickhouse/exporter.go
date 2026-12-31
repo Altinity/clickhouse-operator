@@ -147,20 +147,17 @@ func (e *Exporter) newHostFetcher(cluster *metrics.WatchedCluster, host *metrics
 
 // DiscoveryWatchedCHIs discovers all ClickHouseInstallation objects available for monitoring and adds them to watched list
 func (e *Exporter) DiscoveryWatchedCHIs(kubeClient kube.Interface, chopClient *chopAPI.Clientset) {
-	// Get all CHI objects from watched namespace(s)
-	watchedNamespace := chop.Config().GetInformerNamespace()
-	list, err := chopClient.ClickhouseV1().ClickHouseInstallations(watchedNamespace).List(context.TODO(), controller.NewListOptions())
+	// Get all CHI objects from watched namespace(s), one by one when listed by name, so that access
+	// to these namespaces is enough
+	items, err := controller.ListCHIs(context.TODO(), chopClient, chop.Config().GetInformerNamespaces(), controller.NewListOptions())
 	if err != nil {
 		log.V(1).Infof("Error read ClickHouseInstallations %v", err)
 		return
 	}
-	if list == nil {
-		return
-	}
 
 	// Walk over the list of ClickHouseInstallation objects and add them as watched
-	for i := range list.Items {
-		e.processDiscoveredCR(kubeClient, &list.Items[i])
+	for i := range items {
+		e.processDiscoveredCR(kubeClient, &items[i])
 	}
 }
 

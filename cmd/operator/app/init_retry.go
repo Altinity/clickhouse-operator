@@ -98,10 +98,12 @@ func initWithRetry(ctx context.Context, component string, init func(context.Cont
 
 // newCacheNamespaces scopes a manager cache to the watched namespaces.
 //
-// GetCacheNamespaces returns exact namespace names when all configured watch namespaces are valid
-// DNS labels, enabling per-namespace cache scoping. It falls back to NamespaceAll when the include
-// list is unset or any watch namespace is a regexp pattern (the controllers' Reconcile guard
-// handles filtering in that case). ByObject entries that leave Namespaces nil inherit this scoping.
+// GetCacheNamespaces returns exact namespace names, less the excluded ones, when all configured
+// watch namespaces are valid DNS labels, enabling per-namespace cache scoping. It falls back to
+// NamespaceAll when the include list is unset or any watch namespace is a regexp pattern (the
+// controllers' Reconcile guard handles filtering in that case). With every namespace excluded it
+// returns the operator namespace, not an empty list, which would make the cache watch the whole
+// cluster. ByObject entries that leave Namespaces nil inherit this scoping.
 //
 // NamespaceAll alone yields nil, so the cache is a single cluster-wide one. A lone "" key would make
 // controller-runtime build a multi-namespace cache whose List rejects every concrete namespace.

@@ -90,7 +90,7 @@ func TestKubeInformerFactoryFiltersToCHOPGeneratedObjects(t *testing.T) {
 		},
 	}
 
-	factory := chi.NewInformerFactoryForCHOPGeneratedObjects(fakeKube.NewSimpleClientset(ours, foreign), 0)
+	factory := chi.NewInformerFactoryForCHOPGeneratedObjects(fakeKube.NewSimpleClientset(ours, foreign), 0, meta.NamespaceAll)
 	informer := factory.Core().V1().Pods().Informer()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
