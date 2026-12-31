@@ -214,3 +214,79 @@ func TestExistingPeers(t *testing.T) {
 		})
 	}
 }
+
+// singleHost stands in for the namer when statements run on one host, reached at fqdn,
+// in order to drop the given replica.
+type singleHost struct {
+	interfaces.INameManager
+	fqdn    string
+	replica string
+}
+
+func (h singleHost) Names(interfaces.NameType, ...any) []string {
+	return []string{h.fqdn}
+}
+
+func (h singleHost) Name(interfaces.NameType, ...any) string {
+	return h.replica
+}
+
+// TestHostDropReplicaUsesDatabaseShardName covers Replicated databases, which are free to name
+// their shards differently from the shard index, see issue #1936.
+func TestHostDropReplicaUsesDatabaseShardName(t *testing.T) {
+	const replica = "chi-clickhouse-scw-0-1"
+
+	for _, tc := range []struct {
+		name string
+		// shardName is the name of the shard in the CHI
+		shardName string
+		// registered lists shard names reported by system.clusters, escaped the way ClickHouse does it in TSV.
+		// The query fails when it is nil
+		registered []string
+		want       []string
+	}{
+		{name: "custom macros", shardName: "0", registered: []string{"1-0"}, want: []string{"1-0"}},
+		{name: "databases with different shard names", shardName: "0", registered: []string{"1-0", "0"}, want: []string{"1-0", "0"}},
+		{name: "shard name with a quote", shardName: "0", registered: []string{`it\'s`}, want: []string{`it\'s`}},
+		{name: "replica is not registered", shardName: "first", registered: []string{}, want: []string{"first"}},
+		{name: "query is not supported", shardName: "first", registered: nil, want: []string{"first"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var got []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				query := strings.TrimSpace(r.URL.Query().Get("query") + string(body))
+				switch {
+				case query == "select 1":
+					// The driver pings before the first query.
+					_, _ = io.WriteString(w, "1\n")
+				case strings.HasPrefix(query, "SYSTEM"):
+					got = append(got, query)
+				case tc.registered == nil || !strings.Contains(query, "database_replica_name = '"+replica+"'"):
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = io.WriteString(w, "Code: 47. DB::Exception: Missing columns: 'database_replica_name' while processing query. (UNKNOWN_IDENTIFIER)\n")
+				default:
+					_, _ = io.WriteString(w, strings.Join(append([]string{"database_shard_name", "String"}, tc.registered...), "\n")+"\n")
+				}
+			}))
+			t.Cleanup(server.Close)
+
+			s, runOn := newSchemer(t, server.Listener.Addr().(*net.TCPAddr).Port, true, types.ObjectStatusSame)
+			names := singleHost{fqdn: "127.0.0.1", replica: replica}
+			s.INameManager, s.Cluster.INameManager = names, names
+			drop := &api.Host{}
+			runOn.Runtime.Address.ShardName, drop.Runtime.Address.ShardName = tc.shardName, tc.shardName
+
+			if err := s.HostDropReplica(context.Background(), runOn, drop); err != nil {
+				t.Fatalf("HostDropReplica error = %v", err)
+			}
+			want := []string{"SYSTEM DROP REPLICA '" + replica + "'"}
+			for _, shard := range tc.want {
+				want = append(want, "SYSTEM DROP DATABASE REPLICA '"+shard+"|"+replica+"'")
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("statements = %q, want %q", got, want)
+			}
+		})
+	}
+}
