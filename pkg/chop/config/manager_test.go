@@ -266,8 +266,8 @@ func TestInit_RefusesFIPSSwitchNotBoolean(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "config.yaml")
 			require.NoError(t, os.WriteFile(path, []byte("security:\n  fips:\n    enforced: "+tc.value+"\n"), 0o600))
-			cm := newConfigManager(nil, nil, path)
-			fileConfig, err := cm.getFileBasedConfig(path)
+			cm := NewManager(nil, nil, false, path)
+			fileConfig, err := cm.GetFileBasedConfig(path)
 			require.NoError(t, err, "the file decodes")
 			require.Equal(t, tc.refused, fileConfig.Security.GetFIPS().Validate() != nil)
 			if tc.refused {
