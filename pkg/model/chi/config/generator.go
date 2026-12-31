@@ -175,6 +175,18 @@ func (c *Generator) getHostZookeeper(host *chi.Host) string {
 		util.Iline(b, 8, "<use_compression>%s</use_compression>", zk.UseCompression)
 	}
 
+	if zk.PreferLocalAvailabilityZone.IsValid() {
+		util.Iline(b, 8, "<prefer_local_availability_zone>%t</prefer_local_availability_zone>", zk.PreferLocalAvailabilityZone.Value())
+	}
+	if zk.AvailabilityZoneAutodetect.IsValid() {
+		util.Iline(b, 8, "<availability_zone_autodetect>%t</availability_zone_autodetect>", zk.AvailabilityZoneAutodetect.Value())
+	}
+	if zk.ZookeeperLoadBalancing != "" {
+		var escaped bytes.Buffer
+		xml.EscapeText(&escaped, []byte(zk.ZookeeperLoadBalancing))
+		util.Iline(b, 8, "<zookeeper_load_balancing>%s</zookeeper_load_balancing>", escaped.String())
+	}
+
 	// </zookeeper>
 	util.Iline(b, 4, "</zookeeper>")
 
