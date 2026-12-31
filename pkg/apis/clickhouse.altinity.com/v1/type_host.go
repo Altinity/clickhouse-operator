@@ -66,6 +66,7 @@ type HostRuntime struct {
 	reconcileAttributes *types.ReconcileAttributes `json:"-" yaml:"-" testdiff:"ignore"`
 	replicas            *types.Int32               `json:"-" yaml:"-"`
 	hasData             bool                       `json:"-" yaml:"-"`
+	forceReplicaCatchUp bool                       `json:"-" yaml:"-"`
 	// existedBeforeReconcile is set by the CHI worker once, before any host is reconciled,
 	// and is not changed during the pass, unlike reconcileAttributes' status.
 	existedBeforeReconcile bool `json:"-" yaml:"-"`
@@ -747,6 +748,20 @@ func (host *Host) SetHasData(hasData bool) {
 		return
 	}
 	host.Runtime.hasData = hasData
+}
+
+func (host *Host) IsForceReplicaCatchUp() bool {
+	if host == nil {
+		return false
+	}
+	return host.Runtime.forceReplicaCatchUp
+}
+
+func (host *Host) SetForceReplicaCatchUp(force bool) {
+	if host == nil {
+		return
+	}
+	host.Runtime.forceReplicaCatchUp = force
 }
 
 // ExistedBeforeReconcile tells whether the host existed when the current reconcile started.
