@@ -125,6 +125,8 @@ type orchestrator struct {
 	// storagePaths is the result of the storage path check.
 	storagePaths model.PathCheckResult
 	source       restoreSource
+	// schemaOnCluster is true when the first schema host restores the schema ON CLUSTER.
+	schemaOnCluster bool
 }
 
 // restoreSource is set when a restore reads the backup of another installation.
@@ -200,6 +202,8 @@ type clickHouseSQL struct {
 }
 
 var quoter = strings.NewReplacer(`\`, `\\`, `'`, `\'`)
+
+const codeAccessDenied = 497
 
 var invalidResponseCodes = map[int]bool{
 	6:   true, // CANNOT_PARSE_TEXT
@@ -758,23 +762,29 @@ func (o *orchestrator) cleanup(ctx context.Context, step api.BackupRunStep, host
 	return fmt.Errorf("%s: no finished row of it in system.backup_actions after %d polls", command, polls)
 }
 
+func clickHouseErrorCode(err error) int {
+	if err == nil {
+		return 0
+	}
+	if driverErr, ok := errors.AsType[*chdriver.Error](err); ok {
+		return driverErr.Code
+	}
+	for _, match := range clickHouseCodeRegexp.FindAllStringSubmatch(err.Error(), -1) {
+		if match[1] == "" {
+			code, _ := strconv.Atoi(match[2])
+			return code
+		}
+	}
+	return 0
+}
+
 func describeQueryError(err error) string {
 	if err == nil {
 		return ""
 	}
 	text := err.Error()
 	var details []string
-	code := 0
-	if driverErr, ok := errors.AsType[*chdriver.Error](err); ok {
-		code = driverErr.Code
-	} else {
-		for _, match := range clickHouseCodeRegexp.FindAllStringSubmatch(text, -1) {
-			if match[1] == "" {
-				code, _ = strconv.Atoi(match[2])
-				break
-			}
-		}
-	}
+	code := clickHouseErrorCode(err)
 	if code != 0 {
 		details = append(details, "ClickHouse error code "+strconv.Itoa(code))
 	}
@@ -891,11 +901,27 @@ func (o *orchestrator) selectReady(ctx context.Context, host string) error {
 	return nil
 }
 
+// selectZooKeeper uses EXISTS, because system.tables hides a table the user has no grant for, and a restore without
+// ON CLUSTER can give the replicas of a Replicated table different Keeper paths. A denied user keeps ON CLUSTER.
+func (o *orchestrator) selectZooKeeper(ctx context.Context, host string) (bool, error) {
+	rows, err := o.ch.Query(ctx, host, "EXISTS TABLE system.zookeeper")
+	if clickHouseErrorCode(err) == codeAccessDenied {
+		o.log.Warning("%s: cannot check for ZooKeeper, restoring the schema ON CLUSTER: %v", host, err)
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return (len(rows) > 0) && (number(rows[0]["result"]) == 1), nil
+}
+
 func number(value any) uint64 {
 	switch n := value.(type) {
 	case uint64:
 		return n
 	case uint32:
+		return uint64(n)
+	case uint8:
 		return uint64(n)
 	case int64:
 		return uint64(max(n, 0))

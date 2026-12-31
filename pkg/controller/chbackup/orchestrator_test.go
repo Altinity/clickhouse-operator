@@ -27,6 +27,7 @@ import (
 	"time"
 	_ "time/tzdata"
 
+	chdriver "github.com/mailru/go-clickhouse/v2"
 	"github.com/stretchr/testify/require"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/clock"
@@ -55,6 +56,10 @@ type fakeHost struct {
 	emptyReads int
 	// hang keeps a command whose text holds it in progress, the sidecar busy, as an upload that outlives the run
 	hang string
+	// noKeeper is true for ClickHouse without ZooKeeper or Keeper
+	noKeeper bool
+	// keeperError fails the check for ZooKeeper
+	keeperError error
 	// runningError fails every read of the commands in progress
 	runningError error
 }
@@ -346,6 +351,14 @@ func (f *fakeClickHouse) Query(ctx context.Context, host, query string) ([]map[s
 		return out, err
 	}
 	switch {
+	case query == "EXISTS TABLE system.zookeeper":
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		h, err := f.host(host)
+		if err != nil {
+			return nil, err
+		}
+		return []map[string]any{{"result": map[bool]uint8{true: 0, false: 1}[h.noKeeper]}}, h.keeperError
 	case query == "SELECT now('UTC') AS t":
 		now, err := f.Now(ctx, host)
 		return []map[string]any{{"t": now}}, err
@@ -925,6 +938,32 @@ func TestOrchestratorRestores(t *testing.T) {
 	require.True(t, outcome.unchanged)
 	require.Equal(t, "preflight failed: backup b1 is missing in the storage of h0", outcome.message)
 	require.Empty(t, missing.commands())
+}
+
+// ON CLUSTER needs Keeper on every host: without it each replica restores the schema alone. A user that may not check
+// for it keeps ON CLUSTER.
+func TestOrchestratorRestoresWithoutKeeper(t *testing.T) {
+	const onCluster = "h0: restore --schema=1 --ignore-dependencies --env=RESTORE_SCHEMA_ON_CLUSTER={cluster} b1"
+	const alone = "h0: restore --schema=1 --ignore-dependencies b1"
+	for name, test := range map[string]struct {
+		prepare func(h0, h1 *fakeHost)
+		schema  string
+	}{
+		"no host has Keeper":  {func(h0, h1 *fakeHost) { h0.noKeeper, h1.noKeeper = true, true }, alone},
+		"one host has none":   {func(_, h1 *fakeHost) { h1.noKeeper = true }, alone},
+		"the check is denied": {func(h0, _ *fakeHost) { h0.keeperError = &chdriver.Error{Code: codeAccessDenied} }, onCluster},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ch := newFakeClickHouse("h0", "h1")
+			for _, host := range ch.hosts {
+				host.remote = []backupRow{{Name: "b1", DataSize: 1, MetadataSize: 1}}
+			}
+			test.prepare(ch.hosts["h0"], ch.hosts["h1"])
+			outcome, _, _ := runOf(t, ch, restoreSpec("h0", "h1"), nil)
+			require.False(t, outcome.failed, outcome.message)
+			require.Equal(t, []string{test.schema, "h1: restore --schema=1 --ignore-dependencies b1"}, ch.commands()[2:4])
+		})
+	}
 }
 
 // Every restore command ignores dependencies. An overwrite of every table recreates the databases of the backup

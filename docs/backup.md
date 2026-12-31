@@ -38,6 +38,7 @@ the details of every check.
   Size it for the data plus one downloaded copy of a backup. See
   [Data volume](backup-internals.md#data-volume).
 * **ZooKeeper or ClickHouse Keeper** to restore `Replicated*` tables, as replication needs it.
+  A restore of other tables works without it.
 * **ClickHouse 23.3 or newer** to restore access entities (users, roles, grants). See
   [Access entities](#access-entities).
 

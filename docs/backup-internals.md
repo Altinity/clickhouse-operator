@@ -95,7 +95,7 @@ For every Pod of a cluster with backup enabled, the operator adds a container na
 * **`RESTORE_SCHEMA_ON_CLUSTER` is empty**, so that nothing else turns it on. A restore sets it for
   its own command only, on the first replica of the first shard (see
   [ClickHouseRestore](backup.md#clickhouserestore)). The replicas of a restored `Replicated*` table then share
-  one Keeper path. This needs ZooKeeper or ClickHouse Keeper for the CHI, as replication does.
+  one Keeper path. Without ZooKeeper or ClickHouse Keeper on every replica, the restore does not set it.
 * **`clickhouse.restore_distributed_cluster` is `{cluster}`**, as in the Altinity usual backup
   workflow. Every replica except the first replica of the first shard restores its schema without
   `ON CLUSTER`. On these replicas, a `Distributed` table of the backup over a cluster that the host
@@ -1047,7 +1047,7 @@ The commands are those of `clickhouse-backup`, as the Altinity usual backup work
 |-------------------------------------------|---------|
 | backup                                    | `create_remote --rbac [--env=K=V ...] [--schema] [--tables=..] [--partitions=..] [--env=CLICKHOUSE_SKIP_TABLES=..] [--env=CLICKHOUSE_SKIP_TABLE_ENGINES=..] [--diff-from-remote=<base>] <name>` |
 | restore: download, on every replica       | `download --hardlink-exists-files <name>`. With `replicatedCopyToDetached: false`, `download --schema <name>` on all replicas except the first of each shard. |
-| restore: schema, on every replica         | `restore --schema=1 [--rm] --ignore-dependencies [--rbac] <name>`. `--rm` only with `overwrite` and no `tables`. The first replica of the first shard adds `--env=RESTORE_SCHEMA_ON_CLUSTER={cluster}`. |
+| restore: schema, on every replica         | `restore --schema=1 [--rm] --ignore-dependencies [--rbac] <name>`. `--rm` only with `overwrite` and no `tables`. The first replica of the first shard adds `--env=RESTORE_SCHEMA_ON_CLUSTER={cluster}` when all replicas have ZooKeeper or Keeper. |
 | restore: copyToDetached, on the other replicas of each shard | `restore --data=1 --ignore-dependencies --replicated-copy-to-detached <name>`, only with `replicatedCopyToDetached`. |
 | restore: data, on one replica per shard   | `restore --data=1 --ignore-dependencies <name>` |
 | retention                                 | `delete remote <name>` |
@@ -1253,6 +1253,12 @@ On each cluster, the restore runs these steps, as the Altinity usual backup work
      (`use_resumable_state`, on by default).
 2. **Schema.** Each replica restores the schema from its copy, one after another. The first replica
    of the first shard is first and uses `ON CLUSTER` (`--env=RESTORE_SCHEMA_ON_CLUSTER={cluster}`).
+   * If a replica has no `system.zookeeper` table, ClickHouse there started without ZooKeeper or
+     Keeper, and no replica uses `ON CLUSTER`. The operator asks ClickHouse, so it does not matter
+     where the configuration comes from: `zookeeper`, `files` or a mounted volume.
+   * If the operator user has no `SHOW TABLES` grant on `system.zookeeper`, the operator cannot
+     check this and uses `ON CLUSTER`.
+
    With `rbac`, this step also restores the access entities (`--rbac`). A restore of `partitions`
    has no schema step.
 3. **Copy to detached** (step `copyToDetached`, only with `replicatedCopyToDetached`). All replicas

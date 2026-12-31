@@ -1,0 +1,8 @@
+# test_010090
+apiVersion: "clickhouse.altinity.com/v1"
+kind: "ClickHouseBackup"
+metadata:
+  name: full-backup
+spec:
+  clickHouseInstallation: test-090-backup
+  backupName: e2e-090-full

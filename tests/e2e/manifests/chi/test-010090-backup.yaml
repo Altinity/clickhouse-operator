@@ -1,0 +1,52 @@
+# test_010090
+# The same restore on two clusters: plain has no ZooKeeper at all, files gets it from a configuration file alone,
+# which the operator does not see as spec.configuration.zookeeper.
+apiVersion: "clickhouse.altinity.com/v1"
+kind: "ClickHouseInstallation"
+metadata:
+  name: "test-090-backup"
+spec:
+  useTemplates:
+    - name: clickhouse-version
+  backup:
+    enabled: "yes"
+    storageConfig:
+      valueFrom:
+        secretKeyRef:
+          name: backup-storage
+          key: config.yml
+  configuration:
+    clusters:
+      - name: plain
+        layout:
+          shardsCount: 1
+          replicasCount: 1
+      - name: files
+        files:
+          # Files of a cluster reach its hosts from conf.d alone, config.d is common to the installation
+          conf.d/custom-keeper.xml: |
+            <clickhouse>
+              <zookeeper>
+                <node>
+                  <host>zookeeper</host>
+                  <port>2181</port>
+                </node>
+              </zookeeper>
+            </clickhouse>
+        layout:
+          shardsCount: 1
+          replicasCount: 1
+  defaults:
+    templates:
+      # The sidecar freezes parts through the data directory, so the data has to live on a volume both
+      # containers mount rather than in the container filesystem.
+      dataVolumeClaimTemplate: default
+  templates:
+    volumeClaimTemplates:
+      - name: default
+        spec:
+          accessModes:
+            - ReadWriteOnce
+          resources:
+            requests:
+              storage: 1Gi

@@ -10952,6 +10952,101 @@ def test_010089(self):
 
 
 @TestScenario
+@Name("test_010090. Operator-managed backup: restore without ZooKeeper, and with ZooKeeper set in files")
+@Tags("HEAVY")
+def test_010090(self):
+    """A restore uses ON CLUSTER only where ClickHouse runs with ZooKeeper, see issue #2272.
+
+    Cluster plain has no ZooKeeper, where an ON CLUSTER query fails: its restore completes without one. Cluster files
+    gets ZooKeeper from a configuration file, not from spec.configuration.zookeeper: its restore uses ON CLUSTER.
+    One restore covers both, with overwrite and rbac, over rows the backup does not hold.
+    """
+    chi_manifest = "manifests/chi/test-010090-backup.yaml"
+    storage_manifest = "manifests/secret/test-010087-backup-storage.yaml"
+    minio_manifest = "manifests/minio/test-010087-minio.yaml"
+    backup_manifest = "manifests/chb/test-010090-backup.yaml"
+    restore_manifest = "manifests/chr/test-010090-restore.yaml"
+
+    chi = yaml_manifest.get_name(util.get_full_path(chi_manifest))
+    backup = yaml_manifest.get_name(util.get_full_path(backup_manifest))
+    restore = yaml_manifest.get_name(util.get_full_path(restore_manifest))
+    # Whether the restore of the cluster uses ON CLUSTER, and the engine of its table
+    clusters = {"plain": (False, "MergeTree"), "files": (True, backup_replicated_engine)}
+    table = "test_090.events"
+    rows, added_rows = 100, 7
+    on_cluster_flag = "--env=RESTORE_SCHEMA_ON_CLUSTER={cluster}"
+
+    def pod(cluster):
+        return f"chi-{chi}-{cluster}-0-0-0"
+
+    def check_rows(cluster, expected):
+        out = clickhouse.query(chi, f"SELECT count() FROM {table}", pod=pod(cluster))
+        assert out == str(expected), error(f"{cluster}: expected {expected} rows, got {out}")
+
+    try:
+        create_shell_namespace_clickhouse_template()
+
+        with Given("The storage Secret and an S3 store in the test namespace"):
+            kubectl.apply(util.get_full_path(storage_manifest))
+            kubectl.apply(util.get_full_path(minio_manifest))
+
+        util.require_keeper(keeper_type=self.context.keeper_type)
+
+        with Given("A CHI with one cluster without ZooKeeper and one with ZooKeeper set in files"):
+            kubectl.create_and_check(
+                manifest=chi_manifest,
+                check={
+                    "apply_templates": {current().context.clickhouse_template},
+                    "pod_count": len(clusters),
+                    "do_not_delete": 1,
+                },
+            )
+
+        with And("The S3 store is ready with its bucket"):
+            kubectl.launch("rollout status deployment/minio --timeout=300s", timeout=330)
+
+        for cluster, (_, engine) in clusters.items():
+            with And(f"Cluster {cluster} has a table with {rows} rows"):
+                check_integration_tables(chi, pod(cluster))
+                for sql in (
+                    "CREATE DATABASE test_090",
+                    f"CREATE TABLE {table} (id UInt64) ENGINE = {engine} ORDER BY id",
+                    f"INSERT INTO {table} SELECT number FROM numbers({rows})",
+                ):
+                    clickhouse.query(chi, sql, pod=pod(cluster))
+
+        with When("Both clusters are backed up"):
+            kubectl.apply(util.get_full_path(backup_manifest))
+        wait_backup_phase(backup_kind, backup, "Completed", timeout=600)
+
+        with When(f"Both clusters are restored over {added_rows} rows the backup does not hold"):
+            for cluster in clusters:
+                clickhouse.query(chi, f"INSERT INTO {table} SELECT 1000 + number FROM numbers({added_rows})", pod=pod(cluster))
+                check_rows(cluster, rows + added_rows)
+            kubectl.apply(util.get_full_path(restore_manifest))
+        wait_backup_phase(restore_kind, restore, "Completed", timeout=600)
+
+        for cluster, (on_cluster, _) in clusters.items():
+            with Then(f"The schema of cluster {cluster} was restored {'with' if on_cluster else 'without'} ON CLUSTER"):
+                run = backup_cluster_status(restore_kind, restore)[cluster].get("run") or {}
+                schema = [a.get("command") or "" for a in run.get("actions") or [] if a.get("step") == "schema"]
+                assert len(schema) == 1, error(f"{cluster}: {schema}")
+                assert (on_cluster_flag in schema[0]) == on_cluster, error(f"{cluster}: {schema}")
+
+            with And(f"Cluster {cluster} holds the {rows} rows of the backup alone"):
+                retry_for(60, 2, f"{cluster}: the rows are not restored yet", lambda cluster=cluster: check_rows(cluster, rows))
+    finally:
+        with Finally("I clean up"):
+            if not settings.no_cleanup:
+                with By("deleting the backup resources while the operator still runs"):
+                    backup_delete_resources(((restore_kind, restore), (backup_kind, backup)))
+                with And("deleting the S3 store and the storage Secret"):
+                    kubectl.delete(util.get_full_path(minio_manifest), ok_to_fail=True)
+                    kubectl.delete(util.get_full_path(storage_manifest), ok_to_fail=True)
+            delete_test_namespace()
+
+
+@TestScenario
 @Name("test_020000. Test Basic CHK functions")
 def test_020000(self):
     create_shell_namespace_clickhouse_template()
