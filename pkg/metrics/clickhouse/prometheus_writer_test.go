@@ -19,6 +19,7 @@ import (
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 
 	"github.com/altinity/clickhouse-operator/pkg/apis/metrics"
 )
@@ -98,6 +99,29 @@ func TestAppendHostLabelStripsTrailingDot(t *testing.T) {
 		}
 		if strings.HasSuffix(got, ".") {
 			t.Fatalf("hostname label %q has trailing dot", got)
+		}
+	}
+}
+
+func TestWriteDimensionalParts(t *testing.T) {
+	out := make(chan prometheus.Metric, 2)
+	w := &CHIPrometheusWriter{out: out, host: &metrics.WatchedHost{Hostname: "ch."}}
+	w.WriteDimensionalParts(Table{{"Active", "12"}, {"Deleting", "3"}})
+	if len(out) != 2 {
+		t.Fatalf("got %d gauges", len(out))
+	}
+	for i, state := range []string{"Active", "Deleting"} {
+		m := <-out
+		var sample dto.Metric
+		if err := m.Write(&sample); err != nil {
+			t.Fatal(err)
+		}
+		labels := map[string]string{}
+		for _, l := range sample.Label {
+			labels[l.GetName()] = l.GetValue()
+		}
+		if !strings.Contains(m.Desc().String(), "chi_clickhouse_dimensional_merge_tree_parts") || sample.GetGauge().GetValue() != []float64{12, 3}[i] || labels["part_state"] != state || labels["hostname"] != "ch" || labels[asyncMetricKeyLabel] != "" {
+			t.Fatalf("unexpected sample %v %v", m.Desc(), &sample)
 		}
 	}
 }
