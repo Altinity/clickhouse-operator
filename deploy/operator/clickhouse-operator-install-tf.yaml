@@ -11,14 +11,14 @@
 # SINGULAR=clickhouseinstallation
 # PLURAL=clickhouseinstallations
 # SHORT=chi
-# OPERATOR_VERSION=0.28.1
+# OPERATOR_VERSION=0.29.0
 #
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   name: clickhouseinstallations.clickhouse.altinity.com
   labels:
-    clickhouse.altinity.com/chop: 0.28.1
+    clickhouse.altinity.com/chop: 0.29.0
   annotations:
     helm.sh/resource-policy: keep
 spec:
@@ -243,6 +243,10 @@ spec:
                   type: integer
                   minimum: 0
                   description: "Generation"
+                observedGeneration:
+                  type: integer
+                  minimum: 0
+                  description: "metadata.generation of the last finished reconcile. When it equals metadata.generation, status.status describes the current spec"
                 normalized:
                   type: object
                   description: "Normalized resource requested"
@@ -1970,14 +1974,14 @@ spec:
 # SINGULAR=clickhouseinstallationtemplate
 # PLURAL=clickhouseinstallationtemplates
 # SHORT=chit
-# OPERATOR_VERSION=0.28.1
+# OPERATOR_VERSION=0.29.0
 #
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   name: clickhouseinstallationtemplates.clickhouse.altinity.com
   labels:
-    clickhouse.altinity.com/chop: 0.28.1
+    clickhouse.altinity.com/chop: 0.29.0
   annotations:
     helm.sh/resource-policy: keep
 spec:
@@ -2202,6 +2206,10 @@ spec:
                   type: integer
                   minimum: 0
                   description: "Generation"
+                observedGeneration:
+                  type: integer
+                  minimum: 0
+                  description: "metadata.generation of the last finished reconcile. When it equals metadata.generation, status.status describes the current spec"
                 normalized:
                   type: object
                   description: "Normalized resource requested"
@@ -3932,7 +3940,7 @@ kind: CustomResourceDefinition
 metadata:
   name: clickhouseoperatorconfigurations.clickhouse.altinity.com
   labels:
-    clickhouse.altinity.com/chop: 0.28.1
+    clickhouse.altinity.com/chop: 0.29.0
   annotations:
     helm.sh/resource-policy: keep
 spec:
@@ -4796,14 +4804,14 @@ spec:
 ---
 # Template Parameters:
 #
-# OPERATOR_VERSION=0.28.1
+# OPERATOR_VERSION=0.29.0
 #
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   name: clickhousekeeperinstallations.clickhouse-keeper.altinity.com
   labels:
-    clickhouse-keeper.altinity.com/chop: 0.28.1
+    clickhouse-keeper.altinity.com/chop: 0.29.0
   annotations:
     helm.sh/resource-policy: keep
 spec:
@@ -5028,6 +5036,10 @@ spec:
                   type: integer
                   minimum: 0
                   description: "Generation"
+                observedGeneration:
+                  type: integer
+                  minimum: 0
+                  description: "metadata.generation of the last finished reconcile. When it equals metadata.generation, status.status describes the current spec"
                 normalized:
                   type: object
                   description: "Normalized resource requested"
@@ -5036,6 +5048,11 @@ spec:
                 normalizedCompleted:
                   type: object
                   description: "Normalized resource completed"
+                  nullable: true
+                  x-kubernetes-preserve-unknown-fields: true
+                actionPlan:
+                  type: object
+                  description: "Action Plan"
                   nullable: true
                   x-kubernetes-preserve-unknown-fields: true
                 hostsWithTablesCreated:
@@ -5734,14 +5751,14 @@ spec:
 ---
 # Template Parameters:
 #
-# OPERATOR_VERSION=0.28.1
+# OPERATOR_VERSION=0.29.0
 #
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   name: clickhousebackups.clickhouse.altinity.com
   labels:
-    clickhouse.altinity.com/chop: 0.28.1
+    clickhouse.altinity.com/chop: 0.29.0
   annotations:
     helm.sh/resource-policy: keep
 spec:
@@ -6448,7 +6465,7 @@ kind: CustomResourceDefinition
 metadata:
   name: clickhousebackupschedules.clickhouse.altinity.com
   labels:
-    clickhouse.altinity.com/chop: 0.28.1
+    clickhouse.altinity.com/chop: 0.29.0
   annotations:
     helm.sh/resource-policy: keep
 spec:
@@ -7370,7 +7387,7 @@ kind: CustomResourceDefinition
 metadata:
   name: clickhouserestores.clickhouse.altinity.com
   labels:
-    clickhouse.altinity.com/chop: 0.28.1
+    clickhouse.altinity.com/chop: 0.29.0
   annotations:
     helm.sh/resource-policy: keep
 spec:
@@ -7858,7 +7875,7 @@ metadata:
   name: clickhouse-operator
   namespace: ${namespace}
   labels:
-    clickhouse.altinity.com/chop: 0.28.1
+    clickhouse.altinity.com/chop: 0.29.0
 ---
 # Template Parameters:
 #
@@ -7884,7 +7901,7 @@ metadata:
   name: clickhouse-operator
   namespace: ${namespace}
   labels:
-    clickhouse.altinity.com/chop: 0.28.1
+    clickhouse.altinity.com/chop: 0.29.0
 rules:
 
   #
@@ -8150,7 +8167,7 @@ metadata:
   name: clickhouse-operator
   namespace: ${namespace}
   labels:
-    clickhouse.altinity.com/chop: 0.28.1
+    clickhouse.altinity.com/chop: 0.29.0
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
@@ -8172,7 +8189,7 @@ metadata:
   name: etc-clickhouse-operator-files
   namespace: ${namespace}
   labels:
-    clickhouse.altinity.com/chop: 0.28.1
+    clickhouse.altinity.com/chop: 0.29.0
     app: clickhouse-operator
 data:
   config.yaml: |
@@ -8924,7 +8941,7 @@ metadata:
   name: etc-clickhouse-operator-confd-files
   namespace: ${namespace}
   labels:
-    clickhouse.altinity.com/chop: 0.28.1
+    clickhouse.altinity.com/chop: 0.29.0
     app: clickhouse-operator
 data:
 ---
@@ -8940,7 +8957,7 @@ metadata:
   name: etc-clickhouse-operator-configd-files
   namespace: ${namespace}
   labels:
-    clickhouse.altinity.com/chop: 0.28.1
+    clickhouse.altinity.com/chop: 0.29.0
     app: clickhouse-operator
 data:
   01-clickhouse-01-listen.xml: |
@@ -9039,7 +9056,7 @@ metadata:
   name: etc-clickhouse-operator-templatesd-files
   namespace: ${namespace}
   labels:
-    clickhouse.altinity.com/chop: 0.28.1
+    clickhouse.altinity.com/chop: 0.29.0
     app: clickhouse-operator
 data:
   001-templates.json.example: |
@@ -9144,7 +9161,7 @@ metadata:
   name: etc-clickhouse-operator-usersd-files
   namespace: ${namespace}
   labels:
-    clickhouse.altinity.com/chop: 0.28.1
+    clickhouse.altinity.com/chop: 0.29.0
     app: clickhouse-operator
 data:
   01-clickhouse-operator-profile.xml: |
@@ -9207,7 +9224,7 @@ metadata:
   name: etc-keeper-operator-confd-files
   namespace: ${namespace}
   labels:
-    clickhouse.altinity.com/chop: 0.28.1
+    clickhouse.altinity.com/chop: 0.29.0
     app: clickhouse-operator
 data:
 ---
@@ -9223,7 +9240,7 @@ metadata:
   name: etc-keeper-operator-configd-files
   namespace: ${namespace}
   labels:
-    clickhouse.altinity.com/chop: 0.28.1
+    clickhouse.altinity.com/chop: 0.29.0
     app: clickhouse-operator
 data:
   01-keeper-01-default-config.xml: |
@@ -9320,7 +9337,7 @@ metadata:
   name: etc-keeper-operator-templatesd-files
   namespace: ${namespace}
   labels:
-    clickhouse.altinity.com/chop: 0.28.1
+    clickhouse.altinity.com/chop: 0.29.0
     app: clickhouse-operator
 data:
   readme: |
@@ -9338,7 +9355,7 @@ metadata:
   name: etc-keeper-operator-usersd-files
   namespace: ${namespace}
   labels:
-    clickhouse.altinity.com/chop: 0.28.1
+    clickhouse.altinity.com/chop: 0.29.0
     app: clickhouse-operator
 data:
 ---
@@ -9346,7 +9363,7 @@ data:
 # Template parameters available:
 #   NAMESPACE=${namespace}
 #   COMMENT=
-#   OPERATOR_VERSION=0.28.1
+#   OPERATOR_VERSION=0.29.0
 #   CH_USERNAME_SECRET_PLAIN=clickhouse_operator
 #   CH_PASSWORD_SECRET_PLAIN=${password}
 #
@@ -9356,7 +9373,7 @@ metadata:
   name: clickhouse-operator
   namespace: ${namespace}
   labels:
-    clickhouse.altinity.com/chop: 0.28.1
+    clickhouse.altinity.com/chop: 0.29.0
     app: clickhouse-operator
 type: Opaque
 stringData:
@@ -9367,9 +9384,9 @@ stringData:
 #
 # NAMESPACE=${namespace}
 # COMMENT=
-# OPERATOR_IMAGE=altinity/clickhouse-operator:0.28.1
+# OPERATOR_IMAGE=altinity/clickhouse-operator:0.29.0
 # OPERATOR_IMAGE_PULL_POLICY=Always
-# METRICS_EXPORTER_IMAGE=altinity/metrics-exporter:0.28.1
+# METRICS_EXPORTER_IMAGE=altinity/metrics-exporter:0.29.0
 # METRICS_EXPORTER_IMAGE_PULL_POLICY=Always
 #
 # Setup Deployment for clickhouse-operator
@@ -9380,7 +9397,7 @@ metadata:
   name: clickhouse-operator
   namespace: ${namespace}
   labels:
-    clickhouse.altinity.com/chop: 0.28.1
+    clickhouse.altinity.com/chop: 0.29.0
     app: clickhouse-operator
 spec:
   replicas: 1
@@ -9436,7 +9453,7 @@ spec:
             sizeLimit: 1Mi
       containers:
         - name: clickhouse-operator
-          image: altinity/clickhouse-operator:0.28.1
+          image: altinity/clickhouse-operator:0.29.0
           imagePullPolicy: Always
           volumeMounts:
             - name: etc-clickhouse-operator-folder
@@ -9518,7 +9535,7 @@ spec:
               name: op-metrics
 
         - name: metrics-exporter
-          image: altinity/metrics-exporter:0.28.1
+          image: altinity/metrics-exporter:0.29.0
           imagePullPolicy: Always
           volumeMounts:
             - name: etc-clickhouse-operator-folder
@@ -9615,7 +9632,7 @@ metadata:
   name: clickhouse-operator-metrics
   namespace: ${namespace}
   labels:
-    clickhouse.altinity.com/chop: 0.28.1
+    clickhouse.altinity.com/chop: 0.29.0
     app: clickhouse-operator
 spec:
   ports:

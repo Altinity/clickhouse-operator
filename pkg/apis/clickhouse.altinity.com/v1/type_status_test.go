@@ -79,6 +79,16 @@ var copyTestStatusFrom = &Status{
 	HostsWithTablesCreated: []string{"host-a-1", "host-a-2"},
 }
 
+func TestCHKStatusActionPlanMatchesCHI(t *testing.T) {
+	const chkCRDTemplatePath = "../../../../deploy/builder/templates-install-bundle/clickhouse-operator-install-yaml-template-01-section-crd-03-chk.yaml"
+	chi := loadCRDSchema(t, chiCRDTemplatePath, "${PLURAL}.clickhouse.altinity.com")
+	chk := loadCRDSchema(t, chkCRDTemplatePath, "clickhousekeeperinstallations.clickhouse-keeper.altinity.com")
+
+	want := schemaProperty(chi, "status.actionPlan")
+	require.NotNil(t, want)
+	require.Equal(t, want, schemaProperty(chk, "status.actionPlan"))
+}
+
 func TestCopyFromUsedTemplates(t *testing.T) {
 	t.Run("does not copy through inheritable status", func(t *testing.T) {
 		opts := prepareOptions(types.CopyStatusOptions{

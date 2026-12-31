@@ -1,6 +1,6 @@
 # altinity-clickhouse-operator
 
-![Version: 0.28.1](https://img.shields.io/badge/Version-0.28.1-informational?style=flat-square) ![Type: application](https://img.shields.io/badge/Type-application-informational?style=flat-square) ![AppVersion: 0.28.1](https://img.shields.io/badge/AppVersion-0.28.1-informational?style=flat-square)
+![Version: 0.29.0](https://img.shields.io/badge/Version-0.29.0-informational?style=flat-square) ![Type: application](https://img.shields.io/badge/Type-application-informational?style=flat-square) ![AppVersion: 0.29.0](https://img.shields.io/badge/AppVersion-0.29.0-informational?style=flat-square)
 
 Helm chart to deploy [altinity-clickhouse-operator](https://github.com/Altinity/clickhouse-operator).
 
@@ -160,7 +160,8 @@ rbac:
 | podSecurityContext | object | `{"runAsGroup":65534,"runAsNonRoot":true,"runAsUser":65534,"seccompProfile":{"type":"RuntimeDefault"}}` | operator deployment SecurityContext, check `kubectl explain pod.spec.securityContext` for details. The default meets the restricted Pod Security Standard. Both images run as `nobody` (uid and gid 65534); the user is set by number because the kubelet can only verify `runAsNonRoot` against a numeric user. Set a key to `null` to drop that default. On OpenShift, the restricted-v2 SCC rejects a uid outside the namespace range, so set `runAsUser` and `runAsGroup` to `null` here and in `crdHook.podSecurityContext` to let it assign one. |
 | rbac.aggregate.enabled | bool | `false` | opt-in: create ClusterRoles aggregated into the builtin `view`, `edit` and `admin` roles for the operator CRDs (requires rbac.create, skipped when rbac.namespaceScoped). `view` gets read on ClickHouseKeeperInstallation only; `edit`/`admin` read ClickHouseInstallation, ClickHouseInstallationTemplate and ClickHouseOperatorConfiguration and write all but ClickHouseOperatorConfiguration |
 | rbac.create | bool | `true` | specifies whether rbac resources should be created |
-| rbac.namespaceScoped | bool | `false` | grant the operator by a RoleBinding in its own namespace and in every `watchNamespaces` entry, instead of a ClusterRoleBinding. Every entry must be a namespace name, not a regexp, and every namespace must already exist: see Namespace-scoped RBAC |
+| rbac.namespaceScoped | bool | `false` | grant the operator by a RoleBinding in its own namespace and in every `watchNamespaces` entry, instead of a ClusterRoleBinding. Every entry must be a namespace name, not a regexp, and every namespace must already exist: see Namespace-scoped RBAC. With `rbac.namespaceScopedCRDRead` disabled, deleting a CRD also deletes the PVCs of its CRs (unless their reclaim policy is `Retain`) |
+| rbac.namespaceScopedCRDRead | bool | `false` | with `rbac.namespaceScoped`, grant `get` on the operator's own CRDs by a ClusterRole and a ClusterRoleBinding. Without it, deleting a CRD also deletes the PVCs of its CRs |
 | rbac.namespaceScopedRoleKind | string | `"Role"` | with `rbac.namespaceScoped`, what each RoleBinding refers to: `Role`, a Role per namespace, or `ClusterRole`, one ClusterRole shared by all, where creating ClusterRoles is allowed |
 | secret.create | bool | `true` | create a secret with operator credentials |
 | secret.password | string | `"clickhouse_operator_password"` | operator credentials password |

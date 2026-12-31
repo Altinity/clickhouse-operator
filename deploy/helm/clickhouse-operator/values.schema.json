@@ -956,7 +956,11 @@
                     "type": "boolean"
                 },
                 "namespaceScoped": {
-                    "description": "grant the operator by a RoleBinding in its own namespace and in every `watchNamespaces` entry, instead of a ClusterRoleBinding. Every entry must be a namespace name, not a regexp, and every namespace must already exist: see Namespace-scoped RBAC",
+                    "description": "grant the operator by a RoleBinding in its own namespace and in every `watchNamespaces` entry, instead of a ClusterRoleBinding. Every entry must be a namespace name, not a regexp, and every namespace must already exist: see Namespace-scoped RBAC. With `rbac.namespaceScopedCRDRead` disabled, deleting a CRD also deletes the PVCs of its CRs (unless their reclaim policy is `Retain`)",
+                    "type": "boolean"
+                },
+                "namespaceScopedCRDRead": {
+                    "description": "with `rbac.namespaceScoped`, grant `get` on the operator's own CRDs by a ClusterRole and a ClusterRoleBinding. Without it, deleting a CRD also deletes the PVCs of its CRs",
                     "type": "boolean"
                 },
                 "namespaceScopedRoleKind": {
