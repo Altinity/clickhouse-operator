@@ -331,6 +331,62 @@ func TestSyncBackupConfigsKeepsTheClickHouseCredentials(t *testing.T) {
 	require.Equal(t, "new-clickhouse-password", configFile(t, fake.secrets[configSecretName])["clickhouse"]["password"])
 }
 
+func TestSyncBackupConfigsUsesHotReloadUsersConfigMap(t *testing.T) {
+	c, fake := newBackupConfigSyncController(t, func(cr *api.ClickHouseInstallation) {
+		ancestor := cr.GetAncestorT()
+		ancestor.GetRuntime().GetAttributes().SetHotReloadUsers(true)
+		users := api.NewSettings()
+		users.Set("alice/password", api.NewSettingSource(&api.SettingSource{
+			ValueFrom: &types.DataSource{
+				SecretKeyRef: &core.SecretKeySelector{
+					LocalObjectReference: core.LocalObjectReference{Name: "passwords"},
+					Key:                  "alice",
+				},
+				HotReload: true,
+			},
+		}))
+		ancestor.Spec.Configuration.Users = users
+
+		// Simulate reading the completed spec back from status.
+		data, err := json.Marshal(ancestor)
+		require.NoError(t, err)
+		restored := &api.ClickHouseInstallation{}
+		require.NoError(t, json.Unmarshal(data, restored))
+		require.False(t, restored.GetRuntime().GetAttributes().GetHotReloadUsers())
+		cr.SetAncestor(restored)
+	})
+	kube := c.kube.(*backupConfigSyncFakeKube)
+	common := usersConfigMapWith(testBackupUsername, testBackupPassword)
+	kube.configMaps[common.Name] = common
+	hot := usersConfigMapWith(testBackupUsername, "rotated")
+	hot.Name = "chi-chi-backup-hot-usersd"
+	kube.configMaps[hot.Name] = hot
+	secret := fake.secrets["chi-backup-auto-backup-secret"]
+	secret.Data[config.ClickHouseBackupSecretKeyClickHousePassword] = []byte("rotated")
+
+	c.syncBackupConfigs(context.Background(), a.NewAnnouncer(&recordingEventEmitter{}, nil))
+	file := configFile(t, fake.secrets[configSecretName])
+	require.Equal(t, "rotated", file["clickhouse"]["password"])
+}
+
+// An aborted switch to hotReload wrote the new backup password to hot-usersd only. The last completed spec still
+// selects common-usersd, yet the rolled Pods load hot-usersd, so the sync takes the new credentials.
+func TestSyncBackupConfigsFindsCredentialsInTheOtherUsersConfigMap(t *testing.T) {
+	c, fake := newBackupConfigSyncController(t, nil)
+	kube := c.kube.(*backupConfigSyncFakeKube)
+	common := usersConfigMapWith(testBackupUsername, testBackupPassword)
+	kube.configMaps[common.Name] = common
+	hot := usersConfigMapWith(testBackupUsername, "rotated")
+	hot.Name = "chi-chi-backup-hot-usersd"
+	kube.configMaps[hot.Name] = hot
+	secret := fake.secrets["chi-backup-auto-backup-secret"]
+	secret.Data[config.ClickHouseBackupSecretKeyClickHousePassword] = []byte("rotated")
+
+	c.syncBackupConfigs(context.Background(), a.NewAnnouncer(&recordingEventEmitter{}, nil))
+	file := configFile(t, fake.secrets[configSecretName])
+	require.Equal(t, "rotated", file["clickhouse"]["password"])
+}
+
 // A reconcile that wrote the users configuration with new ClickHouse credentials, then failed to write the
 // configuration files, leaves them to the sync: once the users configuration has the credentials of the backup
 // Secret, the sync takes them, whatever the files hold. Credentials of no user the operator manages - a username or

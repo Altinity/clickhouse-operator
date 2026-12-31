@@ -916,8 +916,8 @@ func (w *worker) deleteHost(ctx context.Context, chi *api.ClickHouseInstallation
 	//
 	// Policy gating happens upstream in runHostHookActions, NOT here:
 	//   - hook succeeds                        → returns nil
-	//   - hook fails + failurePolicy=Ignore    → returns nil (warning logged inside)
 	//   - hook fails + failurePolicy=Fail      → returns the error
+	//   - hook fails + failurePolicy=Ignore    → returns nil (warning logged inside)
 	//   - host unreachable / no hooks defined  → returns nil
 	// So a non-nil err here means the user explicitly opted into "abort deletion on
 	// hook failure" via failurePolicy=Fail; just propagating it suffices.

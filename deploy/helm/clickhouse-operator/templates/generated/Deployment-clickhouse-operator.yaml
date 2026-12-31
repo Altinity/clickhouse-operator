@@ -2,9 +2,9 @@
 #
 # NAMESPACE=kube-system
 # COMMENT=
-# OPERATOR_IMAGE=altinity/clickhouse-operator:0.28.1
+# OPERATOR_IMAGE=altinity/clickhouse-operator:0.29.0
 # OPERATOR_IMAGE_PULL_POLICY=Always
-# METRICS_EXPORTER_IMAGE=altinity/metrics-exporter:0.28.1
+# METRICS_EXPORTER_IMAGE=altinity/metrics-exporter:0.29.0
 # METRICS_EXPORTER_IMAGE_PULL_POLICY=Always
 #
 # Setup Deployment for clickhouse-operator
@@ -154,7 +154,7 @@ spec:
             {{ with .Values.operator.env }}{{ toYaml . | nindent 12 }}{{ end }}
           ports:
             - containerPort: 9999
-              name: op-metrics
+              name: {{ include "altinity-clickhouse-operator.operator.metricsPortName" . | toYaml }}
           resources: {{ toYaml .Values.operator.resources | nindent 12 }}
           securityContext: {{ toYaml .Values.operator.containerSecurityContext | nindent 12 }}
           {{- with .Values.operator.livenessProbe }}
@@ -245,7 +245,7 @@ spec:
             {{ with .Values.metrics.env }}{{ toYaml . | nindent 12 }}{{ end }}
           ports:
             - containerPort: 8888
-              name: ch-metrics
+              name: {{ include "altinity-clickhouse-operator.metrics.portName" . | toYaml }}
           resources: {{ toYaml .Values.metrics.resources | nindent 12 }}
           securityContext: {{ toYaml .Values.metrics.containerSecurityContext | nindent 12 }}
           {{- with .Values.metrics.livenessProbe }}

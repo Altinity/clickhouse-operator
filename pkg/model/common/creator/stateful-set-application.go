@@ -15,12 +15,16 @@
 package creator
 
 import (
+	"sync"
+
 	apps "k8s.io/api/apps/v1"
 	core "k8s.io/api/core/v1"
 
 	log "github.com/altinity/clickhouse-operator/pkg/announcer"
+	apiChk "github.com/altinity/clickhouse-operator/pkg/apis/clickhouse-keeper.altinity.com/v1"
 	api "github.com/altinity/clickhouse-operator/pkg/apis/clickhouse.altinity.com/v1"
 	"github.com/altinity/clickhouse-operator/pkg/apis/common/types"
+	"github.com/altinity/clickhouse-operator/pkg/chop"
 	"github.com/altinity/clickhouse-operator/pkg/interfaces"
 	"github.com/altinity/clickhouse-operator/pkg/model/k8s"
 	"github.com/altinity/clickhouse-operator/pkg/util"
@@ -119,24 +123,103 @@ func (c *Creator) stsEnsureAppContainerProbesSpecified(statefulSet *apps.Statefu
 	}
 }
 
-// stsSetupHostAliases
+// stsSetupHostAliases sets the hostAliases of the pod: "127.0.0.1 <host service name>", unless
+// pod.localhostHostAlias of the operator config turns it off, and "::1 <host service name>" when
+// pod.localhostHostAliasIPv6 turns it on, followed by the hostAliases of the PodTemplate. With no aliases at all hostAliases stays unset, which admission policies that forbid
+// hostAliases (such as Gatekeeper podsecurity) require.
 func (c *Creator) stsSetupHostAliases(statefulSet *apps.StatefulSet, host *api.Host) {
-	// Ensure pod created by this StatefulSet has alias 127.0.0.1
-	statefulSet.Spec.Template.Spec.HostAliases = []core.HostAlias{
-		{
-			IP: "127.0.0.1",
-			Hostnames: []string{
-				c.nm.Name(interfaces.NamePodHostname, host),
-			},
-		},
-	}
-	// Add hostAliases from PodTemplate if any
+	addLocalhostAlias := chop.Config().IsLocalhostHostAliasEnabled()
+	podHostname := c.nm.Name(interfaces.NamePodHostname, host)
+	var podTemplateAliases []core.HostAlias
 	if podTemplate, ok := host.GetPodTemplate(); ok {
-		statefulSet.Spec.Template.Spec.HostAliases = append(
-			statefulSet.Spec.Template.Spec.HostAliases,
-			podTemplate.Spec.HostAliases...,
-		)
+		podTemplateAliases = podTemplate.Spec.HostAliases
 	}
+	statefulSet.Spec.Template.Spec.HostAliases = buildHostAliases(
+		podHostname,
+		addLocalhostAlias,
+		chop.Config().IsLocalhostHostAliasIPv6Enabled(),
+		podTemplateAliases,
+	)
+
+	// Keeper finds itself in the raft configuration by server_id, not by host name: the alias does not matter to it.
+	if _, isKeeper := host.GetCR().(*apiChk.ClickHouseKeeperInstallation); addLocalhostAlias || isKeeper {
+		return
+	}
+	serviceTemplate, _ := host.GetServiceTemplate()
+	for _, problem := range selfResolutionProblems(podHostname, serviceTemplate, podTemplateAliases) {
+		// StatefulSets are built on every reconcile: warn once per host and problem
+		if !isFirstSelfResolutionWarning(host.GetRuntime().GetAddress().GetNamespace(), podHostname, problem) {
+			continue
+		}
+		log.M(host).F().Warning(
+			"Host %s: pod.localhostHostAlias is off and %s. ClickHouse may treat its own replica as remote: "+
+				"prefer_localhost_replica stops working, parallel replicas queries fail with INCONSISTENT_CLUSTER_DEFINITION. "+
+				"See docs/operator_configuration.md#pod",
+			host.GetName(), problem)
+	}
+}
+
+// selfResolutionWarnings holds the host problems stsSetupHostAliases has already warned about
+var selfResolutionWarnings sync.Map
+
+// isFirstSelfResolutionWarning tells whether the problem of the host is reported for the first time
+// since the operator started, and remembers it
+func isFirstSelfResolutionWarning(namespace, podHostname, problem string) bool {
+	_, warned := selfResolutionWarnings.LoadOrStore(namespace+"/"+podHostname+": "+problem, true)
+	return !warned
+}
+
+// buildHostAliases returns the hostAliases of a pod: the 127.0.0.1 alias of podHostname when
+// addLocalhostAlias, the ::1 alias when addLocalhostAliasIPv6 too, then podTemplateAliases.
+// It returns nil, not an empty list, when there are none.
+func buildHostAliases(podHostname string, addLocalhostAlias, addLocalhostAliasIPv6 bool, podTemplateAliases []core.HostAlias) []core.HostAlias {
+	var aliases []core.HostAlias
+	if addLocalhostAlias {
+		aliases = append(aliases, core.HostAlias{
+			IP:        "127.0.0.1",
+			Hostnames: []string{podHostname},
+		})
+		if addLocalhostAliasIPv6 {
+			aliases = append(aliases, core.HostAlias{
+				IP:        "::1",
+				Hostnames: []string{podHostname},
+			})
+		}
+	}
+	aliases = append(aliases, podTemplateAliases...)
+	return aliases
+}
+
+// selfResolutionProblems tells why, without the localhost alias, ClickHouse may fail to see podHostname,
+// its own name in remote_servers, as a local address. No serviceTemplate means the operator's default
+// host Service, which is headless and publishes not-ready addresses.
+func selfResolutionProblems(podHostname string, serviceTemplate *api.ServiceTemplate, podTemplateAliases []core.HostAlias) []string {
+	var problems []string
+	if serviceTemplate != nil {
+		name := serviceTemplate.Name
+		if name == "" {
+			name = serviceTemplate.GenerateName
+		}
+		switch {
+		case serviceTemplate.Spec.ClusterIP != core.ClusterIPNone:
+			problems = append(problems, "the host Service from serviceTemplate "+name+
+				" is not headless (clusterIP: None), its name does not resolve to the pod address")
+		case !serviceTemplate.Spec.PublishNotReadyAddresses:
+			problems = append(problems, "the host Service from serviceTemplate "+name+
+				" does not publish not-ready addresses, its name does not resolve while the pod starts")
+		}
+	}
+	for _, alias := range podTemplateAliases {
+		if alias.IP == "127.0.0.1" || alias.IP == "::1" {
+			continue
+		}
+		for _, hostname := range alias.Hostnames {
+			if hostname == podHostname {
+				problems = append(problems, "hostAliases of the pod template map "+podHostname+" to "+alias.IP+", not to the pod")
+			}
+		}
+	}
+	return problems
 }
 
 // stsAppContainerSetupTroubleshootingMode

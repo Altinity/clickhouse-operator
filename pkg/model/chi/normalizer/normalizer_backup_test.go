@@ -510,7 +510,7 @@ func TestBackupBaseContainerWithoutImage(t *testing.T) {
 func TestBackupFIPSImagePolicy(t *testing.T) {
 	const (
 		fipsServerImage = "altinity/clickhouse-server:25.3.fips"
-		fipsBackupImage = "altinity/clickhouse-backup:2.8.1-fips"
+		fipsBackupImage = "altinity/clickhouse-backup:stable-fips"
 		userBackupImage = "registry.example.com/clickhouse-backup:custom"
 	)
 	newCR := func(backup *chi.ClusterBackup, containers ...core.Container) *chi.ClickHouseInstallation {
