@@ -22,8 +22,18 @@ import (
 	"github.com/altinity/clickhouse-operator/pkg/util"
 )
 
+// DefaultBackoff is the pause Retry makes after the failed attempt number try: 5s, 10s, 15s, ...
+func DefaultBackoff(try int) time.Duration {
+	return time.Duration(try*5) * time.Second
+}
+
 // Retry retries specified function
 func Retry(ctx context.Context, tries int, desc string, a log.Announcer, f func() error) error {
+	return RetryWithBackoff(ctx, tries, DefaultBackoff, desc, a, f)
+}
+
+// RetryWithBackoff retries specified function, pausing backoff(try) after the failed attempt number try
+func RetryWithBackoff(ctx context.Context, tries int, backoff func(try int) time.Duration, desc string, a log.Announcer, f func() error) error {
 	var err error
 	for try := 1; try <= tries; try++ {
 		if util.IsContextDone(ctx) {
@@ -44,9 +54,9 @@ func Retry(ctx context.Context, tries int, desc string, a log.Announcer, f func(
 
 		if try < tries {
 			// Try failed, need to sleep and retry
-			seconds := try * 5
-			a.Info("FAILED attempt %d of %d, sleep %d sec and retry: %s", try, tries, seconds, desc)
-			util.WaitContextDoneOrTimeout(ctx, time.Duration(seconds)*time.Second)
+			pause := backoff(try)
+			a.Info("FAILED attempt %d of %d, sleep %s and retry: %s", try, tries, pause, desc)
+			util.WaitContextDoneOrTimeout(ctx, pause)
 		} else if tries == 1 {
 			// On single try do not put so much emotion. It just failed and user is not intended to retry
 			a.Warning("FAILED single try. No retries will be made for %s", desc)
