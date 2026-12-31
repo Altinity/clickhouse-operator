@@ -233,6 +233,9 @@ func (w *worker) reconcileCR(ctx context.Context, old, new *api.ClickHouseInstal
 	w.setHostStatusesPreliminary(ctx, new)
 
 	if err := w.reconcile(ctx, new); err != nil {
+		if util.IsContextDone(ctx) {
+			return nil
+		}
 		if errors.Is(err, common.ErrCRUDDeferred) {
 			// A deferral is a postponement, not a failure. The host-level branch already recorded
 			// WHY; this records WHAT the skipped success block left behind, which is otherwise
@@ -262,11 +265,31 @@ func (w *worker) reconcileCR(ctx context.Context, old, new *api.ClickHouseInstal
 		// up at this point — clean()'s purge is what tears them down — so SQL hooks can
 		// drain the dying hosts before they go away.
 		w.runHostPreDeleteHooksOnRemovedHosts(ctx, new)
+		if util.IsContextDone(ctx) {
+			log.V(1).Info("Reconcile is aborted after pre-delete hooks: %s", new.GetName())
+			return nil
+		}
 
-		w.clean(ctx, new)
+		if !w.clean(ctx, new) {
+			return nil
+		}
+		if util.IsContextDone(ctx) {
+			log.V(1).Info("Reconcile is aborted after cleanup: %s", new.GetName())
+			return nil
+		}
 		w.addToMonitoring(new)
 		w.waitForIPAddresses(ctx, new)
-		w.finalizeReconcileAndMarkCompleted(ctx, new)
+		if util.IsContextDone(ctx) {
+			log.V(1).Info("Reconcile is aborted after waiting for addresses: %s", new.GetName())
+			return nil
+		}
+		if !w.finalizeReconcileAndMarkCompleted(ctx, new) {
+			return nil
+		}
+		if util.IsContextDone(ctx) {
+			log.V(1).Info("Reconcile is aborted after finalize: %s", new.GetName())
+			return nil
+		}
 
 		w.dropZKReplicas(ctx, new)
 

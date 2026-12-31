@@ -28,6 +28,8 @@ const (
 	ReconcileUpdate         = "update"
 	ReconcileDelete         = "delete"
 	ReconcilePasswordSecret = "password-secret"
+	ReconcileUnwatch        = "unwatch"
+	ReconcileWatch          = "watch"
 	// ReconcileKeeperWaitOver resumes a CHI reconcile that was put off until its keepers are ready
 	ReconcileKeeperWaitOver = "keeper-wait-over"
 )
