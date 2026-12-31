@@ -82,6 +82,66 @@ expect_renders() {
 echo "chart: ${CHART}"
 echo
 
+echo "object metadata"
+expect_count "metrics Service renders with legacy values" Service 1 --set metrics.service=null
+metadata_args=(--no-hooks --set-string commonLabels.shared=label,commonAnnotations.shared=annotation
+    --set-string commonLabels.owner=common,commonAnnotations.note=common
+    --set-string 'commonLabels.app\.kubernetes\.io/name=wrong,podLabels.app\.kubernetes\.io/instance=wrong'
+    --set-string podLabels.owner=pod,podAnnotations.note=pod,podAnnotations.checksum/files=wrong)
+for scope in deployment secret configs metrics.service serviceAccount; do
+    id="${scope##*.}"
+    metadata_args+=(--set-string "${scope}.labels.owner=${id},${scope}.annotations.note=${id}"
+                    --set-string "${scope}.labels.only-${id}=local,${scope}.annotations.only-${id}=local")
+done
+metadata_out="$(render "${metadata_args[@]}")"
+if [[ $? -ne 0 ]]; then
+    report "render object metadata" no "${metadata_out}"
+else
+    for pair in Deployment:deployment Secret:secret ConfigMap:configs Service:service ServiceAccount:serviceAccount ClusterRole:common Pod:pod; do
+        kind="${pair%:*}"
+        id="${pair#*:}"
+        if [[ "${kind}" == Pod ]]; then
+            path='select(.kind == "Deployment") | .spec.template.metadata'
+        else
+            path="select(.kind == \"${kind}\") | .metadata"
+        fi
+        rows="$(yq e -N "${path} | [.labels.shared, .annotations.shared, .labels.owner, .annotations.note] | join(\" \")" - <<<"${metadata_out}" | sed '/^$/d')"
+        if [[ -n "${rows}" ]] && ! grep -vxF "label annotation ${id} ${id}" <<<"${rows}"; then
+            report "${kind} inherits common metadata and resolves overrides" yes
+        else
+            report "${kind} inherits common metadata and resolves overrides" no "${rows}"
+        fi
+        if [[ "${id}" != common && "${id}" != pod ]]; then
+            count="$(grep -c "^kind: ${kind}$" <<<"${metadata_out}")"
+            if [[ "$(grep -cE "^ +only-${id}: local$" <<<"${metadata_out}")" == "$((2 * count))" ]]; then
+                report "${kind} metadata stays local" yes
+            else
+                report "${kind} metadata stays local" no
+            fi
+        fi
+    done
+    selectors="$(yq e -N 'select(.kind == "Deployment") | .spec.selector.matchLabels' - <<<"${metadata_out}")"
+    service_selector="$(yq e -N 'select(.kind == "Service") | .spec.selector' - <<<"${metadata_out}")"
+    if [[ "${selectors}" == "${service_selector}" && "$(grep -c ':' <<<"${selectors}")" == 2 ]]; then
+        report "Deployment and Service retain their two selector labels" yes
+    else
+        report "Deployment and Service retain their two selector labels" no
+    fi
+    # Inspect each raw map separately before YAML parsing can hide duplicate keys.
+    if awk '/^ +(labels|annotations|selector|matchLabels):/{section++}
+        /^ +((owner|note|checksum\/files):|app\.kubernetes\.io\/(instance|name):)/ {
+            if (++seen[section, $1] > 1 || $2 == "wrong") exit 1
+            if ($1 == "checksum/files:" && length($2) == 64) checksum = 1
+        }
+        END {
+            if (!checksum) exit 1
+        }' <<<"${metadata_out}"; then
+        report "unique keys and protected selectors and checksums" yes
+    else
+        report "unique keys and protected selectors and checksums" no
+    fi
+fi
+
 echo "gating"
 expect_count "no ServiceMonitor by default" ServiceMonitor 0
 expect_count "serviceMonitor.enabled alone does not enable keeper" ServiceMonitor 1 \

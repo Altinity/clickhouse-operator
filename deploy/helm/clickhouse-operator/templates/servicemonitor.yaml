@@ -5,10 +5,7 @@ metadata:
   name: {{ printf "%s-clickhouse-metrics" (include "altinity-clickhouse-operator.fullname" .) }}
   namespace: {{ include "altinity-clickhouse-operator.namespace" . }}
   labels:
-    {{- include "altinity-clickhouse-operator.labels" . | nindent 4 }}
-    {{- if .Values.serviceMonitor.additionalLabels }}
-    {{- toYaml .Values.serviceMonitor.additionalLabels | nindent 4 }}
-    {{- end }}
+    {{- include "altinity-clickhouse-operator.objectLabels" (dict "ctx" . "extra" .Values.serviceMonitor.additionalLabels) | nindent 4 }}
   annotations: {{ include "altinity-clickhouse-operator.annotations" . | nindent 4 }}
 spec:
   endpoints:
