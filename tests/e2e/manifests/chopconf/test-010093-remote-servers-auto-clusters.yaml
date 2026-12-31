@@ -1,0 +1,9 @@
+apiVersion: "clickhouse.altinity.com/v1"
+kind: "ClickHouseOperatorConfiguration"
+metadata:
+  name: "test-010093-remote-servers-auto-clusters"
+spec:
+  clickhouse:
+    configuration:
+      remoteServers:
+        autoClusters: "no"
