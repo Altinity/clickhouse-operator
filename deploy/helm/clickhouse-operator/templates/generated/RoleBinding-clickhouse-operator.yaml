@@ -1,4 +1,6 @@
-{{- if (and .Values.rbac.create .Values.rbac.namespaceScoped) -}}
+{{- if (and .Values.rbac.create .Values.rbac.namespaceScoped) }}
+{{- range $namespace := include "altinity-clickhouse-operator.rbacNamespaces" . | fromJsonArray }}
+---
 # Specifies either
 #   ClusterRoleBinding between ClusterRole and ServiceAccount.
 # or
@@ -8,16 +10,17 @@
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: {{ include "altinity-clickhouse-operator.fullname" . }}
-  namespace: {{ include "altinity-clickhouse-operator.namespace" . }}
-  labels: {{ include "altinity-clickhouse-operator.labels" . | nindent 4 }}
-  annotations: {{ include "altinity-clickhouse-operator.annotations" . | nindent 4 }}
+  name: {{ include "altinity-clickhouse-operator.fullname" $ }}
+  namespace: {{ $namespace }}
+  labels: {{ include "altinity-clickhouse-operator.labels" $ | nindent 4 }}
+  annotations: {{ include "altinity-clickhouse-operator.annotations" $ | nindent 4 }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
-  kind: Role
-  name: {{ include "altinity-clickhouse-operator.fullname" . }}
+  kind: {{ $.Values.rbac.namespaceScopedRoleKind }}
+  name: {{ include "altinity-clickhouse-operator.fullname" $ }}
 subjects:
   - kind: ServiceAccount
-    name: {{ include "altinity-clickhouse-operator.serviceAccountName" . }}
-    namespace: {{ include "altinity-clickhouse-operator.namespace" . }}
+    name: {{ include "altinity-clickhouse-operator.serviceAccountName" $ }}
+    namespace: {{ include "altinity-clickhouse-operator.namespace" $ }}
+{{- end }}
 {{- end }}

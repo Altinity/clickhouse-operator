@@ -1,7 +1,7 @@
-{{- if (and .Values.rbac.create (not .Values.rbac.namespaceScoped)) -}}
+{{- if .Values.rbac.create -}}
 # The backup controllers of the operator are leader-elected by a Lease in the namespace of the operator, and nowhere
-# else: a Role of that namespace grants it, where the ClusterRole would grant it in every namespace.
-# A namespaced install has it in its Role. Not generated: the generator knows no other Role than the operator's.
+# else: a Role of that namespace grants it, where the ClusterRole would grant it in every namespace, and a Role of every
+# watched namespace in every watched namespace. Not generated: the generator knows no other Role than the operator's.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
