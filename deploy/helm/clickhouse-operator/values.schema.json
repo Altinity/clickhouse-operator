@@ -699,6 +699,22 @@
                 }
             }
         },
+        "crds": {
+            "type": "object",
+            "properties": {
+                "templated": {
+                    "type": "boolean"
+                },
+                "labels": {
+                    "type": "object",
+                    "additionalProperties": { "type": "string" }
+                },
+                "annotations": {
+                    "type": "object",
+                    "additionalProperties": { "type": "string" }
+                }
+            }
+        },
         "crdHook": {
             "type": "object",
             "properties": {

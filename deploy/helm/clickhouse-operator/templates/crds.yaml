@@ -1,0 +1,19 @@
+{{- $crds := .Values.crds | default dict -}}
+{{- if $crds.templated }}
+{{- $files := .Files.Glob "crds/*.yaml" }}
+{{- if not $files }}
+{{- $files = .Files.Glob "files/crds/*.yaml" }}
+{{- end }}
+{{- if not $files }}
+{{- fail "crds.templated requires CRD manifests in crds/ or files/crds/" }}
+{{- end }}
+{{- range $path, $_ := $files }}
+{{- $crd := $.Files.Get $path | fromYaml }}
+{{- $metadata := $crd.metadata }}
+{{- $_ := set $metadata "labels" (mergeOverwrite (default dict $metadata.labels) (default dict $crds.labels)) }}
+{{- $annotations := mergeOverwrite (default dict $metadata.annotations) (default dict $crds.annotations) }}
+{{- $_ := set $metadata "annotations" (set $annotations "helm.sh/resource-policy" "keep") }}
+---
+{{ toYaml $crd }}
+{{- end }}
+{{- end }}

@@ -7,9 +7,15 @@ deployment:
   # look details in `kubectl explain deployment.spec.strategy`
   strategy:
     type: Recreate
+crds:
+  # -- render CRDs as release resources when the CRD hook is disabled
+  templated: false
+  # crds.labels -- labels for templated CRDs
+  labels: {}
+  # crds.annotations -- annotations for templated CRDs (helm.sh/resource-policy is always keep)
+  annotations: {}
 crdHook:
   # crdHook.enabled -- enable automatic CRD installation/update via pre-install/pre-upgrade hooks
-  # when disabled, CRDs must be installed manually using kubectl apply
   enabled: true
   image:
     # crdHook.image.repository -- image repository for CRD installation job
