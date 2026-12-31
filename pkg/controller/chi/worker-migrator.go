@@ -99,7 +99,11 @@ func (w *worker) migrateTables(ctx context.Context, host *api.Host, opts *migrat
 			Info(
 				"Need to drop replica on host %d to shard %d in cluster %s",
 				host.Runtime.Address.ReplicaIndex, host.Runtime.Address.ShardIndex, host.Runtime.Address.ClusterName)
-		w.dropZKReplica(ctx, host, NewDropReplicaOptions().SetForceDropUponStorageLoss())
+		var chi *api.ClickHouseInstallation
+		if host.HasCR() {
+			chi, _ = host.GetCR().(*api.ClickHouseInstallation)
+		}
+		_, _ = w.dropZKReplica(ctx, chi, host, NewDropReplicaOptions().SetForceDropUponStorageLoss())
 	}
 
 	w.a.V(1).
@@ -195,6 +199,18 @@ func (w *worker) shouldMigrateTables(host *api.Host, opts ...*migrateTableOption
 	// migrate it, while the hosts created before it were migrated at once. A host with no existing
 	// peers has nothing to copy, so migrating it costs nothing and records it.
 	return true
+}
+
+// clusterSchemer returns the schemer to run SQL through: the injected one, if any, otherwise
+// a fresh per-host schemer.
+func (w *worker) clusterSchemer(host *api.Host) schemer.ISchemer {
+	if w == nil {
+		return nil
+	}
+	if w.schemer != nil {
+		return w.schemer
+	}
+	return w.ensureClusterSchemer(host)
 }
 
 func (w *worker) ensureClusterSchemer(host *api.Host) *schemer.ClusterSchemer {
