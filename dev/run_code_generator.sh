@@ -11,32 +11,31 @@ set -o pipefail
 CUR_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
 source "${CUR_DIR}/go_build_config.sh"
 
-# Possible options for code generator location
-GOPATH="${GOPATH:-$(go env GOPATH)}"
-CODE_GENERATOR_DIR_INSIDE_MODULES="${SRC_ROOT}/vendor/k8s.io/code-generator"
-CODE_GENERATOR_DIR_INSIDE_GOPATH="${GOPATH}/src/k8s.io/code-generator"
-
-# Detect code generator location
-CODE_GENERATOR_DIR=$( \
-    realpath "${CODE_GENERATOR_DIR:-$( \
-        cd "${SRC_ROOT}"; \
-        ls -d -1 "${CODE_GENERATOR_DIR_INSIDE_MODULES}" 2>/dev/null || echo "${CODE_GENERATOR_DIR_INSIDE_GOPATH}" \
-    )}" \
-)
+# Prefer an explicit override or vendored copy. A normal module checkout
+# needs neither a separate GOPATH clone nor a pre-populated module cache.
+if [[ -z "${CODE_GENERATOR_DIR:-}" ]]; then
+    GOPATH="${GOPATH:-$(go env GOPATH)}"
+    if [[ -f "${SRC_ROOT}/vendor/k8s.io/code-generator/kube_codegen.sh" ]]; then
+        CODE_GENERATOR_DIR="${SRC_ROOT}/vendor/k8s.io/code-generator"
+    elif [[ -f "${GOPATH}/src/k8s.io/code-generator/kube_codegen.sh" ]]; then
+        CODE_GENERATOR_DIR="${GOPATH}/src/k8s.io/code-generator"
+    else
+        go -C "${SRC_ROOT}" mod download k8s.io/code-generator
+        CODE_GENERATOR_DIR="$(go -C "${SRC_ROOT}" list -m -f '{{.Dir}}' k8s.io/code-generator)"
+    fi
+fi
 
 echo "Generating code with the following options:"
 echo "      SRC_ROOT=${SRC_ROOT}"
 echo "      CODE_GENERATOR_DIR=${CODE_GENERATOR_DIR}"
 
-if [[ "${CODE_GENERATOR_DIR}" == "${CODE_GENERATOR_DIR_INSIDE_MODULES}" ]]; then
-    echo "MODULES dir ${CODE_GENERATOR_DIR} is used to run code generator from"
-elif [[ "${CODE_GENERATOR_DIR}" == "${CODE_GENERATOR_DIR_INSIDE_GOPATH}" ]]; then
-    echo "GOPATH dir ${CODE_GENERATOR_DIR} is used to run code generator from"
-else
-    echo "CUSTOM dir ${CODE_GENERATOR_DIR} is used to run code generator from"
-fi
-
 source "${CODE_GENERATOR_DIR}/kube_codegen.sh"
+
+# v0.30's helpers cd here before running go install. Build the tools with
+# the operator's go.mod so they use the same Go-compatible x/tools version.
+# Both generators below pass an explicit boilerplate path.
+KUBE_CODEGEN_ROOT="${SRC_ROOT}"
+cd "${SRC_ROOT}"
 
 # gengo v2's package parser logs "W parse.go:769] Making unsupported type entry"
 # for every Go type alias it encounters in the package graph (the standard-library

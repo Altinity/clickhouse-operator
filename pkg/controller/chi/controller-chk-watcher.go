@@ -260,6 +260,17 @@ func (c *Controller) shouldReconcileOnKeeperUpdate(ctx context.Context, cr *api.
 	return false
 }
 
+// keeperNodesChanged reports whether any keeper the CHI refers to resolves to other nodes than the CHI consumed in
+// its last completed reconcile.
+func (c *Controller) keeperNodesChanged(ctx context.Context, cr *api.ClickHouseInstallation) bool {
+	for _, keeper := range keeperRefs(cr) {
+		if c.shouldReconcileOnKeeperUpdate(ctx, cr, keeper.Name, keeper.GetNamespace(cr.GetNamespace())) {
+			return true
+		}
+	}
+	return false
+}
+
 // buildCompletedNodesByClusterName indexes a last-completed cluster list by cluster name for
 // fast per-name lookup. Empty-named clusters (shouldn't happen in a normalized completed
 // spec) are skipped. On duplicate names (also shouldn't happen), last-writer wins — harmless

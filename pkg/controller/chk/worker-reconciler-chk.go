@@ -63,6 +63,7 @@ func (w *worker) reconcileCR(ctx context.Context, old, new *apiChk.ClickHouseKee
 	metrics.CRReconcilesStarted(ctx, new)
 	startTime := time.Now()
 
+	raw := new
 	new = w.buildCR(ctx, new)
 
 	// If buildCR's normalize already aborted the CR (e.g. FIPS strict rejected
@@ -72,6 +73,7 @@ func (w *worker) reconcileCR(ctx context.Context, old, new *apiChk.ClickHouseKee
 	// on next apply.
 	if new.EnsureStatus().GetStatus() == api.StatusAborted {
 		w.a.M(new).F().Info("Normalize marked CR Aborted — skipping reconcile (recovery via spec edit)")
+		new.EnsureStatus().SetObservedGeneration(new.GetGeneration())
 		_ = w.c.updateCRObjectStatus(ctx, new, types.UpdateStatusOptions{
 			CopyStatusOptions: types.CopyStatusOptions{
 				CopyStatusFieldGroup: types.CopyStatusFieldGroup{
@@ -90,6 +92,7 @@ func (w *worker) reconcileCR(ctx context.Context, old, new *apiChk.ClickHouseKee
 		if new.EnsureStatus().GetStatus() == api.StatusInProgress || new.EnsureRuntime().ActionPlan.HasActionsToDo() {
 			// Either was mid-reconcile when suspended, or has pending changes suppressed by suspend — mark as Aborted
 			new.EnsureStatus().ReconcileAbort()
+			new.EnsureStatus().SetObservedGeneration(new.GetGeneration())
 			_ = w.c.updateCRObjectStatus(ctx, new, types.UpdateStatusOptions{
 				CopyStatusOptions: types.CopyStatusOptions{
 					CopyStatusFieldGroup: types.CopyStatusFieldGroup{
@@ -104,6 +107,7 @@ func (w *worker) reconcileCR(ctx context.Context, old, new *apiChk.ClickHouseKee
 				Warning("reconcile aborted due to suspend")
 			metrics.CRReconcilesAborted(ctx, new)
 		} else {
+			w.markGenerationObserved(ctx, raw)
 			metrics.CRReconcilesCompleted(ctx, new)
 		}
 		return nil
@@ -113,6 +117,7 @@ func (w *worker) reconcileCR(ctx context.Context, old, new *apiChk.ClickHouseKee
 		w.a.M(new).F().Info("isAfterFinalizerInstalled - continue reconcile-2")
 	default:
 		w.a.M(new).F().Info("No reconcile work - abort reconcile")
+		w.markGenerationObserved(ctx, raw)
 		metrics.CRReconcilesCompleted(ctx, new)
 		return nil
 	}
@@ -196,7 +201,11 @@ func (w *worker) reconcileCR(ctx context.Context, old, new *apiChk.ClickHouseKee
 	return nil
 }
 
+// buildCR returns the normalized CR. It is built from a copy: normalization shares the shards and replicas of its
+// source with the result and links them to it, which would leave the CR given with a reference cycle.
 func (w *worker) buildCR(ctx context.Context, _cr *apiChk.ClickHouseKeeperInstallation) *apiChk.ClickHouseKeeperInstallation {
+	_cr = _cr.DeepCopy()
+
 	cr := w.createTemplatedCR(_cr)
 	w.newTask(cr, cr.GetAncestorT())
 	// fillCurSTS must be called before findMinMaxVersions to ensure deterministic

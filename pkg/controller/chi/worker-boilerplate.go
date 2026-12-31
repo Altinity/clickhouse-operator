@@ -80,6 +80,8 @@ func (w *worker) processReconcileCHI(ctx context.Context, cmd *cmd_queue.Reconci
 		return w.unwatchCHI(ctx, cmd.Old, cmd.New)
 	case cmd_queue.ReconcileWatch:
 		return w.watchCHI(ctx, cmd.Old, cmd.New)
+	case cmd_queue.ReconcileKeeperWaitOver:
+		return w.updateCHI(context.WithValue(ctx, keeperWaitOverKey{}, true), nil, cmd.New)
 	case cmd_queue.ReconcileUpdate:
 		return w.updateCHI(ctx, cmd.Old, cmd.New)
 	case cmd_queue.ReconcileDelete:
