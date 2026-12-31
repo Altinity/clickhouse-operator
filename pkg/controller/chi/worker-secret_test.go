@@ -365,3 +365,21 @@ func TestPrepareBackupSecretLeavesSuspendedCR(t *testing.T) {
 	require.Zero(t, fake.gets)
 	require.Empty(t, fake.secrets)
 }
+
+func TestPodReferencesConfigMap(t *testing.T) {
+	const name = "chi-chi-common-usersd"
+	plain := &core.Pod{Spec: core.PodSpec{Volumes: []core.Volume{{
+		VolumeSource: core.VolumeSource{ConfigMap: &core.ConfigMapVolumeSource{
+			LocalObjectReference: core.LocalObjectReference{Name: name},
+		}},
+	}}}}
+	projected := &core.Pod{Spec: core.PodSpec{Volumes: []core.Volume{{
+		VolumeSource: core.VolumeSource{Projected: &core.ProjectedVolumeSource{Sources: []core.VolumeProjection{
+			{ConfigMap: &core.ConfigMapProjection{LocalObjectReference: core.LocalObjectReference{Name: name}}},
+		}}},
+	}}}}
+	require.True(t, podReferencesConfigMap(plain, name))
+	require.True(t, podReferencesConfigMap(projected, name))
+	require.False(t, podReferencesConfigMap(projected, "chi-chi-hot-usersd"))
+	require.False(t, podReferencesConfigMap(nil, name))
+}

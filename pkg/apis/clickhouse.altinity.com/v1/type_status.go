@@ -77,6 +77,10 @@ const (
 	// the shard left serving. Recoverable without a spec edit - the peer coming back triggers
 	// a retry - so it is deliberately absent from normalizeTimeAbortReasons.
 	StatusReasonShardHasNoHealthyPeer = "ShardHasNoHealthyPeer"
+	// StatusReasonKeeperUnresolved: a keeper reference cannot be resolved, so reconcile aborts instead of
+	// publishing an empty <zookeeper> section. Recoverable without a spec edit, so it is deliberately
+	// absent from normalizeTimeAbortReasons.
+	StatusReasonKeeperUnresolved = "KeeperUnresolved"
 	// StatusReasonRaftQuorumUnsafe: a CHK host's reconcile would disrupt a Ready replica while
 	// the ensemble lacks Raft quorum headroom. Disruption is deferred until siblings recover.
 	StatusReasonRaftQuorumUnsafe = "RaftQuorumUnsafe"
@@ -124,6 +128,7 @@ type Status struct {
 	TaskID                   string                  `json:"taskID,omitempty"                   yaml:"taskID,omitempty"`
 	TaskIDsStarted           []string                `json:"taskIDsStarted,omitempty"           yaml:"taskIDsStarted,omitempty"`
 	TaskIDsCompleted         []string                `json:"taskIDsCompleted,omitempty"         yaml:"taskIDsCompleted,omitempty"`
+	ObservedGeneration       int64                   `json:"observedGeneration,omitempty"       yaml:"observedGeneration,omitempty"`
 	Action                   string                  `json:"action,omitempty"                   yaml:"action,omitempty"`
 	Actions                  []string                `json:"actions,omitempty"                  yaml:"actions,omitempty"`
 	Error                    string                  `json:"error,omitempty"                    yaml:"error,omitempty"`
@@ -250,6 +255,20 @@ func (s *Status) PushHostTablesCreated(host string) {
 			return
 		}
 		s.HostsWithTablesCreated = append(s.HostsWithTablesCreated, host)
+	})
+}
+
+// PopHostTablesCreated removes host from the list of hosts with created tables
+func (s *Status) PopHostTablesCreated(host string) {
+	host = util.NormalizeFQDN(host)
+	doWithWriteLock(s, func(s *Status) {
+		var kept []string
+		for _, listed := range s.HostsWithTablesCreated {
+			if util.NormalizeFQDN(listed) != host {
+				kept = append(kept, listed)
+			}
+		}
+		s.HostsWithTablesCreated = kept
 	})
 }
 
@@ -449,6 +468,7 @@ func prepareOptions(opts types.CopyStatusOptions) types.CopyStatusOptions {
 	if opts.FieldGroupInheritable {
 		opts.Copy.TaskIDsStarted = true
 		opts.Copy.TaskIDsCompleted = true
+		opts.Copy.ObservedGeneration = true
 		opts.Copy.Actions = true
 		opts.Copy.Errors = true
 		opts.Copy.HostsWithTablesCreated = true
@@ -479,6 +499,7 @@ func prepareOptions(opts types.CopyStatusOptions) types.CopyStatusOptions {
 		opts.Copy.TaskID = true
 		opts.Copy.TaskIDsStarted = true
 		opts.Copy.TaskIDsCompleted = true
+		opts.Copy.ObservedGeneration = true
 		opts.Copy.Action = true
 		opts.Merge.Actions = true
 		opts.Copy.Error = true
@@ -517,6 +538,7 @@ func prepareOptions(opts types.CopyStatusOptions) types.CopyStatusOptions {
 		opts.Copy.TaskID = true
 		opts.Copy.TaskIDsStarted = true
 		opts.Copy.TaskIDsCompleted = true
+		opts.Copy.ObservedGeneration = true
 		opts.Copy.Action = true
 		opts.Merge.Actions = true
 		opts.Copy.Error = true
@@ -587,6 +609,9 @@ func (s *Status) CopyFrom(f *Status, opts types.CopyStatusOptions) {
 			}
 			if opts.Copy.TaskIDsCompleted {
 				s.TaskIDsCompleted = from.TaskIDsCompleted
+			}
+			if opts.Copy.ObservedGeneration {
+				s.ObservedGeneration = from.ObservedGeneration
 			}
 			if opts.Copy.Action {
 				s.Action = from.Action
@@ -759,6 +784,22 @@ func (s *Status) GetTaskIDsStarted() []string {
 func (s *Status) GetTaskIDsCompleted() []string {
 	return getStringArrWithReadLock(s, func(s *Status) []string {
 		return s.TaskIDsCompleted
+	})
+}
+
+// GetObservedGeneration gets the metadata.generation of the last finished reconcile
+func (s *Status) GetObservedGeneration() int64 {
+	var g int64
+	doWithReadLock(s, func(s *Status) {
+		g = s.ObservedGeneration
+	})
+	return g
+}
+
+// SetObservedGeneration sets the metadata.generation of the last finished reconcile
+func (s *Status) SetObservedGeneration(g int64) {
+	doWithWriteLock(s, func(s *Status) {
+		s.ObservedGeneration = g
 	})
 }
 

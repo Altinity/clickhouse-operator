@@ -70,6 +70,17 @@ helm upgrade clickhouse-operator clickhouse-operator/altinity-clickhouse-operato
 
 Look https://github.com/Altinity/clickhouse-operator/tree/master/deploy/helm/clickhouse-operator/ for details 
 
+With `rbac.aggregate.enabled=true` (off by default; requires `rbac.create` and is skipped when `rbac.namespaceScoped=true`) the chart also creates `<release>-aggregate-view`, `<release>-aggregate-view-sensitive` (aggregated into `edit` and `admin` only) and `<release>-aggregate-edit` (write) ClusterRoles carrying the `rbac.authorization.k8s.io/aggregate-to-*` labels, so the builtin roles cover the operator's CRDs. Enabling it grants these rights to every subject already bound to `view`, `edit` or `admin` in any namespace:
+
+| Kind | view | edit, admin |
+|---|---|---|
+| `ClickHouseInstallation` | - | read, write |
+| `ClickHouseInstallationTemplate` | - | read, write |
+| `ClickHouseOperatorConfiguration` | - | read |
+| `ClickHouseKeeperInstallation` | read | read, write |
+
+`ClickHouseInstallation` and `ClickHouseInstallationTemplate` are not readable by `view`: both may carry inline user passwords, and the operator writes the normalized CHI, including derived `password_sha256_hex` user hashes, into its status. Pass credentials via `valueFrom.secretKeyRef` rather than inline, see [security hardening](security_hardening.md). `ClickHouseOperatorConfiguration` configures the operator itself and may hold its ClickHouse credentials, so the builtin roles can only read it.
+
 ## Resources Description
 
 Let's walk over all resources created along with ClickHouse operator, which are:

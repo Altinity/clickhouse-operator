@@ -181,7 +181,8 @@ function update_service_resource() {
   yq e -i '.spec.selector |= "{{ include \"altinity-clickhouse-operator.selectorLabels\" . | nindent 4 }}"' "${file}"
 
   perl -pi -e 's/(\s+- port: 8888)/{{ if .Values.metrics.enabled }}\n$1/g' "${file}"
-  perl -pi -e 's/(name: ch-metrics)/$1\n{{ end }}/g' "${file}"
+  perl -pi -e 's/name: ch-metrics$/name: {{ include "altinity-clickhouse-operator.metrics.portName" . | toYaml }}\n{{ end }}/' "${file}"
+  perl -pi -e 's/name: op-metrics$/name: {{ include "altinity-clickhouse-operator.operator.metricsPortName" . | toYaml }}/' "${file}"
   perl -pi -e "s/'//g" "${file}"
 }
 
@@ -236,6 +237,7 @@ function update_deployment_resource() {
   yq e -i '.spec.template.spec.containers[0].name |= "{{ .Chart.Name }}"' "${file}"
   yq e -i '.spec.template.spec.containers[0].image |= "{{ if .Values.operator.image.registry }}{{ .Values.operator.image.registry | trimSuffix \"/\" }}/{{ end }}{{ .Values.operator.image.repository }}:{{ include \"altinity-clickhouse-operator.operator.tag\" . }}"' "${file}"
   yq e -i '.spec.template.spec.containers[0].imagePullPolicy |= "{{ .Values.operator.image.pullPolicy }}"' "${file}"
+  yq e -i '(.spec.template.spec.containers[0].ports[] | select(.containerPort == 9999) | .name) = "{{ include \"altinity-clickhouse-operator.operator.metricsPortName\" . | toYaml }}"' "${file}"
   yq e -i '.spec.template.spec.containers[0].resources |= "{{ toYaml .Values.operator.resources | nindent 12 }}"' "${file}"
   yq e -i '.spec.template.spec.containers[0].securityContext |= "{{ toYaml .Values.operator.containerSecurityContext | nindent 12 }}"' "${file}"
   yq e -i '(.spec.template.spec.containers[0].env[] | select(.valueFrom.resourceFieldRef.containerName == "clickhouse-operator") | .valueFrom.resourceFieldRef.containerName) = "{{ .Chart.Name }}"' "${file}"
@@ -246,6 +248,7 @@ function update_deployment_resource() {
 
   yq e -i '.spec.template.spec.containers[1].image |= "{{ if .Values.metrics.image.registry }}{{ .Values.metrics.image.registry | trimSuffix \"/\" }}/{{ end }}{{ .Values.metrics.image.repository }}:{{ include \"altinity-clickhouse-operator.metrics.tag\" . }}"' "${file}"
   yq e -i '.spec.template.spec.containers[1].imagePullPolicy |= "{{ .Values.metrics.image.pullPolicy }}"' "${file}"
+  yq e -i '(.spec.template.spec.containers[1].ports[] | select(.containerPort == 8888) | .name) = "{{ include \"altinity-clickhouse-operator.metrics.portName\" . | toYaml }}"' "${file}"
   yq e -i '.spec.template.spec.containers[1].resources |= "{{ toYaml .Values.metrics.resources | nindent 12 }}"' "${file}"
   yq e -i '.spec.template.spec.containers[1].securityContext |= "{{ toYaml .Values.metrics.containerSecurityContext | nindent 12 }}"' "${file}"
   yq e -i '(.spec.template.spec.containers[1].env[] | select(.valueFrom.resourceFieldRef.containerName == "clickhouse-operator") | .valueFrom.resourceFieldRef.containerName) = "{{ .Chart.Name }}"' "${file}"

@@ -100,6 +100,7 @@ type IStatus interface {
 	GetHostsWithTablesCreated() []string
 	GetHostsWithReplicaCaughtUp() []string
 	PushHostTablesCreated(host string)
+	PopHostTablesCreated(host string)
 	PushHostReplicaCaughtUp(host string)
 
 	HasNormalizedCRCompleted() bool
