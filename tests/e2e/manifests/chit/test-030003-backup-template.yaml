@@ -20,7 +20,7 @@ spec:
                   mountPath: /var/lib/clickhouse
 
             - name: clickhouse-backup
-              image: altinity/clickhouse-backup:latest-fips
+              image: altinity/clickhouse-backup:stable-fips
               imagePullPolicy: IfNotPresent
               command:
                 - /bin/clickhouse-backup
