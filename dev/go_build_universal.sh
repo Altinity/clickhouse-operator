@@ -21,12 +21,20 @@ if [[ ! -d "${SRC_ROOT}/vendor" ]]; then
     go mod vendor
 fi
 
+# GO_COVER=yes builds a coverage-instrumented binary. Atomic mode is required by
+# runtime/coverage.ClearCounters, see pkg/util/coverage.
+GO_COVER_FLAGS=""
+if [[ "${GO_COVER:-}" == "yes" ]]; then
+    GO_COVER_FLAGS="-cover -covermode=atomic"
+fi
+
 GOOS=${GOOS:-linux}
 GOARCH=${GOARCH:-amd64}
 
 if CGO_ENABLED=0 GO111MODULE=on GOOS="${GOOS}" GOARCH="${GOARCH}" GOFIPS140="${GOFIPS140}" go build \
     -mod="vendor" \
     -a \
+    ${GO_COVER_FLAGS} \
     -ldflags " \
         -X ${REPO}/pkg/version.Version=${VERSION} \
         -X ${REPO}/pkg/version.GitSHA=${GIT_SHA}  \

@@ -231,6 +231,11 @@ def set_settings(self):
         else "../../deploy/operator/clickhouse-operator-install-template.yaml"
     ))
     self.context.image_pull_policy = define("image_pull_policy", os.getenv("IMAGE_PULL_POLICY") if "IMAGE_PULL_POLICY" in os.environ else "Always")
+    # E2E_COVERAGE=yes collects Go coverage from the operator + metrics-exporter pods (images must be
+    # built with GO_COVER=yes). Only the local build is instrumented, so remember its version: upgrade
+    # tests temporarily switch context.operator_version to public release tags, which must stay untouched.
+    self.context.e2e_coverage = define("e2e_coverage", os.getenv("E2E_COVERAGE", "").lower() in ("1", "yes", "true"))
+    self.context.e2e_coverage_version = define("e2e_coverage_version", self.context.operator_version)
 
     # self.context.clickhouse_template = "manifests/chit/tpl-clickhouse-stable.yaml"
     # self.context.clickhouse_template = "manifests/chit/tpl-clickhouse-23.3.yaml"

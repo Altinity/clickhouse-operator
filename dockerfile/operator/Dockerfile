@@ -12,6 +12,7 @@ ARG BUILDARCH=amd64
 ARG GCFLAGS
 ARG GOFIPS140
 ARG GIT_SHA
+ARG GO_COVER
 
 # Install required packages
 RUN apt-get update && \
@@ -37,6 +38,7 @@ ENV GOARCH="${TARGETARCH}"
 ENV GCFLAGS="${GCFLAGS}"
 ENV GOFIPS140="${GOFIPS140}"
 ENV GIT_SHA="${GIT_SHA}"
+ENV GO_COVER="${GO_COVER}"
 
 # Build operator binary with explicitly specified output
 RUN OPERATOR_BIN=/tmp/clickhouse-operator bash -xe ./dev/go_build_operator.sh

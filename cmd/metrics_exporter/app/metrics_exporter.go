@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 
 	log "github.com/golang/glog"
@@ -32,6 +33,7 @@ import (
 	chopclientset "github.com/altinity/clickhouse-operator/pkg/client/clientset/versioned"
 	chopinformers "github.com/altinity/clickhouse-operator/pkg/client/informers/externalversions"
 	"github.com/altinity/clickhouse-operator/pkg/metrics/clickhouse"
+	"github.com/altinity/clickhouse-operator/pkg/util/coverage"
 	"github.com/altinity/clickhouse-operator/pkg/util/fips"
 	"github.com/altinity/clickhouse-operator/pkg/version"
 )
@@ -121,6 +123,10 @@ func Run() {
 		os.Exit(1)
 	}()
 
+	// Flushes coverage counters periodically and on shutdown, no-op unless built with -cover and GOCOVERDIR is set
+	var wg sync.WaitGroup
+	coverage.Start(ctx, &wg)
+
 	log.Infof("Starting metrics exporter. Version:%s GitSHA:%s BuiltAt:%s\n", version.Version, version.GitSHA, version.BuiltAt)
 
 	// Initialize k8s API clients
@@ -161,6 +167,7 @@ func Run() {
 	startChopConfigRestartWatcher(ctx, chopClient)
 
 	<-ctx.Done()
+	wg.Wait()
 }
 
 // startChopConfigRestartWatcher wires a ClickHouseOperatorConfiguration informer

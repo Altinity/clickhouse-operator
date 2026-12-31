@@ -2,6 +2,8 @@ import os
 import re
 import time
 
+import yaml
+
 import e2e.clickhouse as clickhouse
 import e2e.kubectl as kubectl
 import e2e.settings as settings
@@ -329,8 +331,51 @@ def _inject_godebug_into_rendered_manifest(rendered, godebug):
     return out
 
 
+def _operator_coverage_enabled(version=None):
+    """True when e2e Go coverage is on and `version` is the local (instrumented) build."""
+    ctx = current().context
+    if not getattr(ctx, "e2e_coverage", False):
+        return False
+    return (version or ctx.operator_version) == ctx.e2e_coverage_version
+
+
+def _inject_coverage_into_rendered_manifest(rendered):
+    """Mount a node hostPath into the operator Deployment and point GOCOVERDIR at it.
+
+    Each container writes into /coverage/<namespace>-<pod>/<container>; tests/e2e/coverage.sh
+    collects /tmp/clickhouse-operator-coverage from the node. `coverage.sh reset` must run first: it
+    creates that directory world-writable, since the operator containers run as nobody.
+    Only the Deployment document is parsed, avoiding multi-megabyte CRD YAML.
+    """
+    docs = re.split(r"(?m)^---[ \t]*\n", rendered)
+    found = 0
+    for i, doc in enumerate(docs):
+        if not re.search(r"(?m)^kind: Deployment$", doc):
+            continue
+        deployment = yaml.safe_load(doc)
+        if deployment["metadata"]["name"] != "clickhouse-operator":
+            continue
+        found += 1
+        pod_spec = deployment["spec"]["template"]["spec"]
+        pod_spec.setdefault("volumes", []).append(
+            {"name": "coverage", "hostPath": {"path": "/tmp/clickhouse-operator-coverage", "type": "DirectoryOrCreate"}}
+        )
+        subdirs = {"clickhouse-operator": "operator", "metrics-exporter": "metrics-exporter"}
+        for container in pod_spec["containers"]:
+            container.setdefault("volumeMounts", []).append({"name": "coverage", "mountPath": "/coverage"})
+            # $(VAR) expansion only sees variables defined earlier in the list, so these go first.
+            container["env"] = [
+                {"name": "COVER_POD_NAMESPACE", "valueFrom": {"fieldRef": {"fieldPath": "metadata.namespace"}}},
+                {"name": "COVER_POD_NAME", "valueFrom": {"fieldRef": {"fieldPath": "metadata.name"}}},
+                {"name": "GOCOVERDIR", "value": f"/coverage/$(COVER_POD_NAMESPACE)-$(COVER_POD_NAME)/{subdirs[container['name']]}"},
+            ] + container.get("env", [])
+        docs[i] = yaml.safe_dump(deployment, sort_keys=False)
+    assert found == 1, error(f"failed to inject coverage: found {found} clickhouse-operator Deployments")
+    return "---\n".join(docs)
+
+
 def _apply_operator_install_manifest(source_cmd, ns, shell=None, version=None):
-    """Apply install manifest, baking e2e FIPS GODEBUG into the first revision.
+    """Apply install manifest, baking e2e FIPS GODEBUG and coverage into the first revision.
 
     kubectl set env after apply always creates a second ReplicaSet; inject before
     apply so installs roll out once. Install templates stay unchanged.
@@ -339,13 +384,15 @@ def _apply_operator_install_manifest(source_cmd, ns, shell=None, version=None):
 
     envsubst_cmd = _operator_install_envsubst_cmd(source_cmd, ns, version=version)
     godebug = _operator_godebug_value()
-    if not godebug:
+    coverage = _operator_coverage_enabled(version)
+    if not godebug and not coverage:
         kubectl.apply(ns=ns, manifest=envsubst_cmd, validate=False, shell=shell)
     else:
-        rendered = _inject_godebug_into_rendered_manifest(
-            kubectl.run_shell(envsubst_cmd, timeout=600, shell=shell),
-            godebug,
-        )
+        rendered = kubectl.run_shell(envsubst_cmd, timeout=600, shell=shell)
+        if godebug:
+            rendered = _inject_godebug_into_rendered_manifest(rendered, godebug)
+        if coverage:
+            rendered = _inject_coverage_into_rendered_manifest(rendered)
         with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
             f.write(rendered)
             rendered_path = f.name
