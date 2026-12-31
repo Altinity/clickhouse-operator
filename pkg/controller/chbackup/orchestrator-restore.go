@@ -77,6 +77,10 @@ func (o *orchestrator) restore(ctx context.Context) error {
 		o.setStep(stepSchema)
 	}
 	if o.step() == stepSchema {
+		if o.schemaOnCluster, err = o.supportOnCluster(ctx, hosts.schema); err != nil {
+			o.keepDownloads()
+			return fmt.Errorf("schema restore of %s failed: %v", name, err)
+		}
 		for _, host := range hosts.schema {
 			if err := o.runOne(ctx, stepSchema, host, o.restoreCommand(stepSchema, host), true); err != nil {
 				o.keepDownloads()
@@ -534,6 +538,27 @@ func (o *orchestrator) dropSchemaCopies(ctx context.Context, downloads []string)
 	return nil
 }
 
+// supportOnCluster tells whether every host can run ON CLUSTER queries, which need ZooKeeper or Keeper. It asks
+// ClickHouse and not the CHI, because the configuration can also come from files, Secrets or mounted volumes, and
+// ClickHouse that got it without a restart does not run ON CLUSTER queries yet. ClickHouse creates system.zookeeper
+// at its start, only with ZooKeeper or Keeper configured.
+func (o *orchestrator) supportOnCluster(ctx context.Context, hosts []string) (bool, error) {
+	for _, host := range hosts {
+		var exists bool
+		if err := o.retry(ctx, host, "check for ZooKeeper", func() (err error) {
+			exists, err = o.selectZooKeeper(ctx, host)
+			return err
+		}); err != nil {
+			return false, err
+		}
+		if !exists {
+			o.log.Info("%s: ClickHouse runs without ZooKeeper or Keeper, every replica restores the schema without ON CLUSTER", host)
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 func (o *orchestrator) restoreCommand(step api.BackupRunStep, host string) string {
 	spec := o.spec
 	var flags []string
@@ -570,7 +595,7 @@ func (o *orchestrator) restoreCommand(step api.BackupRunStep, host string) strin
 	if (spec.DatabaseMapping != "") && (step != stepDownload) {
 		flags = append(flags, "--restore-database-mapping="+spec.DatabaseMapping)
 	}
-	if (step == stepSchema) && (len(spec.SchemaHosts) > 0) && (host == spec.SchemaHosts[0]) {
+	if (step == stepSchema) && o.schemaOnCluster && (len(spec.SchemaHosts) > 0) && (host == spec.SchemaHosts[0]) {
 		flags = append(flags, "--env=RESTORE_SCHEMA_ON_CLUSTER={cluster}")
 	}
 	return strings.Join(flags, " ") + " " + o.backupNames[host]

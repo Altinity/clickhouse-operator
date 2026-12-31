@@ -1,0 +1,11 @@
+# test_010090
+# No spec.cluster: rbac restores the access entities of the whole installation, so both clusters are restored.
+apiVersion: "clickhouse.altinity.com/v1"
+kind: "ClickHouseRestore"
+metadata:
+  name: restore
+spec:
+  clickHouseInstallation: test-090-backup
+  backupName: e2e-090-full
+  overwrite: true
+  rbac: true
