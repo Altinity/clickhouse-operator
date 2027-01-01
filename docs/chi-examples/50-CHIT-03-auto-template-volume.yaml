@@ -18,4 +18,5 @@ spec:
             requests:
               storage: 2Gi
   templating:
+    # Applies to all installations of its own namespace, or of all namespaces when it is in the operator's namespace.
     policy: auto

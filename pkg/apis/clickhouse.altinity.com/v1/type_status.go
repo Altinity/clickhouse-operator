@@ -107,6 +107,11 @@ const (
 	// only on its next reconcile as template.chi.policy allows - such as after a new taskID under
 	// ApplyOnNextReconcile, or after an operator restart under ReadOnStart.
 	StatusReasonInvalidPodTemplate = "InvalidPodTemplate"
+	// StatusReasonTemplateNamespaceNotAllowed: useTemplates names a template of a namespace this
+	// installation may not use templates of. Aborts rather than skipping the template: the installation
+	// would be rolled out without the storage, images or users it takes from there. Requires an edit of
+	// the CR.
+	StatusReasonTemplateNamespaceNotAllowed = "TemplateNamespaceNotAllowed"
 )
 
 // Status defines status section of the custom resource.

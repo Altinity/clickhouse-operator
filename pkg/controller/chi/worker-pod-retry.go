@@ -49,6 +49,7 @@ var normalizeTimeAbortReasons = []string{
 	api.StatusReasonFIPSImagePolicyViolation,
 	api.StatusReasonRemovedSecretRefSyntax,
 	api.StatusReasonInvalidPodTemplate,
+	api.StatusReasonTemplateNamespaceNotAllowed,
 }
 
 // recoverAbortedReconcileOnPodReady inspects a pod update event and re-enqueues the parent
